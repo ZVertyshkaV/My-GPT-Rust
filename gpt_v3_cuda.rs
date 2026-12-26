@@ -1928,11 +1928,12 @@ fn t_attention() -> bool {
     let k: Vec<f32> = (0..t * KV).map(|i| ((i * 7 % 89) as f32 * 0.013).cos()).collect();
     let v: Vec<f32> = (0..t * KV).map(|i| ((i * 11 % 83) as f32 * 0.009).sin()).collect();
     let scale = 1.0 / (HD as f32).sqrt();
+    let layer = if POCKET { 0 } else { 2 }; // global layer: checks short-prefix row stride
 
-    let width = attention_width(0);
+    let width = attention_width(layer);
     let mut att = zeros(N_HEAD * BLOCK * width);
     let mut ao = zeros(t * D);
-    attention_forward(&q, &k, &v, &mut att, &mut ao, t, 0, scale);
+    attention_forward(&q, &k, &v, &mut att, &mut ao, t, layer, scale);
 
     // Independent CPU reference for forward attention.
     let mut ref_att = zeros(N_HEAD * BLOCK * width);
@@ -1940,17 +1941,17 @@ fn t_attention() -> bool {
     for h in 0..N_HEAD {
         let kv = h / (N_HEAD / N_KV);
         for i in 0..t {
-            let lo = first_seen(0, i);
+            let lo = first_seen(layer, i);
             let row = (h * BLOCK + i) * width;
             for j in lo..=i {
-                ref_att[row + attention_slot(0, j, lo)] = dot(
+                ref_att[row + attention_slot(layer, j, lo)] = dot(
                     &q[i * D + h * HD..i * D + (h + 1) * HD],
                     &k[j * KV + kv * HD..j * KV + (kv + 1) * HD],
                 ) * scale;
             }
             softmax(&mut ref_att[row..row + i - lo + 1]);
             for j in lo..=i {
-                axpy(ref_att[row + attention_slot(0, j, lo)], &v[j * KV + kv * HD..j * KV + (kv + 1) * HD],
+                axpy(ref_att[row + attention_slot(layer, j, lo)], &v[j * KV + kv * HD..j * KV + (kv + 1) * HD],
                     &mut ref_ao[i * D + h * HD..i * D + (h + 1) * HD]);
             }
         }
@@ -1959,7 +1960,7 @@ fn t_attention() -> bool {
     let mut normalized = true;
     for h in 0..N_HEAD {
         for i in 0..t {
-            let lo = first_seen(0, i);
+            let lo = first_seen(layer, i);
             let row = (h * BLOCK + i) * width;
             let valid = i - lo + 1;
             let sum: f32 = att[row..row + valid].iter().sum();
@@ -1974,7 +1975,7 @@ fn t_attention() -> bool {
     let mut dq = zeros(t * D);
     let mut dk = zeros(t * KV);
     let mut dv = zeros(t * KV);
-    attention_backward(&q, &k, &v, &att, &dout, &mut dq, &mut dk, &mut dv, t, 0, scale);
+    attention_backward(&q, &k, &v, &att, &dout, &mut dq, &mut dk, &mut dv, t, layer, scale);
 
     // Independent CPU reference for attention gradients.
     let mut ref_dq = zeros(t * D);
@@ -1986,8 +1987,8 @@ fn t_attention() -> bool {
             let dout_row = &dout[i * D + h * HD..i * D + (h + 1) * HD];
             let mean = dot(dout_row, &ref_ao[i * D + h * HD..i * D + (h + 1) * HD]);
             let row = (h * BLOCK + i) * width;
-            for j in first_seen(0, i)..=i {
-                let a = ref_att[row + attention_slot(0, j, first_seen(0, i))];
+            for j in first_seen(layer, i)..=i {
+                let a = ref_att[row + attention_slot(layer, j, first_seen(layer, i))];
                 let base = j * KV + kv * HD;
                 let ds = a * (dot(dout_row, &v[base..base + HD]) - mean) * scale;
                 axpy(a, dout_row, &mut ref_dv[base..base + HD]);
