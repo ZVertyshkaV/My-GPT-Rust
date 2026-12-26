@@ -1419,7 +1419,7 @@ impl Model {
         let mut total = zeros(TOTAL);
         let mut turn = 0usize;
         let mut clock = Instant::now();
-        let best_path = format!("{}.best", BRAIN);
+        let best_path = format!("{}.best.bin", BRAIN);
         let mut best_val = self.validate(&mut workers[0], &set.val);
         let mut stale_checks = 0usize;
         if best_val.is_some() {
@@ -1473,8 +1473,8 @@ impl Model {
             self.loss = loss;
             let step_seconds = clock.elapsed().as_secs_f32().max(1e-6);
             let tokens_per_second = (BATCH * ACCUM_STEPS * BLOCK) as f32 / step_seconds;
-            eprintln!("step {}/{} loss {:.4} grad_norm {:.3e}  {:.1} с/шаг  {:.0} токенов/с  GPU GEMM={}",
-                self.t, steps, loss, grad_norm, step_seconds, tokens_per_second, gpu::gemm_count());
+            eprintln!("step {}/{} (global {}) loss {:.4} grad_norm {:.3e}  {:.1} с/шаг  {:.0} токенов/с  GPU GEMM={}",
+                step, steps, self.t, loss, grad_norm, step_seconds, tokens_per_second, gpu::gemm_count());
             if self.t % 200 == 0 {
                 let val_loss = self.validate(&mut workers[0], &set.val);
                 if let Some(current) = val_loss {
@@ -1893,11 +1893,13 @@ fn export_gguf(p: &[f32], path: &str) -> io::Result<()> {
     tokens.push("<rust>".to_string()); tokens.push("<rus>".to_string());
     let bc=byte_chars();
     for id in BYTE_BASE..VOCAB {
-        if id < tok.pieces.len() && !tok.pieces[id].is_empty() {
+        if tok.is_generatable(id) {
             let mut t=String::new();
             for &b in &tok.pieces[id] { t.push(bc[b as usize]); }
             tokens.push(t);
-        } else { tokens.push(format!("<unused{}>",id)); }
+        } else {
+            tokens.push(format!("<unused{}>",id));
+        }
     }
     let piece = |id: usize| -> String { tok.pieces[id].iter().map(|&b| bc[b as usize]).collect() };
     let merges: Vec<String> = tok.merges.iter().map(|&(a, b)| format!("{} {}", piece(a), piece(b))).collect();
@@ -1952,7 +1954,15 @@ fn export_gguf(p: &[f32], path: &str) -> io::Result<()> {
     }
     g_array(&mut f, "tokenizer.ggml.token_type", 5, tokens.len())?;
     for i in 0..tokens.len() {
-        f.write_all(&(if i == 0 { 3i32 } else if i <= 5 { 3i32 } else { 1i32 }).to_le_bytes())?;
+        let kind = match i {
+            0 => 5i32,       // padding / unused
+            1 => 2i32,       // unknown
+            2 | 3 => 3i32,   // BOS / EOS control tokens
+            4 | 5 => 4i32,   // reserved user-defined tokens
+            _ if !tok.is_generatable(i) => 5i32,
+            _ => 1i32,       // normal text token
+        };
+        f.write_all(&kind.to_le_bytes())?;
     }
     g_array(&mut f, "tokenizer.ggml.merges", 8, merges.len())?;
     for m in &merges {
@@ -2238,6 +2248,7 @@ fn main() {
     println!("Важно: LOOP повторно использует те же веса и не умножает число параметров.");
     println!("Контекст 2048; FULL хранит локальные attention-строки компактно (32 позиции).");
     println!("Обучение: micro-batch={} × accumulation={} окон, effective={} токенов/optimizer step; LR={}, warmup={}, cosine-план={} шагов; Adam/decay на CPU", BATCH, ACCUM_STEPS, BATCH * ACCUM_STEPS * BLOCK, LR, WARMUP, PLAN_STEPS);
+    println!("Early stopping: patience={} validation-проверок, min_delta={}; memory sampling: 1/{}", EARLY_STOP_PATIENCE, EARLY_STOP_MIN_DELTA, MEMORY_EVERY);
     println!("BPE: словарь {} (спец 6 + байты 256 + merges {})", VOCAB, bpe().merges.len());
     match gpu::name() {
         Some(n) => println!("CUDA/cuBLAS GPU: {}", n),
