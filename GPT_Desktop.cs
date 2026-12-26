@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Diagnostics;
 using System.Drawing;
 using System.IO;
@@ -10,24 +10,38 @@ namespace GPTDesktop
 {
     public sealed class MainForm : Form
     {
-        private TextBox output;
+        private static readonly Color Bg = Color.FromArgb(11, 17, 25);
+        private static readonly Color PanelBg = Color.FromArgb(18, 27, 38);
+        private static readonly Color PanelAlt = Color.FromArgb(23, 34, 47);
+        private static readonly Color Accent = Color.FromArgb(66, 153, 225);
+        private static readonly Color TextMain = Color.FromArgb(232, 238, 245);
+        private static readonly Color TextMuted = Color.FromArgb(143, 158, 177);
+        private static readonly Color Green = Color.FromArgb(86, 190, 132);
+        private static readonly Color Red = Color.FromArgb(235, 105, 105);
+
+        private RichTextBox output;
         private TextBox input;
         private Label status;
+        private Label modeLabel;
         private Process engine;
         private StreamWriter engineInput;
-        private bool closing = false;
-        private bool closeAllowed = false;
+        private bool closing;
+        private bool closeAllowed;
+        private readonly bool fullMode;
         private readonly string baseDir = AppDomain.CurrentDomain.BaseDirectory;
 
-        public MainForm()
+        public MainForm(bool full)
         {
-            Text = "GPT — локальный помощник";
+            fullMode = full;
+            Text = "GPT Local — Rust AI";
             StartPosition = FormStartPosition.CenterScreen;
-            MinimumSize = new Size(760, 520);
-            Size = new Size(980, 700);
+            MinimumSize = new Size(900, 620);
+            Size = new Size(1180, 780);
+            BackColor = Bg;
+            ForeColor = TextMain;
             Font = new Font("Segoe UI", 9F);
             BuildLayout();
-            Load += delegate { StartEngine(); };
+            Shown += delegate { StartEngine(); };
             FormClosing += OnFormClosing;
         }
 
@@ -35,104 +49,313 @@ namespace GPTDesktop
         {
             var root = new TableLayoutPanel();
             root.Dock = DockStyle.Fill;
-            root.ColumnCount = 1;
-            root.RowCount = 3;
-            root.RowStyles.Add(new RowStyle(SizeType.Absolute, 42));
-            root.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-            root.RowStyles.Add(new RowStyle(SizeType.Absolute, 100));
+            root.Margin = new Padding(0);
+            root.Padding = new Padding(0);
+            root.ColumnCount = 2;
+            root.RowCount = 1;
+            root.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 250));
+            root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
             Controls.Add(root);
 
-            var top = new Panel();
-            top.Dock = DockStyle.Fill;
-            status = new Label();
-            status.AutoSize = false;
-            status.Dock = DockStyle.Fill;
-            status.TextAlign = ContentAlignment.MiddleLeft;
-            status.Padding = new Padding(12, 0, 0, 0);
-            status.Text = "Запуск модели...";
-            top.Controls.Add(status);
-            root.Controls.Add(top, 0, 0);
+            var sidebar = BuildSidebar();
+            root.Controls.Add(sidebar, 0, 0);
 
-            output = new TextBox();
-            output.Dock = DockStyle.Fill;
-            output.Multiline = true;
-            output.ReadOnly = true;
-            output.ScrollBars = ScrollBars.Both;
-            output.WordWrap = false;
-            output.Font = new Font("Consolas", 9F);
-            output.BackColor = Color.FromArgb(22, 24, 28);
-            output.ForeColor = Color.FromArgb(225, 230, 235);
-            output.HideSelection = false;
-            root.Controls.Add(output, 0, 1);
+            var main = new TableLayoutPanel();
+            main.Dock = DockStyle.Fill;
+            main.Margin = new Padding(0);
+            main.Padding = new Padding(0);
+            main.ColumnCount = 1;
+            main.RowCount = 3;
+            main.RowStyles.Add(new RowStyle(SizeType.Absolute, 88));
+            main.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+            main.RowStyles.Add(new RowStyle(SizeType.Absolute, 132));
+            root.Controls.Add(main, 1, 0);
 
-            var bottom = new TableLayoutPanel();
-            bottom.Dock = DockStyle.Fill;
-            bottom.ColumnCount = 1;
-            bottom.RowCount = 2;
-            bottom.RowStyles.Add(new RowStyle(SizeType.Absolute, 48));
-            bottom.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-            root.Controls.Add(bottom, 0, 2);
-
-            var commandPanel = new TableLayoutPanel();
-            commandPanel.Dock = DockStyle.Fill;
-            commandPanel.ColumnCount = 2;
-            commandPanel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-            commandPanel.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 110));
-            input = new TextBox();
-            input.Dock = DockStyle.Fill;
-            input.Font = new Font("Segoe UI", 10F);
-            input.Margin = new Padding(8, 8, 4, 4);
-            input.KeyDown += OnInputKeyDown;
-            var send = new Button();
-            send.Text = "Отправить";
-            send.Dock = DockStyle.Fill;
-            send.Margin = new Padding(4, 6, 8, 4);
-            send.Click += delegate { SendInput(); };
-            commandPanel.Controls.Add(input, 0, 0);
-            commandPanel.Controls.Add(send, 1, 0);
-            bottom.Controls.Add(commandPanel, 0, 0);
-
-            var buttons = new FlowLayoutPanel();
-            buttons.Dock = DockStyle.Fill;
-            buttons.FlowDirection = FlowDirection.LeftToRight;
-            buttons.WrapContents = true;
-            buttons.Padding = new Padding(5, 0, 5, 0);
-            AddButton(buttons, "Обучить 500", delegate { SendCommand("обучи 500"); });
-            AddButton(buttons, "Переучить 200", delegate { SendCommand("/переучи 200"); });
-            AddButton(buttons, "Стоп", delegate { SendCommand("стоп"); });
-            AddButton(buttons, "Экспорт GGUF", delegate { SendCommand("экспорт model.gguf"); });
-            AddButton(buttons, "Тест русский", delegate { SendCommand("тест русский"); });
-            AddButton(buttons, "Статистика", delegate { SendCommand("/статистика"); });
-            AddButton(buttons, "Тест", delegate { SendCommand("тест"); });
-            AddButton(buttons, "Сохранить", delegate { SendCommand("/сохранить"); });
-            AddButton(buttons, "Помощь", delegate { SendCommand("помощь"); });
-            AddButton(buttons, "Выход", delegate { Close(); });
-            bottom.Controls.Add(buttons, 0, 1);
+            main.Controls.Add(BuildTopBar(), 0, 0);
+            main.Controls.Add(BuildChatArea(), 0, 1);
+            main.Controls.Add(BuildInputArea(), 0, 2);
         }
 
-        private void AddButton(Control parent, string title, EventHandler click)
+        private Control BuildSidebar()
         {
-            var b = new Button();
-            b.Text = title;
-            b.AutoSize = true;
-            b.Height = 30;
-            b.Margin = new Padding(3, 3, 3, 3);
-            b.Click += click;
-            parent.Controls.Add(b);
+            var side = new Panel();
+            side.Dock = DockStyle.Fill;
+            side.BackColor = PanelBg;
+            side.Padding = new Padding(16, 18, 16, 12);
+
+            var layout = new TableLayoutPanel();
+            layout.Dock = DockStyle.Fill;
+            layout.ColumnCount = 1;
+            layout.RowCount = 3;
+            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 104));
+            layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 42));
+            side.Controls.Add(layout);
+
+            var brand = new Panel();
+            brand.Dock = DockStyle.Fill;
+            var logo = new Label();
+            logo.Text = "GPT";
+            logo.Font = new Font("Segoe UI", 26F, FontStyle.Bold);
+            logo.ForeColor = Accent;
+            logo.Location = new Point(2, 0);
+            logo.AutoSize = true;
+            brand.Controls.Add(logo);
+
+            var caption = new Label();
+            caption.Text = "LOCAL AI WORKSPACE";
+            caption.Font = new Font("Segoe UI", 8F, FontStyle.Bold);
+            caption.ForeColor = TextMuted;
+            caption.Location = new Point(5, 48);
+            caption.AutoSize = true;
+            brand.Controls.Add(caption);
+
+            var mode = new Label();
+            mode.Text = fullMode ? "FULL ARCHITECTURE" : "POCKET ARCHITECTURE";
+            mode.Font = new Font("Segoe UI", 8F, FontStyle.Bold);
+            mode.ForeColor = Green;
+            mode.Location = new Point(5, 72);
+            mode.AutoSize = true;
+            brand.Controls.Add(mode);
+            layout.Controls.Add(brand, 0, 0);
+
+            var actions = new FlowLayoutPanel();
+            actions.Dock = DockStyle.Fill;
+            actions.FlowDirection = FlowDirection.TopDown;
+            actions.WrapContents = false;
+            actions.AutoScroll = true;
+            actions.Padding = new Padding(0, 2, 4, 4);
+            actions.BackColor = PanelBg;
+            layout.Controls.Add(actions, 0, 1);
+
+            AddSection(actions, "ОБУЧЕНИЕ");
+            AddAction(actions, "▶  Обучить · 500 шагов", delegate { SendCommand("обучи 500"); }, Accent);
+            AddAction(actions, "↻  Продолжить · 200", delegate { SendCommand("/переучи 200"); }, PanelAlt);
+            AddAction(actions, "■  Остановить обучение", delegate { SendCommand("стоп"); }, PanelAlt);
+
+            AddSection(actions, "ПРОВЕРКА");
+            AddAction(actions, "✓  Все тесты", delegate { SendCommand("тест"); }, PanelAlt);
+            AddAction(actions, "Я  Тест русского", delegate { SendCommand("тест русский"); }, PanelAlt);
+            AddAction(actions, "▤  Статистика модели", delegate { SendCommand("/статистика"); }, PanelAlt);
+
+            AddSection(actions, "ФАЙЛЫ И МОДЕЛЬ");
+            AddAction(actions, "Сохранить веса", delegate { SendCommand("/сохранить"); }, PanelAlt);
+            var export = AddAction(actions, fullMode ? "Экспорт недоступен в FULL" : "Экспортировать GGUF",
+                delegate { SendCommand("экспорт model.gguf"); }, PanelAlt);
+            if (fullMode)
+            {
+                export.Enabled = false;
+                export.ForeColor = TextMuted;
+            }
+            AddAction(actions, "Подключить / запустить", delegate { StartEngine(); }, PanelAlt);
+            AddAction(actions, "Помощь", delegate { SendCommand("помощь"); }, PanelAlt);
+
+            var footer = new Label();
+            footer.Dock = DockStyle.Fill;
+            footer.Text = "Локальный режим • без облака";
+            footer.TextAlign = ContentAlignment.MiddleLeft;
+            footer.Font = new Font("Segoe UI", 8F);
+            footer.ForeColor = TextMuted;
+            layout.Controls.Add(footer, 0, 2);
+            return side;
+        }
+
+        private void AddSection(Control parent, string title)
+        {
+            var label = new Label();
+            label.Text = title;
+            label.Width = 208;
+            label.Height = 27;
+            label.Margin = new Padding(2, 14, 2, 2);
+            label.TextAlign = ContentAlignment.BottomLeft;
+            label.Font = new Font("Segoe UI", 8F, FontStyle.Bold);
+            label.ForeColor = TextMuted;
+            parent.Controls.Add(label);
+        }
+
+        private Button AddAction(Control parent, string title, EventHandler click, Color background)
+        {
+            var button = new Button();
+            button.Text = title;
+            button.Width = 208;
+            button.Height = 39;
+            button.Margin = new Padding(0, 3, 0, 3);
+            button.TextAlign = ContentAlignment.MiddleLeft;
+            button.Padding = new Padding(10, 0, 4, 0);
+            button.Font = new Font("Segoe UI", 9F, FontStyle.Bold);
+            button.ForeColor = TextMain;
+            button.BackColor = background;
+            button.FlatStyle = FlatStyle.Flat;
+            button.FlatAppearance.BorderSize = 1;
+            button.FlatAppearance.BorderColor = Color.FromArgb(42, 57, 75);
+            button.FlatAppearance.MouseOverBackColor = Color.FromArgb(37, 55, 74);
+            button.Cursor = Cursors.Hand;
+            button.Click += click;
+            parent.Controls.Add(button);
+            return button;
+        }
+
+        private Control BuildTopBar()
+        {
+            var top = new Panel();
+            top.Dock = DockStyle.Fill;
+            top.BackColor = Bg;
+            top.Padding = new Padding(24, 14, 24, 8);
+
+            var title = new Label();
+            title.Text = "Рабочее пространство";
+            title.Font = new Font("Segoe UI", 17F, FontStyle.Bold);
+            title.ForeColor = TextMain;
+            title.Location = new Point(24, 12);
+            title.AutoSize = true;
+            top.Controls.Add(title);
+
+            var subtitle = new Label();
+            subtitle.Text = "Чат, обучение и диагностика локальной Rust-модели";
+            subtitle.Font = new Font("Segoe UI", 9F);
+            subtitle.ForeColor = TextMuted;
+            subtitle.Location = new Point(26, 48);
+            subtitle.AutoSize = true;
+            top.Controls.Add(subtitle);
+
+            modeLabel = new Label();
+            modeLabel.Text = fullMode ? "FULL • CUDA" : "POCKET • CUDA";
+            modeLabel.Font = new Font("Segoe UI", 8F, FontStyle.Bold);
+            modeLabel.ForeColor = Accent;
+            modeLabel.AutoSize = true;
+            modeLabel.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+            modeLabel.Location = new Point(Width - 360, 20);
+            top.Controls.Add(modeLabel);
+
+            status = new Label();
+            status.Text = "●  Запуск модели...";
+            status.Font = new Font("Segoe UI", 9F, FontStyle.Bold);
+            status.ForeColor = TextMuted;
+            status.AutoSize = true;
+            status.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+            status.Location = new Point(Width - 240, 46);
+            top.Controls.Add(status);
+
+            top.Resize += delegate
+            {
+                modeLabel.Left = Math.Max(340, top.ClientSize.Width - modeLabel.Width - 26);
+                status.Left = Math.Max(340, top.ClientSize.Width - status.Width - 26);
+            };
+            return top;
+        }
+
+        private Control BuildChatArea()
+        {
+            var host = new Panel();
+            host.Dock = DockStyle.Fill;
+            host.Padding = new Padding(18, 4, 18, 8);
+            host.BackColor = Bg;
+
+            var card = new Panel();
+            card.Dock = DockStyle.Fill;
+            card.Padding = new Padding(14);
+            card.BackColor = PanelBg;
+            host.Controls.Add(card);
+
+            output = new RichTextBox();
+            output.Dock = DockStyle.Fill;
+            output.ReadOnly = true;
+            output.BorderStyle = BorderStyle.None;
+            output.BackColor = PanelBg;
+            output.ForeColor = TextMain;
+            output.Font = new Font("Consolas", 10F);
+            output.WordWrap = true;
+            output.DetectUrls = false;
+            output.HideSelection = false;
+            output.ScrollBars = RichTextBoxScrollBars.Vertical;
+            card.Controls.Add(output);
+
+            AppendLog("GPT Local готовится к запуску.\r\n", Accent);
+            AppendLog("Подсказка: напиши сообщение внизу или используй действия слева.\r\n\r\n", TextMuted);
+            return host;
+        }
+
+        private Control BuildInputArea()
+        {
+            var host = new Panel();
+            host.Dock = DockStyle.Fill;
+            host.BackColor = Bg;
+            host.Padding = new Padding(18, 4, 18, 16);
+
+            var card = new Panel();
+            card.Dock = DockStyle.Fill;
+            card.BackColor = PanelBg;
+            card.Padding = new Padding(12, 10, 12, 10);
+            host.Controls.Add(card);
+
+            var hint = new Label();
+            hint.Text = "СООБЩЕНИЕ  ·  ENTER — ОТПРАВИТЬ, SHIFT+ENTER — НОВАЯ СТРОКА";
+            hint.Dock = DockStyle.Top;
+            hint.Height = 20;
+            hint.Font = new Font("Segoe UI", 8F, FontStyle.Bold);
+            hint.ForeColor = TextMuted;
+            card.Controls.Add(hint);
+
+            var row = new TableLayoutPanel();
+            row.Dock = DockStyle.Fill;
+            row.ColumnCount = 2;
+            row.RowCount = 1;
+            row.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            row.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 124));
+            row.Padding = new Padding(0, 7, 0, 0);
+            card.Controls.Add(row);
+
+            input = new TextBox();
+            input.Dock = DockStyle.Fill;
+            input.Multiline = true;
+            input.AcceptsReturn = true;
+            input.ScrollBars = ScrollBars.Vertical;
+            input.BorderStyle = BorderStyle.FixedSingle;
+            input.BackColor = PanelAlt;
+            input.ForeColor = TextMain;
+            input.Font = new Font("Segoe UI", 10F);
+            input.Margin = new Padding(0, 0, 10, 0);
+            input.KeyDown += OnInputKeyDown;
+            row.Controls.Add(input, 0, 0);
+
+            var send = new Button();
+            send.Text = "Отправить  ➤";
+            send.Dock = DockStyle.Fill;
+            send.Margin = new Padding(0);
+            send.Font = new Font("Segoe UI", 9F, FontStyle.Bold);
+            send.BackColor = Accent;
+            send.ForeColor = Color.White;
+            send.FlatStyle = FlatStyle.Flat;
+            send.FlatAppearance.BorderSize = 0;
+            send.Cursor = Cursors.Hand;
+            send.Click += delegate { SendInput(); };
+            row.Controls.Add(send, 1, 0);
+            return host;
         }
 
         private void StartEngine()
         {
-            if (engine != null && !engine.HasExited) return;
+            try
+            {
+                if (engine != null && !engine.HasExited)
+                {
+                    SetStatus("●  Модель уже запущена", Green);
+                    return;
+                }
+            }
+            catch { }
+
             string exe = Path.Combine(baseDir, "gpt_cuda.exe");
             if (!File.Exists(exe))
             {
-                SetStatus("Не найден gpt_cuda.exe — сначала собери проект через build_desktop.ps1");
-                Append("Не найден файл: " + exe + "\r\nСначала запусти build_desktop.ps1 в папке проекта.\r\n");
+                SetStatus("●  Не найден движок", Red);
+                AppendLog("Не найден файл:\r\n" + exe + "\r\nСначала собери проект через build_desktop.ps1.\r\n", Red);
                 return;
             }
+
             try
             {
+                SetStatus("●  Запускаю движок...", TextMuted);
                 var psi = new ProcessStartInfo();
                 psi.FileName = exe;
                 psi.WorkingDirectory = baseDir;
@@ -143,25 +366,35 @@ namespace GPTDesktop
                 psi.RedirectStandardError = true;
                 psi.StandardOutputEncoding = Encoding.UTF8;
                 psi.StandardErrorEncoding = Encoding.UTF8;
-                engine = new Process();
-                engine.StartInfo = psi;
-                engine.EnableRaisingEvents = true;
-                engine.Exited += delegate { SetStatus("Модель завершила работу."); };
-                if (!engine.Start()) throw new Exception("Не удалось запустить gpt_cuda.exe");
-                engineInput = new StreamWriter(engine.StandardInput.BaseStream, new UTF8Encoding(false));
+
+                var started = new Process();
+                started.StartInfo = psi;
+                started.EnableRaisingEvents = true;
+                started.Exited += delegate
+                {
+                    SetStatus("●  Движок остановлен", Red);
+                    AppendLog("\r\n[Движок завершил работу]\r\n", TextMuted);
+                };
+
+                if (!started.Start())
+                    throw new Exception("Windows не смогла запустить gpt_cuda.exe");
+
+                engine = started;
+                engineInput = new StreamWriter(started.StandardInput.BaseStream, new UTF8Encoding(false));
                 engineInput.AutoFlush = true;
-                SetStatus("Модель запущена. Обычный текст отправляется как запрос.");
-                StartReader(engine.StandardOutput);
-                StartReader(engine.StandardError);
+                StartReader(started.StandardOutput, TextMain);
+                StartReader(started.StandardError, Color.FromArgb(226, 174, 105));
+                SetStatus("●  Модель запущена", Green);
+                AppendLog("Движок запущен. Читаю его вывод ниже.\r\n", Green);
             }
             catch (Exception ex)
             {
-                SetStatus("Ошибка запуска модели");
-                Append("Ошибка запуска: " + ex.Message + "\r\n");
+                SetStatus("●  Ошибка запуска", Red);
+                AppendLog("Не удалось запустить модель: " + ex.Message + "\r\n", Red);
             }
         }
 
-        private void StartReader(StreamReader reader)
+        private void StartReader(StreamReader reader, Color color)
         {
             var thread = new Thread(delegate()
             {
@@ -171,58 +404,98 @@ namespace GPTDesktop
                     int count;
                     while ((count = reader.Read(buffer, 0, buffer.Length)) > 0)
                     {
-                        Append(new string(buffer, 0, count));
+                        AppendLog(new string(buffer, 0, count), color);
                     }
                 }
                 catch (ObjectDisposedException) { }
-                catch (Exception ex) { Append("\r\n[поток вывода]: " + ex.Message + "\r\n"); }
+                catch (Exception ex)
+                {
+                    AppendLog("\r\n[Ошибка чтения вывода]: " + ex.Message + "\r\n", Red);
+                }
             });
             thread.IsBackground = true;
             thread.Start();
         }
 
-        private void Append(string text)
+        private void AppendLog(string text, Color color)
         {
             if (IsDisposed || !IsHandleCreated) return;
-            try
+            if (InvokeRequired)
             {
-                BeginInvoke((MethodInvoker)delegate
-                {
-                    if (IsDisposed) return;
-                    output.AppendText(text);
-                    if (output.TextLength > 800000)
-                    {
-                        output.Select(0, 250000);
-                        output.SelectedText = "[старый вывод очищен]\r\n";
-                    }
-                    output.SelectionStart = output.TextLength;
-                    output.ScrollToCaret();
-                });
-            }
-            catch { }
-        }
-
-        private void SetStatus(string text)
-        {
-            if (IsDisposed || !IsHandleCreated) return;
-            try { BeginInvoke((MethodInvoker)delegate { if (!IsDisposed) status.Text = text; }); }
-            catch { }
-        }
-
-        private void SendCommand(string command)
-        {
-            if (engine == null || engine.HasExited)
-            {
-                Append("Модель не запущена. Проверь gpt_cuda.exe.\r\n");
+                try { BeginInvoke((MethodInvoker)delegate { AppendLog(text, color); }); }
+                catch { }
                 return;
             }
             try
             {
+                output.SelectionStart = output.TextLength;
+                output.SelectionLength = 0;
+                output.SelectionColor = color;
+                output.AppendText(text);
+                output.SelectionColor = TextMain;
+                if (output.TextLength > 600000)
+                {
+                    output.Select(0, 150000);
+                    output.SelectedText = "[Начало старого журнала удалено]\r\n";
+                }
+                output.SelectionStart = output.TextLength;
+                output.ScrollToCaret();
+            }
+            catch { }
+        }
+
+        private void SetStatus(string text, Color color)
+        {
+            if (IsDisposed || !IsHandleCreated) return;
+            if (InvokeRequired)
+            {
+                try { BeginInvoke((MethodInvoker)delegate { SetStatus(text, color); }); }
+                catch { }
+                return;
+            }
+            status.Text = text;
+            status.ForeColor = color;
+        }
+
+        private void SendCommand(string command)
+        {
+            if (engine == null)
+            {
+                StartEngine();
+            }
+            try
+            {
+                if (engine == null || engine.HasExited || engineInput == null)
+                {
+                    AppendLog("Команда не отправлена: движок не запущен. Нажми «Подключить / запустить».\r\n", Red);
+                    return;
+                }
                 engineInput.WriteLine(command);
                 engineInput.Flush();
-                Append("\r\n> " + command + "\r\n");
+                AppendLog("\r\n> " + command + "\r\n", Accent);
             }
-            catch (Exception ex) { Append("Не удалось отправить команду: " + ex.Message + "\r\n"); }
+            catch (Exception ex)
+            {
+                SetStatus("●  Ошибка отправки", Red);
+                AppendLog("Не удалось отправить команду: " + ex.Message + "\r\n", Red);
+            }
+        }
+
+        private bool IsEngineCommand(string lower)
+        {
+            return lower == "обучи" || lower.StartsWith("обучи ") ||
+                lower.StartsWith("обучить") || lower.StartsWith("train") ||
+                lower.StartsWith("/переучи") || lower.StartsWith("переучи") ||
+                lower.StartsWith("сгенерируй") || lower.StartsWith("generate") ||
+                lower.StartsWith("запомни ") || lower.StartsWith("не так ") ||
+                lower == "тест" || lower.StartsWith("тест ") ||
+                lower.StartsWith("экспорт") || lower == "статистика" ||
+                lower == "/статистика" || lower == "сохранить" ||
+                lower == "/сохранить" || lower == "save" ||
+                lower == "стоп" || lower == "stop" ||
+                lower == "выход" || lower == "exit" ||
+                lower == "помощь" || lower == "help" ||
+                lower.StartsWith("/");
         }
 
         private void SendInput()
@@ -231,13 +504,8 @@ namespace GPTDesktop
             if (text.Length == 0) return;
             input.Clear();
             string lower = text.ToLowerInvariant();
-            bool command = lower.StartsWith("обучи ") || lower == "обучи" || lower.StartsWith("обучить") || lower.StartsWith("train") ||
-                lower.StartsWith("/переучи") || lower.StartsWith("переучи") || lower.StartsWith("сгенерируй ") || lower.StartsWith("generate ") ||
-                lower.StartsWith("запомни ") || lower.StartsWith("не так ") || lower == "тест" || lower.StartsWith("тест ") ||
-                lower.StartsWith("экспорт") || lower == "статистика" || lower == "/статистика" ||
-                lower == "сохранить" || lower == "/сохранить" || lower == "save" || lower == "стоп" || lower == "stop" ||
-                lower == "выход" || lower == "exit" || lower == "помощь" || lower == "help" || lower.StartsWith("/");
-            SendCommand(command ? text : "сгенерируй " + text);
+            SendCommand(IsEngineCommand(lower) ? text : "сгенерируй " + text);
+            input.Focus();
         }
 
         private void OnInputKeyDown(object sender, KeyEventArgs e)
@@ -252,15 +520,29 @@ namespace GPTDesktop
         private void OnFormClosing(object sender, FormClosingEventArgs e)
         {
             if (closeAllowed) return;
-            if (engine == null || engine.HasExited)
+            if (engine == null)
             {
                 closeAllowed = true;
                 return;
             }
+            try
+            {
+                if (engine.HasExited)
+                {
+                    closeAllowed = true;
+                    return;
+                }
+            }
+            catch
+            {
+                closeAllowed = true;
+                return;
+            }
+
             e.Cancel = true;
             if (closing) return;
             closing = true;
-            SetStatus("Останавливаю обучение и сохраняю веса перед выходом...");
+            SetStatus("●  Сохраняю модель и закрываю...", TextMuted);
             try
             {
                 if (engineInput != null)
@@ -270,6 +552,7 @@ namespace GPTDesktop
                 }
             }
             catch { }
+
             var waiter = new Thread(delegate()
             {
                 try
@@ -298,11 +581,20 @@ namespace GPTDesktop
     internal static class Program
     {
         [STAThread]
-        private static void Main()
+        private static void Main(string[] args)
         {
+            bool full = false;
+            if (args != null)
+            {
+                foreach (string arg in args)
+                {
+                    if (String.Equals(arg, "-full", StringComparison.OrdinalIgnoreCase))
+                        full = true;
+                }
+            }
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
-            Application.Run(new MainForm());
+            Application.Run(new MainForm(full));
         }
     }
 }
