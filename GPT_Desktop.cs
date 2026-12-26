@@ -225,7 +225,7 @@ namespace GPTDesktop
             top.Controls.Add(subtitle);
 
             modeLabel = new Label();
-            modeLabel.Text = fullMode ? "FULL • CUDA" : "POCKET • CUDA";
+            modeLabel.Text = fullMode ? "FULL • 50.34M" : "POCKET • 49.16M";
             modeLabel.Font = new Font("Segoe UI", 8F, FontStyle.Bold);
             modeLabel.ForeColor = Accent;
             modeLabel.AutoSize = true;
