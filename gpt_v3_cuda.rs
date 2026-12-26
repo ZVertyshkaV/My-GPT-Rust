@@ -476,6 +476,7 @@ mod gpu {
     pub fn set_worker(_: usize) {}
     pub fn sync_weights(_: &[f32]) -> bool { false }
     pub fn invalidate_weights() {}
+    pub fn gemm_count() -> u64 { 0 }
     pub fn mm(_: Op, _: &[f32], _: &[f32], _: &mut [f32], _: usize, _: usize, _: usize) -> bool { false }
 }
 
@@ -485,6 +486,7 @@ mod gpu {
     use std::os::raw::c_char;
     use std::ptr::null_mut;
     use std::sync::{Mutex, OnceLock};
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::cell::Cell;
 
     type H = *mut c_void;
@@ -542,6 +544,7 @@ mod gpu {
     const CUBLAS_OP_N: i32 = 0;
     const CUBLAS_OP_T: i32 = 1;
     static GPU: OnceLock<Option<Vec<Mutex<Gpu>>>> = OnceLock::new();
+    static GEMM_COUNT: AtomicU64 = AtomicU64::new(0);
     thread_local! { static WORKER: Cell<usize> = const { Cell::new(0) }; }
 
     fn status(code: i32, what: &str) -> Result<(), String> {
@@ -613,7 +616,7 @@ mod gpu {
         // Один общий CUDA-контекст: batch-потоки CPU могут параллельно готовить данные,
         // а cuBLAS-команды сериализуются одной очередью. Это экономит VRAM на GTX 1650.
         let mut workers = Vec::with_capacity(1);
-        for i in 0..1 {
+        for _ in 0..1 {
             let mut handle = null_mut();
             status(cublas_create(&mut handle), "cublasCreate_v2")?;
             let mut stream = null_mut();
@@ -689,6 +692,10 @@ mod gpu {
         get().and_then(|workers| workers.first().map(|g| g.lock().unwrap_or_else(|e| e.into_inner()).name.clone()))
     }
 
+    pub fn gemm_count() -> u64 {
+        GEMM_COUNT.load(Ordering::Relaxed)
+    }
+
     /// Копирует весь checkpoint на устройство один раз после обновления Adam.
     /// Далее матричные слои читают веса напрямую из VRAM, не пересылая их при каждом GEMM.
     pub fn sync_weights(p: &[f32]) -> bool {
@@ -750,13 +757,13 @@ mod gpu {
         let g = &mut *guard;
         let alpha = 1.0f32;
         let beta = 0.0f32;
-        let (ta, tb, bm, bn, bk, ap, lda, bp, ldb, ldc) = match op {
+        let (ta, tb, bm, bn, bk, lda, bp, ldb, ldc) = match op {
             // C^T = B * A^T; B and A are row-major in host memory.
-            Op::Abt => (CUBLAS_OP_T, CUBLAS_OP_N, n, m, k, g.b, k, g.a, k, n),
+            Op::Abt => (CUBLAS_OP_T, CUBLAS_OP_N, n, m, k, k, g.a, k, n),
             // C^T = B^T * A^T.
-            Op::Ab  => (CUBLAS_OP_N, CUBLAS_OP_N, n, m, k, g.b, n, g.a, k, n),
+            Op::Ab  => (CUBLAS_OP_N, CUBLAS_OP_N, n, m, k, n, g.a, k, n),
             // C^T = B^T * A.
-            Op::Atb => (CUBLAS_OP_N, CUBLAS_OP_T, n, m, k, g.b, n, g.a, m, n),
+            Op::Atb => (CUBLAS_OP_N, CUBLAS_OP_T, n, m, k, n, g.a, m, n),
         };
         // Если B — срез основного вектора параметров, используем копию модели в VRAM.
         let b_start = b.as_ptr() as usize;
@@ -786,6 +793,7 @@ mod gpu {
             return false;
         }
         for (dst, &value) in out.iter_mut().zip(g.out[..out_len].iter()) { *dst += value; }
+        GEMM_COUNT.fetch_add(1, Ordering::Relaxed);
         true
     }
 
@@ -1001,9 +1009,9 @@ fn attention_forward(q: &[f32], k: &[f32], v: &[f32], att: &mut [f32], ao: &mut 
             let row = (h * BLOCK + i) * BLOCK;
             att[row..row + BLOCK].fill(0.0);
             for j in lo..=i {
-                let score = if qk_gpu { scores[i * t + j] } else {
+                let score = (if qk_gpu { scores[i * t + j] } else {
                     dot(&qh[i * HD..(i + 1) * HD], &kh[j * HD..(j + 1) * HD])
-                } * scale;
+                }) * scale;
                 att[row + j] = score;
             }
             softmax(&mut att[row + lo..row + i + 1]);
@@ -1086,7 +1094,7 @@ fn attention_backward(q: &[f32], k: &[f32], v: &[f32], att: &[f32], dout: &[f32]
         // CPU reference fallback, used for short sequences or a CUDA failure.
         for i in 0..t {
             let dout_row = &oh[i * HD..(i + 1) * HD];
-            let mut mean = dot(dout_row, &{
+            let mean = dot(dout_row, &{
                 let mut z = zeros(HD);
                 for j in first_seen(layer, i)..=i {
                     axpy(prob[i * t + j], &vh[j * HD..(j + 1) * HD], &mut z);
@@ -1102,7 +1110,6 @@ fn attention_backward(q: &[f32], k: &[f32], v: &[f32], att: &[f32], dout: &[f32]
                 axpy(ds_value, &kh[j * HD..(j + 1) * HD], &mut dq[i * D + h * HD..i * D + (h + 1) * HD]);
                 axpy(ds_value, &qh[i * HD..(i + 1) * HD], &mut dk[at..at + HD]);
             }
-            let _ = &mut mean;
         }
     }
 }
@@ -1404,7 +1411,7 @@ impl Model {
             decay(&mut self.p, 1.0 - lr * WEIGHT_DECAY);
             gpu::invalidate_weights();
             self.loss = loss;
-            eprintln!("step {}/{} loss {:.4}  {:.1} с/шаг", step, steps, loss, clock.elapsed().as_secs_f32());
+            eprintln!("step {}/{} loss {:.4}  {:.1} с/шаг  GPU GEMM={}", step, steps, loss, clock.elapsed().as_secs_f32(), gpu::gemm_count());
             clock = Instant::now();
             if step % 200 == 0 {
                 self.validate(&mut workers[0], &set.val);
@@ -1893,6 +1900,38 @@ fn t_generation_tokens() -> bool {
         && decode(&[BYTE_BASE + 255]).is_empty()
         && (MERGE_BASE..VOCAB).all(|id| tok.is_generatable(id) == !tok.pieces[id].contains(&0xff))
 }
+fn t_attention() -> bool {
+    let t = BLOCK;
+    let q: Vec<f32> = (0..t * D).map(|i| ((i * 13 % 97) as f32 * 0.01).sin()).collect();
+    let k: Vec<f32> = (0..t * KV).map(|i| ((i * 7 % 89) as f32 * 0.013).cos()).collect();
+    let v: Vec<f32> = (0..t * KV).map(|i| ((i * 11 % 83) as f32 * 0.009).sin()).collect();
+    let mut att = zeros(N_HEAD * BLOCK * BLOCK);
+    let mut ao = zeros(t * D);
+    let scale = 1.0 / (HD as f32).sqrt();
+    attention_forward(&q, &k, &v, &mut att, &mut ao, t, 0, scale);
+    let mut normalized = true;
+    for h in 0..N_HEAD {
+        for i in 0..t {
+            let lo = first_seen(0, i);
+            let row = (h * BLOCK + i) * BLOCK;
+            let sum: f32 = att[row + lo..row + i + 1].iter().sum();
+            normalized &= (sum - 1.0).abs() < 1e-3;
+            normalized &= att[row..row + lo].iter().all(|x| x.abs() < 1e-7);
+            normalized &= att[row + i + 1..row + BLOCK].iter().all(|x| x.abs() < 1e-7);
+        }
+    }
+    let dout: Vec<f32> = (0..t * D).map(|i| ((i * 5 % 71) as f32 * 0.02).cos()).collect();
+    let mut dq = zeros(t * D);
+    let mut dk = zeros(t * KV);
+    let mut dv = zeros(t * KV);
+    attention_backward(&q, &k, &v, &att, &dout, &mut dq, &mut dk, &mut dv, t, 0, scale);
+    normalized && ao.iter().all(|x| x.is_finite())
+        && dq.iter().chain(&dk).chain(&dv).all(|x| x.is_finite())
+        && dq.iter().any(|x| x.abs() > 0.0)
+        && dk.iter().any(|x| x.abs() > 0.0)
+        && dv.iter().any(|x| x.abs() > 0.0)
+}
+
 fn t_parameter_count() -> bool {
     if POCKET {
         TOTAL == 49_163_136
@@ -1943,11 +1982,12 @@ fn t_model() -> bool {
 }
 
 fn self_test() -> bool {
-    let tests: [(&str, fn() -> bool); 9] = [
+    let tests: [(&str, fn() -> bool); 10] = [
         ("tokenizer", t_tokenizer), ("generation tokens", t_generation_tokens),
         ("parameter count", t_parameter_count), ("morph", t_morph),
         ("rmsnorm", t_rmsnorm), ("rope", t_rope), ("softmax", t_softmax),
-        ("adam", t_adam), ("forward+backward", t_model),
+        ("adam", t_adam), ("attention forward+backward", t_attention),
+        ("forward+backward", t_model),
     ];
     let mut all = true;
     for (name, f) in tests {
@@ -1969,6 +2009,7 @@ mod tests {
     #[test] fn rotation() { assert!(t_rope()); }
     #[test] fn soft() { assert!(t_softmax()); }
     #[test] fn adam_step() { assert!(t_adam()); }
+    #[test] fn attention() { assert!(t_attention()); }
     #[test] fn model() { assert!(t_model()); }
 }
 
@@ -2019,7 +2060,7 @@ fn main() {
     println!("Модель {}: {} параметров ({:.3} млн)", mode, TOTAL, TOTAL as f64 / 1_000_000.0);
     println!("Архитектура: {} слоёв × {} прохода с общими весами; D={}, F={}, vocab={}", N_LAYER, LOOP, D, F, VOCAB);
     println!("Важно: LOOP повторно использует те же веса и не умножает число параметров.");
-    println!("Обучение: batch={} окна, block={} токенов; GEMM от 250 тыс. операций отправляется в CUDA/cuBLAS; прочие операции (нормализация, attention, softmax и часть backward) пока CPU", BATCH, BLOCK);
+    println!("Обучение: batch={} окна, block={} токенов; линейные слои и матричная часть attention/backward идут через CUDA/cuBLAS; RMSNorm, RoPE, softmax, активации, loss и Adam пока CPU", BATCH, BLOCK);
     println!("BPE: словарь {} (спец 6 + байты 256 + merges {})", VOCAB, bpe().merges.len());
     match gpu::name() {
         Some(n) => println!("CUDA/cuBLAS GPU: {}", n),
