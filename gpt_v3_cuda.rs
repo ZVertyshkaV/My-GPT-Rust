@@ -245,7 +245,7 @@ impl Bpe {
         }
         // Byte IDs must map to their exact byte, and every merge must match its parents.
         for b in 0..256 {
-            if pieces[BYTE_BASE + b].as_slice() != [b as u8] {
+            if pieces[BYTE_BASE + b].len() != 1 || pieces[BYTE_BASE + b][0] != b as u8 {
                 return None;
             }
         }
