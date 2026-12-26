@@ -2008,6 +2008,13 @@ mod tests {
     #[test] fn soft() { assert!(t_softmax()); }
     #[test] fn adam_step() { assert!(t_adam()); }
     #[test] fn attention() { assert!(t_attention()); }
+    #[cfg(cuda)]
+    #[test]
+    fn cuda_attention_backend_is_live() {
+        let before = gpu::gemm_count();
+        assert!(t_attention());
+        assert!(gpu::gemm_count() > before, "CUDA attention test did not execute a cuBLAS GEMM");
+    }
     #[test] fn model() { assert!(t_model()); }
 }
 
