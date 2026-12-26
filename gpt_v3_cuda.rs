@@ -2193,21 +2193,86 @@ mod tests {
     #[test] fn attention() { assert!(t_attention()); }
     #[cfg(cuda)]
     #[test]
-    fn cuda_attention_backend_is_live() {
+    fn cuda_attention_backend_matches_cpu_reference() {
         let before = gpu::gemm_count();
-        assert!(t_attention());
 
-        // FULL layer 0 is intentionally local/CPU; layer 2 is global and must use cuBLAS.
+        // POCKET layer 0 and FULL layer 2 are global; local FULL layers stay on CPU.
+        // BLOCK=64 in tests, and 64*64*HD exceeds the backend's GEMM threshold.
         let layer = if POCKET { 0 } else { 2 };
         let t = 64;
-        let q = vec![0.01f32; t * D];
-        let k = vec![0.02f32; t * KV];
-        let v = vec![0.03f32; t * KV];
+        let scale = 1.0 / (HD as f32).sqrt();
+        let q: Vec<f32> = (0..t * D).map(|i| ((i * 13 % 97) as f32 * 0.01).sin()).collect();
+        let k: Vec<f32> = (0..t * KV).map(|i| ((i * 7 % 89) as f32 * 0.013).cos()).collect();
+        let v: Vec<f32> = (0..t * KV).map(|i| ((i * 11 % 83) as f32 * 0.009).sin()).collect();
         let mut att = zeros(N_HEAD * t * attention_width(layer));
         let mut ao = zeros(t * D);
-        attention_forward(&q, &k, &v, &mut att, &mut ao, t, layer, 1.0 / (HD as f32).sqrt());
+        attention_forward(&q, &k, &v, &mut att, &mut ao, t, layer, scale);
 
-        assert!(gpu::gemm_count() > before, "CUDA global attention test did not execute a cuBLAS GEMM");
+        // Independent CPU reference for GPU QK^T and P*V results.
+        let width = attention_width(layer);
+        let mut ref_att = zeros(N_HEAD * t * width);
+        let mut ref_ao = zeros(t * D);
+        for h in 0..N_HEAD {
+            let kv = h / (N_HEAD / N_KV);
+            for i in 0..t {
+                let lo = first_seen(layer, i);
+                let row = (h * BLOCK + i) * width;
+                for j in lo..=i {
+                    ref_att[row + attention_slot(layer, j, lo)] = dot(
+                        &q[i * D + h * HD..i * D + (h + 1) * HD],
+                        &k[j * KV + kv * HD..j * KV + (kv + 1) * HD],
+                    ) * scale;
+                }
+                let valid = i - lo + 1;
+                softmax(&mut ref_att[row..row + valid]);
+                for j in lo..=i {
+                    axpy(ref_att[row + attention_slot(layer, j, lo)],
+                        &v[j * KV + kv * HD..j * KV + (kv + 1) * HD],
+                        &mut ref_ao[i * D + h * HD..i * D + (h + 1) * HD]);
+                }
+            }
+        }
+        assert!(ao.iter().zip(&ref_ao).all(|(a, b)| (a - b).abs() < 2e-3),
+            "CUDA attention forward differs from CPU reference");
+        assert!(att.iter().zip(&ref_att).all(|(a, b)| (a - b).abs() < 2e-3),
+            "CUDA attention probabilities differ from CPU reference");
+
+        // Also compare all four CUDA backward GEMMs (dV, dScore, dQ, dK).
+        let dout: Vec<f32> = (0..t * D).map(|i| ((i * 5 % 71) as f32 * 0.02).cos()).collect();
+        let mut dq = zeros(t * D);
+        let mut dk = zeros(t * KV);
+        let mut dv = zeros(t * KV);
+        attention_backward(&q, &k, &v, &att, &dout, &mut dq, &mut dk, &mut dv, t, layer, scale);
+
+        let mut ref_dq = zeros(t * D);
+        let mut ref_dk = zeros(t * KV);
+        let mut ref_dv = zeros(t * KV);
+        for h in 0..N_HEAD {
+            let kv = h / (N_HEAD / N_KV);
+            for i in 0..t {
+                let dout_row = &dout[i * D + h * HD..i * D + (h + 1) * HD];
+                let mean = dot(dout_row, &ref_ao[i * D + h * HD..i * D + (h + 1) * HD]);
+                let lo = first_seen(layer, i);
+                let row = (h * BLOCK + i) * width;
+                for j in lo..=i {
+                    let prob = ref_att[row + attention_slot(layer, j, lo)];
+                    let base = j * KV + kv * HD;
+                    let ds = prob * (dot(dout_row, &v[base..base + HD]) - mean) * scale;
+                    axpy(prob, dout_row, &mut ref_dv[base..base + HD]);
+                    axpy(ds, &k[base..base + HD], &mut ref_dq[i * D + h * HD..i * D + (h + 1) * HD]);
+                    axpy(ds, &q[i * D + h * HD..i * D + (h + 1) * HD], &mut ref_dk[base..base + HD]);
+                }
+            }
+        }
+        assert!(dq.iter().zip(&ref_dq).all(|(a, b)| (a - b).abs() < 5e-3),
+            "CUDA dQ differs from CPU reference");
+        assert!(dk.iter().zip(&ref_dk).all(|(a, b)| (a - b).abs() < 5e-3),
+            "CUDA dK differs from CPU reference");
+        assert!(dv.iter().zip(&ref_dv).all(|(a, b)| (a - b).abs() < 5e-3),
+            "CUDA dV differs from CPU reference");
+        assert!(gpu::gemm_count() >= before + 48,
+            "expected 16 forward and 32 backward cuBLAS GEMMs; got {}",
+            gpu::gemm_count() - before);
     }
     #[test] fn model() { assert!(t_model()); }
 }
