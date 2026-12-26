@@ -1923,7 +1923,7 @@ fn t_generation_tokens() -> bool {
         && (MERGE_BASE..VOCAB).all(|id| tok.is_generatable(id) == !tok.pieces[id].contains(&0xff))
 }
 fn t_attention() -> bool {
-    let t = (BLOCK / 2).max(32); // deliberately shorter than BLOCK to test generation-style prefix indexing
+    let t = if cfg!(test) { (BLOCK / 2).max(32) } else { 64.min(BLOCK) }; // short prefix: tests fixed BLOCK-stride indexing without allocating a 2K quadratic matrix
     let q: Vec<f32> = (0..t * D).map(|i| ((i * 13 % 97) as f32 * 0.01).sin()).collect();
     let k: Vec<f32> = (0..t * KV).map(|i| ((i * 7 % 89) as f32 * 0.013).cos()).collect();
     let v: Vec<f32> = (0..t * KV).map(|i| ((i * 11 % 83) as f32 * 0.009).sin()).collect();
