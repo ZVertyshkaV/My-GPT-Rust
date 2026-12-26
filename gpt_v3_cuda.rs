@@ -1015,7 +1015,9 @@ fn attention_forward(q: &[f32], k: &[f32], v: &[f32], att: &mut [f32], ao: &mut 
             vh[i * HD..(i + 1) * HD].copy_from_slice(&v[i * KV + kv * HD..i * KV + (kv + 1) * HD]);
         }
         scores.fill(0.0);
-        let qk_gpu = gpu::mm(gpu::Op::Abt, &qh, &kh, &mut scores, t, t, HD);
+        // FULL local-attention ограничен 32 позициями: не считаем ради него
+        // плотную T×T матрицу. Глобальные слои используют cuBLAS.
+        let qk_gpu = !is_local(layer) && gpu::mm(gpu::Op::Abt, &qh, &kh, &mut scores, t, t, HD);
         probs.fill(0.0);
         for i in 0..t {
             let lo = first_seen(layer, i);
@@ -1033,7 +1035,7 @@ fn attention_forward(q: &[f32], k: &[f32], v: &[f32], att: &mut [f32], ao: &mut 
             probs[i * t + lo..i * t + i + 1].copy_from_slice(&att[row..row + valid]);
         }
         result.fill(0.0);
-        let pv_gpu = gpu::mm(gpu::Op::Ab, &probs, &vh, &mut result, t, HD, t);
+        let pv_gpu = !is_local(layer) && gpu::mm(gpu::Op::Ab, &probs, &vh, &mut result, t, HD, t);
         if !pv_gpu {
             for i in 0..t {
                 for j in first_seen(layer, i)..=i {
@@ -1079,8 +1081,11 @@ fn attention_backward(q: &[f32], k: &[f32], v: &[f32], att: &[f32], dout: &[f32]
 
         // dV = P^T * dO; dScore = dO * V^T.
         dval.fill(0.0); dscore.fill(0.0);
-        let dv_gpu = gpu::mm(gpu::Op::Atb, &prob, &oh, &mut dval, t, HD, t);
-        let ds_gpu = gpu::mm(gpu::Op::Abt, &oh, &vh, &mut dscore, t, t, HD);
+        // Для локального слоя CPU выполняет только 32-позиционное окно;
+        // плотные T×T GEMM оставляем глобальным слоям.
+        let use_gpu = !is_local(layer);
+        let dv_gpu = use_gpu && gpu::mm(gpu::Op::Atb, &prob, &oh, &mut dval, t, HD, t);
+        let ds_gpu = use_gpu && gpu::mm(gpu::Op::Abt, &oh, &vh, &mut dscore, t, t, HD);
 
         if dv_gpu && ds_gpu {
             ds.fill(0.0);
