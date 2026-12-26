@@ -1022,7 +1022,7 @@ fn attention_forward(q: &[f32], k: &[f32], v: &[f32], att: &mut [f32], ao: &mut 
         for i in 0..t {
             let lo = first_seen(layer, i);
             let width = attention_width(layer);
-            let row = (h * t + i) * width;
+            let row = (h * BLOCK + i) * width;
             att[row..row + width].fill(0.0);
             for j in lo..=i {
                 let score = (if qk_gpu { scores[i * t + j] } else {
@@ -1074,7 +1074,7 @@ fn attention_backward(q: &[f32], k: &[f32], v: &[f32], att: &[f32], dout: &[f32]
             oh[i * HD..(i + 1) * HD].copy_from_slice(&dout[i * D + h * HD..i * D + (h + 1) * HD]);
             let lo = first_seen(layer, i);
             let width = attention_width(layer);
-            let row = (h * t + i) * width;
+            let row = (h * BLOCK + i) * width;
             let valid = i - lo + 1;
             prob[i * t + lo..i * t + i + 1].copy_from_slice(&att[row..row + valid]);
         }
@@ -1122,7 +1122,7 @@ fn attention_backward(q: &[f32], k: &[f32], v: &[f32], att: &[f32], dout: &[f32]
                 mean += prob[i * t + j] * dot(dout_row, &vh[j * HD..(j + 1) * HD]);
             }
             let width = attention_width(layer);
-            let row = (h * t + i) * width;
+            let row = (h * BLOCK + i) * width;
             for j in lo..=i {
                 let a = att[row + attention_slot(layer, j, lo)];
                 let at = j * KV + kv * HD;
@@ -1923,25 +1923,25 @@ fn t_generation_tokens() -> bool {
         && (MERGE_BASE..VOCAB).all(|id| tok.is_generatable(id) == !tok.pieces[id].contains(&0xff))
 }
 fn t_attention() -> bool {
-    let t = 64;
+    let t = (BLOCK / 2).max(32); // deliberately shorter than BLOCK to test generation-style prefix indexing
     let q: Vec<f32> = (0..t * D).map(|i| ((i * 13 % 97) as f32 * 0.01).sin()).collect();
     let k: Vec<f32> = (0..t * KV).map(|i| ((i * 7 % 89) as f32 * 0.013).cos()).collect();
     let v: Vec<f32> = (0..t * KV).map(|i| ((i * 11 % 83) as f32 * 0.009).sin()).collect();
     let scale = 1.0 / (HD as f32).sqrt();
 
     let width = attention_width(0);
-    let mut att = zeros(N_HEAD * t * width);
+    let mut att = zeros(N_HEAD * BLOCK * width);
     let mut ao = zeros(t * D);
     attention_forward(&q, &k, &v, &mut att, &mut ao, t, 0, scale);
 
     // Independent CPU reference for forward attention.
-    let mut ref_att = zeros(N_HEAD * t * width);
+    let mut ref_att = zeros(N_HEAD * BLOCK * width);
     let mut ref_ao = zeros(t * D);
     for h in 0..N_HEAD {
         let kv = h / (N_HEAD / N_KV);
         for i in 0..t {
             let lo = first_seen(0, i);
-            let row = (h * t + i) * width;
+            let row = (h * BLOCK + i) * width;
             for j in lo..=i {
                 ref_att[row + attention_slot(0, j, lo)] = dot(
                     &q[i * D + h * HD..i * D + (h + 1) * HD],
@@ -1960,7 +1960,7 @@ fn t_attention() -> bool {
     for h in 0..N_HEAD {
         for i in 0..t {
             let lo = first_seen(0, i);
-            let row = (h * t + i) * width;
+            let row = (h * BLOCK + i) * width;
             let valid = i - lo + 1;
             let sum: f32 = att[row..row + valid].iter().sum();
             normalized &= (sum - 1.0).abs() < 1e-3;
@@ -1985,7 +1985,7 @@ fn t_attention() -> bool {
         for i in 0..t {
             let dout_row = &dout[i * D + h * HD..i * D + (h + 1) * HD];
             let mean = dot(dout_row, &ref_ao[i * D + h * HD..i * D + (h + 1) * HD]);
-            let row = (h * t + i) * width;
+            let row = (h * BLOCK + i) * width;
             for j in first_seen(0, i)..=i {
                 let a = ref_att[row + attention_slot(0, j, first_seen(0, i))];
                 let base = j * KV + kv * HD;
