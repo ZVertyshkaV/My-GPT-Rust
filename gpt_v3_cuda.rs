@@ -1606,6 +1606,10 @@ impl Model {
         }
         let Ok(step) = head[2].parse::<u64>() else { return false; };
         let Ok(loss) = head[3].parse::<f32>() else { return false; };
+        if !loss.is_finite() {
+            eprintln!("отклоняю checkpoint: loss в заголовке не является конечным числом");
+            return false;
+        }
         if body.chunks_exact(4).any(|c| {
             !f32::from_le_bytes([c[0], c[1], c[2], c[3]]).is_finite()
         }) {
@@ -1618,6 +1622,9 @@ impl Model {
         }
         self.t = step;
         self.loss = loss;
+        // load() may replace RAM weights after early stopping. Force the next GEMM
+        // to upload this exact checkpoint instead of reusing the previous VRAM copy.
+        gpu::invalidate_weights();
         true
     }
 }
