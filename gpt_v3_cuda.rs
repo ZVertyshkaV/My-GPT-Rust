@@ -1817,8 +1817,8 @@ fn print_help() {
 }
 
 fn main() {
-    // If either tokenizer file is missing, a new vocabulary must be built from real corpora.
-    if fs::metadata(MERGES_FILE).is_err() || fs::metadata(TOKENS_FILE).is_err() {
+    // If the tokenizer is missing or malformed, a new vocabulary must be built from real corpora.
+    if Bpe::load().is_none() {
         for f in ["rust_corpus.txt", "rus_corpus.txt"] {
             if fs::metadata(f).map_or(0, |m| m.len()) < MIN_CORPUS {
                 println!("Нет данных: {} отсутствует или меньше 1 МБ. Добавь настоящий корпус; словарь по коротким встроенным фразам не создаётся.", f);
