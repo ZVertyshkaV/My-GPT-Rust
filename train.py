@@ -131,8 +131,14 @@ def load_tokens(tok, path):
                 and raw and len(raw) % 2 == 0):
             values = np.frombuffer(raw, dtype="<u2")
             # Encoded text contains EOS (3) and ordinary tokens, never reserved IDs 0/1/2/4/5.
-            if values.size and int(values.max()) < VOCAB and not np.isin(values, [0, 1, 2, 4, 5]).any():
-                return values
+            if values.size and int(values.max()) < VOCAB:
+                reserved = np.asarray([0, 1, 2, 4, 5], dtype=np.uint16)
+                has_reserved = any(
+                    np.isin(values[i:i + 1_000_000], reserved).any()
+                    for i in range(0, values.size, 1_000_000)
+                )
+                if not has_reserved:
+                    return values
     except (OSError, UnicodeError, ValueError):
         pass
 
