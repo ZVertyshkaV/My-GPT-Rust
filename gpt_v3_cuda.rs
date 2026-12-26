@@ -1717,6 +1717,13 @@ fn t_generation_tokens() -> bool {
         && decode(&[BYTE_BASE + 255]).is_empty()
         && (MERGE_BASE..VOCAB).all(|id| tok.is_generatable(id) == !tok.pieces[id].contains(&0xff))
 }
+fn t_parameter_count() -> bool {
+    if POCKET {
+        TOTAL == 49_223_680
+    } else {
+        TOTAL == 50_307_072
+    }
+}
 fn t_morph() -> bool {
     crosses_morpheme("дел".as_bytes(), "ать".as_bytes()) && !crosses_morpheme("а".as_bytes(), "т".as_bytes())
         && split_words("a  b, в") == vec!["a", " ", " b", ",", " в"]
@@ -1760,10 +1767,11 @@ fn t_model() -> bool {
 }
 
 fn self_test() -> bool {
-    let tests: [(&str, fn() -> bool); 8] = [
+    let tests: [(&str, fn() -> bool); 9] = [
         ("tokenizer", t_tokenizer), ("generation tokens", t_generation_tokens),
-        ("morph", t_morph), ("rmsnorm", t_rmsnorm), ("rope", t_rope),
-        ("softmax", t_softmax), ("adam", t_adam), ("forward+backward", t_model),
+        ("parameter count", t_parameter_count), ("morph", t_morph),
+        ("rmsnorm", t_rmsnorm), ("rope", t_rope), ("softmax", t_softmax),
+        ("adam", t_adam), ("forward+backward", t_model),
     ];
     let mut all = true;
     for (name, f) in tests {
@@ -1779,6 +1787,7 @@ mod tests {
     use super::*;
     #[test] fn tokenizer() { assert!(t_tokenizer()); }
     #[test] fn generation_tokens() { assert!(t_generation_tokens()); }
+    #[test] fn parameter_count() { assert!(t_parameter_count()); }
     #[test] fn morph() { assert!(t_morph()); }
     #[test] fn rms() { assert!(t_rmsnorm()); }
     #[test] fn rotation() { assert!(t_rope()); }
