@@ -1947,7 +1947,7 @@ fn t_attention() -> bool {
     for h in 0..N_HEAD {
         for i in 0..t {
             let lo = first_seen(0, i);
-            let row = (h * BLOCK + i) * BLOCK;
+            let row = (h * t + i) * width;
             let valid = i - lo + 1;
             let sum: f32 = att[row..row + valid].iter().sum();
             normalized &= (sum - 1.0).abs() < 1e-3;
@@ -1972,7 +1972,7 @@ fn t_attention() -> bool {
         for i in 0..t {
             let dout_row = &dout[i * D + h * HD..i * D + (h + 1) * HD];
             let mean = dot(dout_row, &ref_ao[i * D + h * HD..i * D + (h + 1) * HD]);
-            let row = (h * BLOCK + i) * BLOCK;
+            let row = (h * t + i) * width;
             for j in first_seen(0, i)..=i {
                 let a = ref_att[row + attention_slot(0, j, first_seen(0, i))];
                 let base = j * KV + kv * HD;
