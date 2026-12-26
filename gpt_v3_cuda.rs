@@ -1853,6 +1853,9 @@ fn main() {
         println!("Загружен {} (шаг {})", BRAIN, model.t);
     } else if fs::metadata(BRAIN).is_ok() {
         backup_brain();
+        println!("Checkpoint {} несовместим или повреждён. Старая копия сохранена; создана новая модель.", BRAIN);
+    } else {
+        println!("Checkpoint {} не найден. Запущена новая необученная модель; сначала подготовь корпуса и выполни «обучи 1000».", BRAIN);
     }
     print_help();
 
