@@ -1442,6 +1442,7 @@ impl Model {
 
     // === GENERATE ===
     fn generate(&mut self, prompt: &[usize], max_new: usize, temp: f32, top_k: usize) -> Vec<usize> {
+        let generation_started = Instant::now();
         let mut w = Work::new(false);
         let mut seq = if prompt.is_empty() { vec![1] } else { prompt.to_vec() };
         let first = seq.len();
@@ -1486,6 +1487,10 @@ impl Model {
             }
             seq.push(pick);
         }
+        let generated = seq.len().saturating_sub(first.min(seq.len()));
+        let elapsed = generation_started.elapsed().as_secs_f32().max(1e-6);
+        eprintln!("generation: {} токенов за {:.2} с ({:.1} токенов/с; без KV-cache)",
+            generated, elapsed, generated as f32 / elapsed);
         seq.split_off(first.min(seq.len()))
     }
 
