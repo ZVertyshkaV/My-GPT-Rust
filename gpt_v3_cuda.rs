@@ -474,6 +474,8 @@ mod gpu {
     pub enum Op { Abt, Ab, Atb }
     pub fn name() -> Option<String> { None }
     pub fn set_worker(_: usize) {}
+    pub fn sync_weights(_: &[f32]) -> bool { false }
+    pub fn invalidate_weights() {}
     pub fn mm(_: Op, _: &[f32], _: &[f32], _: &mut [f32], _: usize, _: usize, _: usize) -> bool { false }
 }
 
@@ -525,6 +527,10 @@ mod gpu {
         a: H,
         b: H,
         c: H,
+        weights: H,
+        host_weights_ptr: usize,
+        host_weights_len: usize,
+        weights_valid: bool,
         out: Vec<f32>,
         name: String,
     }
@@ -604,8 +610,10 @@ mod gpu {
 
         // Отдельные cuBLAS handle, CUDA stream и буферы на каждый BATCH-воркер.
         // Благодаря этому GPU не блокируется одним общим Mutex на все четыре потока.
-        let mut workers = Vec::with_capacity(super::BATCH);
-        for i in 0..super::BATCH {
+        // Один общий CUDA-контекст: batch-потоки CPU могут параллельно готовить данные,
+        // а cuBLAS-команды сериализуются одной очередью. Это экономит VRAM на GTX 1650.
+        let mut workers = Vec::with_capacity(1);
+        for i in 0..1 {
             let mut handle = null_mut();
             status(cublas_create(&mut handle), "cublasCreate_v2")?;
             let mut stream = null_mut();
@@ -630,12 +638,22 @@ mod gpu {
                 Ok(v) => v,
                 Err(e) => { let _ = cuda_free(a); let _ = cuda_free(b); let _ = cuda_stream_destroy(stream); let _ = cublas_destroy(handle); return Err(e); }
             };
+            let weights = match alloc(cuda_malloc, super::TOTAL, "model weights") {
+                Ok(v) => v,
+                Err(e) => {
+                    let _ = cuda_free(a); let _ = cuda_free(b); let _ = cuda_free(c);
+                    let _ = cuda_stream_destroy(stream); let _ = cublas_destroy(handle);
+                    return Err(format!("не удалось разместить веса модели на GPU ({} МиБ): {}", super::TOTAL * 4 / (1024 * 1024), e));
+                }
+            };
             workers.push(Mutex::new(Gpu {
                 _runtime_module: runtime_module, _cublas_module: cublas_module,
                 cuda_free, cuda_memcpy_async, cuda_set_device,
                 cuda_stream_synchronize, cuda_stream_destroy, cublas_destroy, cublas_sgemm,
-                handle, stream, a, b, c, out: vec![0.0; MAX],
-                name: format!("NVIDIA CUDA/cuBLAS {} ({} устройств; stream {})", version, count, i),
+                handle, stream, a, b, c, weights,
+                host_weights_ptr: 0, host_weights_len: 0, weights_valid: false,
+                out: vec![0.0; MAX],
+                name: format!("NVIDIA CUDA/cuBLAS {} ({} устройств; общий контекст; веса на GPU)", version, count),
             }));
         }
         Ok(workers)
@@ -671,8 +689,46 @@ mod gpu {
         get().and_then(|workers| workers.first().map(|g| g.lock().unwrap_or_else(|e| e.into_inner()).name.clone()))
     }
 
-    /// Вычисляет матрицы на NVIDIA cuBLAS; каждый worker использует собственный CUDA stream.
-    /// Row-major преобразуется в column-major через транспонирование C^T.
+    /// Копирует весь checkpoint на устройство один раз после обновления Adam.
+    /// Далее матричные слои читают веса напрямую из VRAM, не пересылая их при каждом GEMM.
+    pub fn sync_weights(p: &[f32]) -> bool {
+        if p.len() != super::TOTAL { return false; }
+        let Some(workers) = get() else { return false };
+        let Some(lock) = workers.first() else { return false };
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let g = &mut *guard;
+        let ptr = p.as_ptr() as usize;
+        if g.weights_valid && g.host_weights_ptr == ptr && g.host_weights_len == p.len() {
+            return true;
+        }
+        let result = unsafe {
+            status((g.cuda_memcpy_async)(g.weights, p.as_ptr().cast(), p.len() * 4,
+                CUDA_MEMCPY_HOST_TO_DEVICE, g.stream), "cudaMemcpyAsync model weights")
+                .and_then(|_| status((g.cuda_stream_synchronize)(g.stream), "cudaStreamSynchronize weights"))
+        };
+        if let Err(e) = result {
+            eprintln!("не удалось загрузить веса на GPU: {}", e);
+            g.weights_valid = false;
+            return false;
+        }
+        g.host_weights_ptr = ptr;
+        g.host_weights_len = p.len();
+        g.weights_valid = true;
+        true
+    }
+
+    /// Вызывается после изменения параметров оптимизатором.
+    pub fn invalidate_weights() {
+        if let Some(workers) = get() {
+            if let Some(lock) = workers.first() {
+                let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+                g.weights_valid = false;
+            }
+        }
+    }
+
+    /// Вычисляет матрицы на NVIDIA cuBLAS; входные матрицы передаются по мере необходимости.
+    /// Матрица весов, если она является срезом p, берётся непосредственно из VRAM.
     pub fn mm(op: Op, a: &[f32], b: &[f32], out: &mut [f32], m: usize, n: usize, k: usize) -> bool {
         let Some(out_len) = m.checked_mul(n) else { return false };
         let (a_need, b_need) = match op {
@@ -702,12 +758,24 @@ mod gpu {
             // C^T = B^T * A.
             Op::Atb => (CUBLAS_OP_N, CUBLAS_OP_T, n, m, k, g.b, n, g.a, m, n),
         };
+        // Если B — срез основного вектора параметров, используем копию модели в VRAM.
+        let b_start = b.as_ptr() as usize;
+        let b_bytes = b_need * 4;
+        let cached_b = if g.weights_valid && b_start >= g.host_weights_ptr {
+            let offset = b_start - g.host_weights_ptr;
+            if offset.checked_add(b_bytes).map_or(false, |end| end <= g.host_weights_len * 4) {
+                Some(unsafe { (g.weights as *mut u8).add(offset) as H })
+            } else { None }
+        } else { None };
         let result = unsafe {
             (|| -> Result<(), String> {
                 status((g.cuda_memcpy_async)(g.a, a.as_ptr().cast(), a_need * 4, CUDA_MEMCPY_HOST_TO_DEVICE, g.stream), "cudaMemcpyAsync A H2D")?;
-                status((g.cuda_memcpy_async)(g.b, b.as_ptr().cast(), b_need * 4, CUDA_MEMCPY_HOST_TO_DEVICE, g.stream), "cudaMemcpyAsync B H2D")?;
+                if cached_b.is_none() {
+                    status((g.cuda_memcpy_async)(g.b, b.as_ptr().cast(), b_need * 4, CUDA_MEMCPY_HOST_TO_DEVICE, g.stream), "cudaMemcpyAsync B H2D")?;
+                }
+                let b_device = cached_b.unwrap_or(g.b);
                 status((g.cublas_sgemm)(g.handle, ta, tb, bm as i32, bn as i32, bk as i32,
-                    &alpha, ap.cast(), lda as i32, bp.cast(), ldb as i32, &beta, g.c.cast(), ldc as i32), "cublasSgemm")?;
+                    &alpha, b_device.cast(), lda as i32, bp.cast(), ldb as i32, &beta, g.c.cast(), ldc as i32), "cublasSgemm")?;
                 status((g.cuda_memcpy_async)(g.out.as_mut_ptr().cast(), g.c, out_len * 4, CUDA_MEMCPY_DEVICE_TO_HOST, g.stream), "cudaMemcpyAsync C D2H")?;
                 status((g.cuda_stream_synchronize)(g.stream), "cudaStreamSynchronize")?;
                 Ok(())
@@ -729,6 +797,7 @@ mod gpu {
                 let _ = (self.cuda_free)(self.a);
                 let _ = (self.cuda_free)(self.b);
                 let _ = (self.cuda_free)(self.c);
+                let _ = (self.cuda_free)(self.weights);
                 // Modules are shared by all worker contexts and live for process lifetime.
             }
         }
@@ -904,8 +973,144 @@ impl Work {
 }
 
 // === FORWARD ===
+/// Multi-head attention: QK^T и P*V выполняются cuBLAS на GPU.
+/// На CPU остаются только causal mask + softmax; при недоступном GPU есть точный fallback.
+fn attention_forward(q: &[f32], k: &[f32], v: &[f32], att: &mut [f32], ao: &mut [f32],
+    t: usize, layer: usize, scale: f32) {
+    ao.fill(0.0);
+    let mut qh = zeros(t * HD);
+    let mut kh = zeros(t * HD);
+    let mut vh = zeros(t * HD);
+    let mut scores = zeros(t * t);
+    let mut probs = zeros(t * t);
+    let mut result = zeros(t * HD);
+
+    for h in 0..N_HEAD {
+        let kv = h / (N_HEAD / N_KV);
+        qh.fill(0.0); kh.fill(0.0); vh.fill(0.0);
+        for i in 0..t {
+            qh[i * HD..(i + 1) * HD].copy_from_slice(&q[i * D + h * HD..i * D + (h + 1) * HD]);
+            kh[i * HD..(i + 1) * HD].copy_from_slice(&k[i * KV + kv * HD..i * KV + (kv + 1) * HD]);
+            vh[i * HD..(i + 1) * HD].copy_from_slice(&v[i * KV + kv * HD..i * KV + (kv + 1) * HD]);
+        }
+        scores.fill(0.0);
+        let qk_gpu = gpu::mm(gpu::Op::Abt, &qh, &kh, &mut scores, t, t, HD);
+        probs.fill(0.0);
+        for i in 0..t {
+            let lo = first_seen(layer, i);
+            let row = (h * BLOCK + i) * BLOCK;
+            att[row..row + BLOCK].fill(0.0);
+            for j in lo..=i {
+                let score = if qk_gpu { scores[i * t + j] } else {
+                    dot(&qh[i * HD..(i + 1) * HD], &kh[j * HD..(j + 1) * HD])
+                } * scale;
+                att[row + j] = score;
+            }
+            softmax(&mut att[row + lo..row + i + 1]);
+            probs[i * t + lo..i * t + i + 1].copy_from_slice(&att[row + lo..row + i + 1]);
+        }
+        result.fill(0.0);
+        let pv_gpu = gpu::mm(gpu::Op::Ab, &probs, &vh, &mut result, t, HD, t);
+        if !pv_gpu {
+            for i in 0..t {
+                for j in first_seen(layer, i)..=i {
+                    axpy(probs[i * t + j], &vh[j * HD..(j + 1) * HD], &mut result[i * HD..(i + 1) * HD]);
+                }
+            }
+        }
+        for i in 0..t {
+            ao[i * D + h * HD..i * D + (h + 1) * HD]
+                .copy_from_slice(&result[i * HD..(i + 1) * HD]);
+        }
+    }
+}
+
+/// Backward attention: dV=A^T*dO, dS=dO*V^T, dQ=dS*K, dK=dS^T*Q.
+/// Большие матричные произведения идут через cuBLAS; CPU делает softmax-Jacobian и scatter GQA.
+fn attention_backward(q: &[f32], k: &[f32], v: &[f32], att: &[f32], dout: &[f32],
+    dq: &mut [f32], dk: &mut [f32], dv: &mut [f32], t: usize, layer: usize, scale: f32) {
+    let mut qh = zeros(t * HD);
+    let mut kh = zeros(t * HD);
+    let mut vh = zeros(t * HD);
+    let mut oh = zeros(t * HD);
+    let mut prob = zeros(t * t);
+    let mut dscore = zeros(t * t);
+    let mut ds = zeros(t * t);
+    let mut dval = zeros(t * HD);
+    let mut temp = zeros(t * HD);
+
+    for h in 0..N_HEAD {
+        let kv = h / (N_HEAD / N_KV);
+        qh.fill(0.0); kh.fill(0.0); vh.fill(0.0); oh.fill(0.0); prob.fill(0.0);
+        for i in 0..t {
+            qh[i * HD..(i + 1) * HD].copy_from_slice(&q[i * D + h * HD..i * D + (h + 1) * HD]);
+            kh[i * HD..(i + 1) * HD].copy_from_slice(&k[i * KV + kv * HD..i * KV + (kv + 1) * HD]);
+            vh[i * HD..(i + 1) * HD].copy_from_slice(&v[i * KV + kv * HD..i * KV + (kv + 1) * HD]);
+            oh[i * HD..(i + 1) * HD].copy_from_slice(&dout[i * D + h * HD..i * D + (h + 1) * HD]);
+            let row = (h * BLOCK + i) * BLOCK;
+            let lo = first_seen(layer, i);
+            prob[i * t + lo..i * t + i + 1].copy_from_slice(&att[row + lo..row + i + 1]);
+        }
+
+        // dV = P^T * dO; dScore = dO * V^T.
+        dval.fill(0.0); dscore.fill(0.0);
+        let dv_gpu = gpu::mm(gpu::Op::Atb, &prob, &oh, &mut dval, t, HD, t);
+        let ds_gpu = gpu::mm(gpu::Op::Abt, &oh, &vh, &mut dscore, t, t, HD);
+
+        if dv_gpu && ds_gpu {
+            ds.fill(0.0);
+            for i in 0..t {
+                let lo = first_seen(layer, i);
+                let mut mean = 0.0f32;
+                for j in lo..=i { mean += prob[i * t + j] * dscore[i * t + j]; }
+                for j in lo..=i {
+                    ds[i * t + j] = prob[i * t + j] * (dscore[i * t + j] - mean) * scale;
+                }
+            }
+            temp.fill(0.0);
+            let dq_gpu = gpu::mm(gpu::Op::Ab, &ds, &kh, &mut temp, t, HD, t);
+            let mut dk_head = zeros(t * HD);
+            let dk_gpu = gpu::mm(gpu::Op::Atb, &ds, &qh, &mut dk_head, t, HD, t);
+            if dq_gpu && dk_gpu {
+                for i in 0..t {
+                    dq[i * D + h * HD..i * D + (h + 1) * HD]
+                        .copy_from_slice(&temp[i * HD..(i + 1) * HD]);
+                    let base = i * KV + kv * HD;
+                    axpy(1.0, &dval[i * HD..(i + 1) * HD], &mut dv[base..base + HD]);
+                    axpy(1.0, &dk_head[i * HD..(i + 1) * HD], &mut dk[base..base + HD]);
+                }
+                continue;
+            }
+        }
+
+        // CPU reference fallback, used for short sequences or a CUDA failure.
+        for i in 0..t {
+            let dout_row = &oh[i * HD..(i + 1) * HD];
+            let mut mean = dot(dout_row, &{
+                let mut z = zeros(HD);
+                for j in first_seen(layer, i)..=i {
+                    axpy(prob[i * t + j], &vh[j * HD..(j + 1) * HD], &mut z);
+                }
+                z
+            });
+            let row = (h * BLOCK + i) * BLOCK;
+            for j in first_seen(layer, i)..=i {
+                let a = att[row + j];
+                let at = j * KV + kv * HD;
+                let ds_value = a * (dot(dout_row, &vh[j * HD..(j + 1) * HD]) - mean) * scale;
+                axpy(a, dout_row, &mut dv[at..at + HD]);
+                axpy(ds_value, &kh[j * HD..(j + 1) * HD], &mut dq[i * D + h * HD..i * D + (h + 1) * HD]);
+                axpy(ds_value, &qh[i * HD..(i + 1) * HD], &mut dk[at..at + HD]);
+            }
+            let _ = &mut mean;
+        }
+    }
+}
+
 /// По w.idx (t токенов) заполняет w.logits (t x VOCAB)
 fn forward(p: &[f32], w: &mut Work) {
+    // Копируем параметры на GPU только при первом запуске/после обновления Adam.
+    let _ = gpu::sync_weights(p);
     let t = w.idx.len();
     let n = t * D;
     for (i, &id) in w.idx.iter().enumerate() {
@@ -924,24 +1129,8 @@ fn forward(p: &[f32], w: &mut Work) {
         rmsnorm(&p[o.kn..o.kn + HD], &c.kr[..t * KV], &mut c.khat, &mut c.kstd, &mut c.k);
         rope_all(&mut c.q[..n], &w.rope, N_HEAD, 1.0);
         rope_all(&mut c.k[..t * KV], &w.rope, N_KV, 1.0);
-        for h in 0..N_HEAD {
-            let g = h / (N_HEAD / N_KV);
-            for i in 0..t {
-                let lo = first_seen(l, i);
-                let row = (h * BLOCK + i) * BLOCK;
-                let a = &mut c.att[row + lo..row + i + 1];
-                let qi = &c.q[i * D + h * HD..][..HD];
-                for (j, av) in a.iter_mut().enumerate() {
-                    *av = dot(qi, &c.k[(lo + j) * KV + g * HD..][..HD]) * scale;
-                }
-                softmax(a);
-                let out = &mut c.ao[i * D + h * HD..][..HD];
-                out.fill(0.0);
-                for (j, &av) in a.iter().enumerate() {
-                    axpy(av, &c.v[(lo + j) * KV + g * HD..][..HD], out);
-                }
-            }
-        }
+        attention_forward(&c.q[..n], &c.k[..t * KV], &c.v[..t * KV],
+            &mut c.att, &mut c.ao[..n], t, l, scale);
         linear(&p[o.wo..o.wo + D * D], &c.ao[..n], &mut c.proj[..n], D, D);
         // Gated Attention на глобальных слоях
         if is_gated(l) {
@@ -1059,23 +1248,8 @@ fn backprop(p: &[f32], w: &mut Work) {
         w.dq[..n].fill(0.0);
         w.dk[..t * KV].fill(0.0);
         w.dv[..t * KV].fill(0.0);
-        for h in 0..N_HEAD {
-            let kv = h / (N_HEAD / N_KV);
-            for i in 0..t {
-                let dout = &w.tmp[i * D + h * HD..][..HD];
-                let mean = dot(dout, &c.ao[i * D + h * HD..][..HD]);
-                let row = (h * BLOCK + i) * BLOCK;
-                for s in first_seen(l, i)..=i {
-                    let a = c.att[row + s];
-                    let at = s * KV + kv * HD;
-                    let qo = i * D + h * HD;
-                    let ds = a * (dot(dout, &c.v[at..at + HD]) - mean) * scale;
-                    axpy(a, dout, &mut w.dv[at..at + HD]);
-                    axpy(ds, &c.k[at..at + HD], &mut w.dq[qo..qo + HD]);
-                    axpy(ds, &c.q[qo..qo + HD], &mut w.dk[at..at + HD]);
-                }
-            }
-        }
+        attention_backward(&c.q[..n], &c.k[..t * KV], &c.v[..t * KV], &c.att,
+            &w.tmp[..n], &mut w.dq[..n], &mut w.dk[..t * KV], &mut w.dv[..t * KV], t, l, scale);
         rope_all(&mut w.dq[..n], &w.rope, N_HEAD, -1.0);
         rope_all(&mut w.dk[..t * KV], &w.rope, N_KV, -1.0);
         w.dqr[..n].fill(0.0);
@@ -1228,6 +1402,7 @@ impl Model {
             let lr = LR * (self.t as f32 / WARMUP).min(1.0) * cosine;
             adam(&mut self.p, &total, &mut self.m, &mut self.v, self.t, lr);
             decay(&mut self.p, 1.0 - lr * WEIGHT_DECAY);
+            gpu::invalidate_weights();
             self.loss = loss;
             eprintln!("step {}/{} loss {:.4}  {:.1} с/шаг", step, steps, loss, clock.elapsed().as_secs_f32());
             clock = Instant::now();
@@ -1847,8 +2022,12 @@ fn main() {
     println!("Обучение: batch={} окна, block={} токенов; GEMM от 250 тыс. операций отправляется в CUDA/cuBLAS; прочие операции (нормализация, attention, softmax и часть backward) пока CPU", BATCH, BLOCK);
     println!("BPE: словарь {} (спец 6 + байты 256 + merges {})", VOCAB, bpe().merges.len());
     match gpu::name() {
-        Some(n) => println!("CUDA/cuBLAS GPU: {} (матричные операции на NVIDIA; остальная математика CPU)", n),
-        None => println!("Считаю на CPU"),
+        Some(n) => println!("CUDA/cuBLAS GPU: {}", n),
+        None if cfg!(cuda) => {
+            eprintln!("ОШИБКА: CUDA-сборка не смогла открыть NVIDIA GPU. На CPU тихо не переключаюсь. Проверь драйвер, CUDA Toolkit/cuBLAS и переменную CPU.");
+            return;
+        }
+        None => println!("CUDA не собрана: работаю на CPU"),
     }
     if model.load(BRAIN) {
         println!("Загружен {} (шаг {})", BRAIN, model.t);
