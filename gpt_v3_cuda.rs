@@ -530,7 +530,7 @@ mod gpu {
     }
     unsafe impl Send for Gpu {}
 
-    const MAX: usize = 1 << 23; // 8M float32 = 32 MiB на буфер; хватает для матриц vocab x D при D=768
+    const MAX: usize = super::VOCAB * super::D; // ровно 8192x768 = 6 291 456 float32 (24 МиБ); максимальный входной блок
     const CUDA_MEMCPY_HOST_TO_DEVICE: i32 = 1;
     const CUDA_MEMCPY_DEVICE_TO_HOST: i32 = 2;
     const CUBLAS_OP_N: i32 = 0;
@@ -683,7 +683,7 @@ mod gpu {
         let (Some(a_need), Some(b_need)) = (a_need, b_need) else { return false };
         let work = out_len.checked_mul(k).unwrap_or(usize::MAX);
         if a_need > MAX || b_need > MAX || out_len > MAX || a.len() < a_need || b.len() < b_need || out.len() < out_len
-            || m == 0 || n == 0 || k == 0 || work < 1_000_000
+            || m == 0 || n == 0 || k == 0 || work < 250_000
             || m > i32::MAX as usize || n > i32::MAX as usize || k > i32::MAX as usize {
             return false;
         }
@@ -1844,7 +1844,7 @@ fn main() {
     println!("Модель {}: {} параметров ({:.3} млн)", mode, TOTAL, TOTAL as f64 / 1_000_000.0);
     println!("Архитектура: {} слоёв × {} прохода с общими весами; D={}, F={}, vocab={}", N_LAYER, LOOP, D, F, VOCAB);
     println!("Важно: LOOP повторно использует те же веса и не умножает число параметров.");
-    println!("Обучение: batch={} окна, block={} токенов; матричные операции CUDA/cuBLAS, остальные вычисления CPU", BATCH, BLOCK);
+    println!("Обучение: batch={} окна, block={} токенов; GEMM от 250 тыс. операций отправляется в CUDA/cuBLAS; прочие операции (нормализация, attention, softmax и часть backward) пока CPU", BATCH, BLOCK);
     println!("BPE: словарь {} (спец 6 + байты 256 + merges {})", VOCAB, bpe().merges.len());
     match gpu::name() {
         Some(n) => println!("CUDA/cuBLAS GPU: {} (матричные операции на NVIDIA; остальная математика CPU)", n),
