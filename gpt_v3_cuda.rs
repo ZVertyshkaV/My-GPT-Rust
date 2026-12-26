@@ -20,12 +20,12 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 const N_LAYER: usize = 6;
 const LOOP: usize = 2; // те же слои прогоняются дважды (Loop Transformer)
-const D: usize = 384;
+const D: usize = 736; // увеличенная ширина для модели около 50 млн параметров
 const N_HEAD: usize = 4; // Q-головы
 const N_KV: usize = 2; // K/V-головы: пара Q-голов делит одну
 const HD: usize = D / N_HEAD; // 96; смена голов меняет формат весов
 const KV: usize = N_KV * HD;
-const F: usize = 1024;
+const F: usize = 2048; // ширина SwiGLU FFN для модели около 50 млн параметров
 const BLOCK: usize = 128; // окно обучения (как задано в ТЗ)
 const CTX: usize = BLOCK;
 const VOCAB: usize = 8192;
@@ -46,7 +46,7 @@ const NORM_EPS: f32 = 1e-5;
 const MAX_STEPS: usize = 50000;
 // Позволяет остановить обучение командой «стоп» или «выход» из другого потока ввода.
 static STOP_TRAINING: AtomicBool = AtomicBool::new(false);
-const BRAIN: &str = if POCKET { "brain_v5.bin" } else { "brain_v5_full.bin" };
+const BRAIN: &str = if POCKET { "brain_v6.bin" } else { "brain_v6_full.bin" };
 const MEMORY: &str = "memory.txt";
 const MERGES_FILE: &str = "vocab_v5.txt";
 const TOKENS_FILE: &str = "tokens_v5.txt";
@@ -95,7 +95,7 @@ const fn layout(l: usize) -> Off {
     Off { norm1, qn, kn, wq, wk, wv, wg, wo, norm2, gate, up, down, end: down + D * F }
 }
 
-const VERSION: &str = if POCKET { "v5p" } else { "v5f" };
+const VERSION: &str = if POCKET { "v6p" } else { "v6f" };
 const EMB: usize = 0;
 const LNF: usize = layout(N_LAYER - 1).end;
 const HEAD: usize = LNF + D;
@@ -530,7 +530,7 @@ mod gpu {
     }
     unsafe impl Send for Gpu {}
 
-    const MAX: usize = 1 << 22; // 4M float32 = 16 MiB на буфер
+    const MAX: usize = 1 << 23; // 8M float32 = 32 MiB на буфер; хватает для матриц vocab x D при D=736
     const CUDA_MEMCPY_HOST_TO_DEVICE: i32 = 1;
     const CUDA_MEMCPY_DEVICE_TO_HOST: i32 = 2;
     const CUBLAS_OP_N: i32 = 0;
@@ -1829,8 +1829,12 @@ fn main() {
     }
     init_tokenizer();
     let mut model = Model::new();
-    println!("GPT BPE: {} параметров, словарь {} (спец 6 + байты 256 + merges {})", TOTAL, VOCAB, bpe().merges.len());
-    println!("Обучение: batch={} (4 окна), block={} токенов; CPU target=native", BATCH, BLOCK);
+    let mode = if POCKET { "POCKET" } else { "FULL" };
+    println!("Модель {}: {} параметров ({:.3} млн)", mode, TOTAL, TOTAL as f64 / 1_000_000.0);
+    println!("Архитектура: {} слоёв × {} прохода с общими весами; D={}, F={}, vocab={}", N_LAYER, LOOP, D, F, VOCAB);
+    println!("Важно: LOOP повторно использует те же веса и не умножает число параметров.");
+    println!("Обучение: batch={} окна, block={} токенов; матричные операции CUDA/cuBLAS, остальные вычисления CPU", BATCH, BLOCK);
+    println!("BPE: словарь {} (спец 6 + байты 256 + merges {})", VOCAB, bpe().merges.len());
     match gpu::name() {
         Some(n) => println!("CUDA/cuBLAS GPU: {} (матричные операции на NVIDIA; остальная математика CPU)", n),
         None => println!("Считаю на CPU"),
