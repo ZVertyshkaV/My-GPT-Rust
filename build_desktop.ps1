@@ -1,8 +1,14 @@
+param(
+    [switch]$Full
+)
+
 $ErrorActionPreference = 'Stop'
 Set-Location -LiteralPath $PSScriptRoot
 
 Write-Host 'Шаг 1/2: собираю модель CUDA/cuBLAS...' -ForegroundColor Cyan
-& (Join-Path $PSScriptRoot 'build_cuda.ps1')
+$buildArgs = @{}
+if ($Full) { $buildArgs.Full = $true }
+& (Join-Path $PSScriptRoot 'build_cuda.ps1') @buildArgs
 if ($LASTEXITCODE -ne 0 -or -not (Test-Path (Join-Path $PSScriptRoot 'gpt_cuda.exe'))) {
     throw 'Не удалось собрать gpt_cuda.exe. Исправь ошибку CUDA/Rust выше.'
 }
