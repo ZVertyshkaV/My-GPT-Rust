@@ -57,13 +57,13 @@ CUDA ускоряет только поддерживаемые крупные �
 Для сборки GUI (требуется `csc.exe` из .NET Framework Developer Pack или Visual Studio Build Tools):
 
 ```powershell
-.\\build_desktop.ps1
+.\build_desktop.ps1
 ```
 
 Полная архитектура с GUI:
 
 ```powershell
-.\\build_desktop.ps1 -Full
+.\build_desktop.ps1 -Full
 ```
 
 ## Сборка и тесты без CUDA
