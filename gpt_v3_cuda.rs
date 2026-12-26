@@ -1703,7 +1703,13 @@ fn read_tokens(path: &str) -> Vec<u16> {
     let mut bytes = 0u64;
     loop {
         raw.clear();
-        let n = reader.read_until(b'\n', &mut raw).unwrap_or(0);
+        let n = match reader.read_until(b'\n', &mut raw) {
+            Ok(n) => n,
+            Err(e) => {
+                eprintln!("ошибка чтения корпуса {} после {} байт: {}", path, bytes, e);
+                return Vec::new();
+            }
+        };
         bytes += n as u64;
         if n == 0 || bytes > MAX_SOURCE_BYTES || all.len() >= MAX_TRAIN_TOKENS {
             break;
