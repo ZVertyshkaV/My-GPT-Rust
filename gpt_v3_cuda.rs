@@ -393,7 +393,7 @@ impl Bpe {
     fn decode(&self, ids: &[usize]) -> String {
         let mut bytes = Vec::new();
         for &id in ids {
-            if (BYTE_BASE..VOCAB).contains(&id) {
+            if (BYTE_BASE..VOCAB).contains(&id) && !self.pieces[id].contains(&0xff) {
                 bytes.extend_from_slice(&self.pieces[id]);
             }
         }
@@ -1713,6 +1713,7 @@ fn t_generation_tokens() -> bool {
     let tok = bpe();
     (0..SPECIAL).all(|id| tok.is_generatable(id) == (id == 3))
         && !tok.is_generatable(BYTE_BASE + 255)
+        && decode(&[BYTE_BASE + 255]).is_empty()
         && (MERGE_BASE..VOCAB).all(|id| tok.is_generatable(id) == !tok.pieces[id].contains(&0xff))
 }
 fn t_morph() -> bool {
