@@ -26,3 +26,6 @@ brain.txt
 rus_corpus.txt
 rust_corpus.txt
 eng_corpus.txt
+
+memory.txt
+*.tmp
