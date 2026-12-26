@@ -1,50 +1,39 @@
 # Authentication Analysis — My-GPT-Rust
 
-## Audit status
+## Scope and result
 
-**Status: BLOCKED — source code is not available in the repository yet.**
+This repository contains a local Rust language-model application with a C# desktop interface and optional NVIDIA CUDA/cuBLAS acceleration. The inspected source does not establish that the application has user accounts, login, OAuth, JWT, API-key authentication, or a remote authentication server.
 
-Repository inspected: `ZVertyshkaV/My-GPT-Rust`  
-Visibility: Private  
-Default branch: `main`  
-Repository size at inspection: 0 KB
+**Conclusion:** no authentication mechanism was identified in the inspected local application source. This is not a full security certification; dependencies, the desktop UI source, build environment, and runtime behavior require separate review.
 
-The repository currently contains no committed source files or documentation. Therefore, this report does **not** claim that the application implements authentication, login, sessions, API keys, OAuth, JWT, refresh tokens, or any other credential mechanism.
+## Inspected areas
 
-## Findings
+- `gpt_v3_cuda.rs`: model execution, tokenizer, local checkpoint and memory-file handling, CUDA/cuBLAS FFI.
+- `.gitignore`: local model files, corpora, environment files, and user memory exclusions.
+- `build_cuda.ps1`: local Windows build and CUDA DLL discovery.
 
-| Area | Finding |
-|---|---|
-| Authentication components | Cannot determine; source files are not present. |
-| Request flow | Cannot trace; no HTTP/API handlers or client request code is available. |
-| Credential storage | Cannot verify; no configuration or storage code is present. |
-| Token issuance | Cannot verify; no identity provider or token-generation code is present. |
-| Token validation | Cannot verify; no middleware, guards, or validation routines are present. |
-| Token refresh/revocation | Cannot verify. |
-| Transport security | Cannot verify; network code and deployment configuration are absent. |
+## Security-relevant observations
 
-## What must be inspected after source upload
+1. **Local memory file:** the application writes user-provided examples to `memory.txt`. This file must remain local and excluded from version control.
+2. **Model checkpoints:** checkpoint files contain model parameters and optimizer state. They are local artifacts and should not be committed unless intentionally publishing a model release.
+3. **Training data:** corpus files and token caches may contain third-party or user-provided text. Keep them out of source commits unless licensing and privacy have been reviewed.
+4. **Secrets:** no remote credential flow was identified in the inspected Rust source. Continue to keep real API keys, passwords, private keys, and `.env` files out of the repository.
+5. **Native CUDA FFI:** CUDA and cuBLAS calls use unsafe foreign-function interfaces. Runtime error handling and buffer-size checks are present in the matrix path, but this does not replace testing on the target GPU and driver.
 
-1. **Entry points and components** — application startup, UI login screens (if any), API clients, server routes, middleware, and configuration loading.
-2. **Request flow** — where credentials originate, how requests are constructed, where authentication headers/cookies are attached, and how failures are handled.
-3. **Credential handling** — whether passwords, API keys, client secrets, or tokens are stored in source files, environment variables, OS credential storage, or configuration files.
-4. **Token lifecycle** — token format, issuer, audience, expiration, signature verification, refresh, logout, and revocation behavior.
-5. **Security controls** — HTTPS/TLS, secret redaction in logs, least-privilege scopes, and protection against accidentally committing secrets.
+## Important limitations
 
-## Expected deliverable after source upload
+- This report does not prove that every file in every branch is free of secrets.
+- It does not audit the complete C# desktop interface or third-party dependencies.
+- It does not verify the machine's filesystem permissions or Windows account security.
+- It does not establish GPU correctness or performance.
 
-A code-backed analysis should identify:
+## Recommended checks
 
-- exact source files, functions, and classes responsible for authentication;
-- a step-by-step request sequence from sign-in (or startup) to an authenticated request;
-- the exact credential and token types used, where they are stored, and when they are transmitted;
-- validation and expiration behavior;
-- concrete security gaps, each tied to the relevant code location.
-
-## Important
-
-Do not upload real passwords, access tokens, private keys, or production secrets to the repository. If a configuration example is needed, use placeholders such as `YOUR_API_TOKEN` and provide a safe `.env.example` file instead of a real `.env`.
+- Review every new file before committing it.
+- Keep `memory.txt`, checkpoints, corpora, token caches, and local binaries out of Git.
+- Run Rust tests and a CPU-vs-CUDA numerical comparison on the target machine.
+- Review the desktop application source and dependency inventory before distributing releases.
 
 ---
 
-*This is a preliminary repository-availability report, not a completed authentication security audit.*
+*Updated after source upload; this document is a limited static review, not a penetration test or security guarantee.*
