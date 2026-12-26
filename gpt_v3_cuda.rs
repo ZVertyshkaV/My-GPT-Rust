@@ -20,12 +20,12 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 const N_LAYER: usize = 6;
 const LOOP: usize = 2; // те же слои прогоняются дважды (Loop Transformer)
-const D: usize = 736; // увеличенная ширина для модели около 50 млн параметров
-const N_HEAD: usize = 4; // Q-головы
-const N_KV: usize = 2; // K/V-головы: пара Q-голов делит одну
-const HD: usize = D / N_HEAD; // 184; смена голов меняет формат весов
+const D: usize = 768; // hidden size для модели около 50 млн параметров
+const N_HEAD: usize = 8; // Q-головы
+const N_KV: usize = 4; // K/V-головы: пара Q-голов делит одну
+const HD: usize = D / N_HEAD; // 96; смена голов меняет формат весов
 const KV: usize = N_KV * HD;
-const F: usize = 2048; // ширина SwiGLU FFN для модели около 50 млн параметров
+const F: usize = 1856; // ширина SwiGLU FFN для модели около 50 млн параметров
 const BLOCK: usize = 128; // окно обучения (как задано в ТЗ)
 const CTX: usize = BLOCK;
 const VOCAB: usize = 8192;
@@ -530,7 +530,7 @@ mod gpu {
     }
     unsafe impl Send for Gpu {}
 
-    const MAX: usize = 1 << 23; // 8M float32 = 32 MiB на буфер; хватает для матриц vocab x D при D=736
+    const MAX: usize = 1 << 23; // 8M float32 = 32 MiB на буфер; хватает для матриц vocab x D при D=768
     const CUDA_MEMCPY_HOST_TO_DEVICE: i32 = 1;
     const CUDA_MEMCPY_DEVICE_TO_HOST: i32 = 2;
     const CUBLAS_OP_N: i32 = 0;
@@ -1719,9 +1719,9 @@ fn t_generation_tokens() -> bool {
 }
 fn t_parameter_count() -> bool {
     if POCKET {
-        TOTAL == 49_223_680
+        TOTAL == 49_163_136
     } else {
-        TOTAL == 50_307_072
+        TOTAL == 50_342_784
     }
 }
 fn t_morph() -> bool {
