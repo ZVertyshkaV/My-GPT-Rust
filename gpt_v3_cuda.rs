@@ -37,7 +37,11 @@ const ATTN_RES: f32 = if POCKET { 0.0 } else { 0.1 };
 const CLAMP: f32 = if POCKET { f32::MAX } else { 10.0 };
 const MTP_WEIGHT: f32 = 0.3;
 const ROPE_BASE: f32 = 10000.0;
-const BATCH: usize = 1; // один micro-batch: ограничиваем RAM на длинном контексте
+const BATCH: usize = 1; // один Work: не дублируем многогигабайтные активации
+const ACCUM_STEPS: usize = 4; // четыре окна на один optimizer step, Work переиспользуется
+const MEMORY_EVERY: usize = 64; // memory.txt получает лишь 1/64 окон, если файл достаточно длинный
+const EARLY_STOP_PATIENCE: usize = 20; // проверки раз в 200 шагов
+const EARLY_STOP_MIN_DELTA: f32 = 0.001;
 const LR: f32 = 0.0003; // ниже LR для длинных последовательностей и micro-batch=1
 const BETA1: f32 = 0.9;
 const BETA2: f32 = 0.999;
@@ -236,7 +240,9 @@ impl Bpe {
                 || v[0] < BYTE_BASE || v[1] < BYTE_BASE || v[0] >= v[2] || v[1] >= v[2] {
                 return None;
             }
-            ranks.insert((v[0], v[1]), merges.len());
+            if ranks.insert((v[0], v[1]), merges.len()).is_some() {
+                return None; // повторяющаяся пара делает BPE ranks неоднозначными
+            }
             merges.push((v[0], v[1]));
         }
         // словарь другого размера не принимается
@@ -1296,18 +1302,21 @@ fn backprop(p: &[f32], w: &mut Work) {
 }
 
 // === ADAM ===
-/// m, v: моменты; t: номер шага; clipping по общей норме до 1.0
-fn adam(p: &mut [f32], g: &[f32], m: &mut [f32], v: &mut [f32], t: u64, lr: f32) {
-    let norm = g.iter().map(|x| (*x as f64) * (*x as f64)).sum::<f64>().sqrt() as f32;
+/// Adam с clipping по глобальной норме. Возвращает исходную норму градиента (до clipping).
+/// Bias correction считается через f64/exp_m1: без u64 -> i32 переполнения в powi(t).
+fn adam(p: &mut [f32], g: &[f32], m: &mut [f32], v: &mut [f32], t: u64, lr: f32) -> f64 {
+    let norm = g.iter().map(|x| (*x as f64) * (*x as f64)).sum::<f64>().sqrt();
     let clip = if norm > 1.0 { 1.0 / norm } else { 1.0 };
-    let e = t as i32;
-    let (bc1, bc2) = (1.0 - BETA1.powi(e), 1.0 - BETA2.powi(e));
+    let step = (t.max(1)) as f64;
+    let bc1 = (-(step * (BETA1 as f64).ln()).exp_m1()) as f32;
+    let bc2 = (-(step * (BETA2 as f64).ln()).exp_m1()) as f32;
     for i in 0..p.len() {
-        let gi = g[i] * clip;
+        let gi = (g[i] as f64 * clip) as f32;
         m[i] = BETA1 * m[i] + (1.0 - BETA1) * gi;
         v[i] = BETA2 * v[i] + (1.0 - BETA2) * gi * gi;
         p[i] -= lr * (m[i] / bc1) / ((v[i] / bc2).sqrt() + EPS);
     }
+    norm
 }
 
 /// Weight decay только для матриц: векторы норм не трогаются
@@ -1367,17 +1376,37 @@ impl Model {
 
     // === TRAIN ===
     /// Окна берутся по очереди из источников (код, русский, память)
-    fn validate(&self, w: &mut Work, val: &[Vec<u16>]) {
-        let names = ["код", "русский"];
-        for (d, name) in val.iter().zip(names) {
-            let mut sum = 0.0;
-            for k in 0..8 {
-                fill_window(w, d, k * (d.len() - BLOCK - 1) / 8);
-                forward(&self.p, w);
-                sum += cross_entropy(&w.logits[..BLOCK * VOCAB], &w.tgt, &mut w.dlogits[..BLOCK * VOCAB], 1.0);
-            }
-            eprintln!("проверка на незнакомом тексте ({}): loss {:.4}", name, sum / 8.0);
+    fn validate(&self, w: &mut Work, val: &[(String, Vec<u16>)]) -> Option<f32> {
+        if val.is_empty() {
+            eprintln!("validation недоступна: отложенных данных недостаточно");
+            return None;
         }
+        let mut total = 0.0f32;
+        let mut domains = 0usize;
+        for (name, d) in val {
+            if d.len() <= BLOCK + 1 {
+                eprintln!("validation {} пропущена: слишком короткий отложенный фрагмент", name);
+                continue;
+            }
+            let max_start = d.len() - BLOCK - 1;
+            let mut sum = 0.0f32;
+            for k in 0..8 {
+                let start = k * max_start / 7;
+                fill_window(w, d, start);
+                forward(&self.p, w);
+                let loss = cross_entropy(&w.logits[..BLOCK * VOCAB], &w.tgt, &mut w.dlogits[..BLOCK * VOCAB], 1.0);
+                if !loss.is_finite() {
+                    eprintln!("validation {} вернула NaN/Inf", name);
+                    return None;
+                }
+                sum += loss;
+            }
+            let domain_loss = sum / 8.0;
+            eprintln!("проверка на незнакомом тексте ({}): loss {:.4}", name, domain_loss);
+            total += domain_loss;
+            domains += 1;
+        }
+        if domains == 0 { None } else { Some(total / domains as f32) }
     }
 
     fn train(&mut self, set: &Data, steps: usize) {
@@ -1390,27 +1419,44 @@ impl Model {
         let mut total = zeros(TOTAL);
         let mut turn = 0usize;
         let mut clock = Instant::now();
+        let best_path = format!("{}.best", BRAIN);
+        let mut best_val = self.validate(&mut workers[0], &set.val);
+        let mut stale_checks = 0usize;
+        if best_val.is_some() {
+            if let Err(e) = self.save(&best_path) {
+                eprintln!("не удалось сохранить начальный best-checkpoint: {}", e);
+            }
+        }
         for step in 1..=steps {
             if STOP_TRAINING.load(Ordering::Relaxed) {
                 eprintln!("\nОбучение остановлено. Сохраняю веса...");
                 break;
             }
-            for w in workers.iter_mut() {
-                // Русский корпус: 75%; Rust: 25%. Если есть memory.txt, одно из 8 окон берётся из памяти.
-                let slot = turn % 8;
-                let src = if data.len() > 2 && slot == 7 { 2 } else if slot >= 6 { 0 } else { 1 };
-                turn += 1;
-                let d = &data[src];
-                let start = (self.rng.next() % (d.len() - BLOCK) as u64) as usize;
-                fill_window(w, d, start);
-            }
             total.fill(0.0);
             let mut loss = 0.0;
-            for (worker_id, w) in workers.iter_mut().enumerate() {
-                gpu::set_worker(worker_id);
-                backprop(&self.p, w);
-                axpy(1.0 / BATCH as f32, &w.grad, &mut total);
-                loss += w.loss / BATCH as f32;
+            // Gradient accumulation: веса не обновляются между micro-окнами;
+            // один Work повторно используется, поэтому пик RAM почти не растёт.
+            for _micro in 0..ACCUM_STEPS {
+                for w in workers.iter_mut() {
+                    let slot = turn % MEMORY_EVERY;
+                    let src = if data.len() > 2 && slot == MEMORY_EVERY - 1 {
+                        2
+                    } else if slot >= MEMORY_EVERY * 3 / 4 {
+                        0
+                    } else {
+                        1
+                    };
+                    turn += 1;
+                    let d = &data[src];
+                    let start = (self.rng.next() % (d.len() - BLOCK) as u64) as usize;
+                    fill_window(w, d, start);
+                }
+                for (worker_id, w) in workers.iter_mut().enumerate() {
+                    gpu::set_worker(worker_id);
+                    backprop(&self.p, w);
+                    axpy(1.0 / (BATCH * ACCUM_STEPS) as f32, &w.grad, &mut total);
+                    loss += w.loss / (BATCH * ACCUM_STEPS) as f32;
+                }
             }
             if !loss.is_finite() || total.iter().any(|x| !x.is_finite()) {
                 eprintln!("\nloss взорвался, уменьши LR (веса после этого шага не менялись)");
@@ -1421,17 +1467,38 @@ impl Model {
             let progress = (self.t as f32 / PLAN_STEPS).min(1.0);
             let cosine = 0.1 + 0.45 * (1.0 + (std::f32::consts::PI * progress).cos());
             let lr = LR * (self.t as f32 / WARMUP).min(1.0) * cosine;
-            adam(&mut self.p, &total, &mut self.m, &mut self.v, self.t, lr);
+            let grad_norm = adam(&mut self.p, &total, &mut self.m, &mut self.v, self.t, lr);
             decay(&mut self.p, 1.0 - lr * WEIGHT_DECAY);
             gpu::invalidate_weights();
             self.loss = loss;
             let step_seconds = clock.elapsed().as_secs_f32().max(1e-6);
-            let tokens_per_second = (BATCH * BLOCK) as f32 / step_seconds;
-            eprintln!("step {}/{} loss {:.4}  {:.1} с/шаг  {:.0} токенов/с  GPU GEMM={}",
-                step, steps, loss, step_seconds, tokens_per_second, gpu::gemm_count());
-            if step % 200 == 0 {
-                self.validate(&mut workers[0], &set.val);
+            let tokens_per_second = (BATCH * ACCUM_STEPS * BLOCK) as f32 / step_seconds;
+            eprintln!("step {}/{} loss {:.4} grad_norm {:.3e}  {:.1} с/шаг  {:.0} токенов/с  GPU GEMM={}",
+                self.t, steps, loss, grad_norm, step_seconds, tokens_per_second, gpu::gemm_count());
+            if self.t % 200 == 0 {
+                let val_loss = self.validate(&mut workers[0], &set.val);
+                if let Some(current) = val_loss {
+                    if best_val.map_or(true, |best| current < best - EARLY_STOP_MIN_DELTA) {
+                        best_val = Some(current);
+                        stale_checks = 0;
+                        if let Err(e) = self.save(&best_path) {
+                            eprintln!("не удалось сохранить best-checkpoint: {}", e);
+                        } else {
+                            eprintln!("best validation loss: {:.4}", current);
+                        }
+                    } else {
+                        stale_checks += 1;
+                        eprintln!("early stopping: без улучшения {}/{} проверок", stale_checks, EARLY_STOP_PATIENCE);
+                    }
+                }
                 self.save_report();
+                if val_loss.is_some() && stale_checks >= EARLY_STOP_PATIENCE {
+                    eprintln!("early stopping: восстанавливаю лучший checkpoint {}", best_path);
+                    if !self.load(&best_path) {
+                        eprintln!("не удалось восстановить best-checkpoint; оставляю последний checkpoint");
+                    }
+                    break;
+                }
             }
             clock = Instant::now();
         }
@@ -1684,7 +1751,7 @@ fn repeat_to_window(mut v: Vec<u16>) -> Vec<u16> {
 
 struct Data {
     train: Vec<Vec<u16>>, // Rust, русский, (память)
-    val: Vec<Vec<u16>>,   // отложенные 2% Rust и русского: на них модель не учится
+    val: Vec<(String, Vec<u16>)>, // имя домена сохраняется вместе с отложенным фрагментом
 }
 
 fn load_data(rust_file: Option<&str>) -> Option<Data> {
@@ -1713,16 +1780,24 @@ fn load_data(rust_file: Option<&str>) -> Option<Data> {
         return None;
     }
     let mut val = Vec::new();
-    for d in train.iter_mut() {
+    for (name, index) in [("код", 0usize), ("русский", 1usize)] {
+        let d = &mut train[index];
         let cut = d.len() / 50;
         if cut > BLOCK * 4 {
-            val.push(d.split_off(d.len() - cut));
+            val.push((name.to_string(), d.split_off(d.len() - cut)));
+        } else {
+            println!("validation для {} отключена: отложенный фрагмент меньше минимального окна", name);
         }
     }
     let mut train: Vec<Vec<u16>> = train.into_iter().map(repeat_to_window).collect();
     if let Ok(mem) = fs::read_to_string(MEMORY) {
         if !mem.trim().is_empty() {
-            train.push(repeat_to_window(encode(&mem).iter().map(|&i| i as u16).collect()));
+            let memory_tokens: Vec<u16> = encode(&mem).iter().map(|&i| i as u16).collect();
+            if memory_tokens.len() >= BLOCK + 1 {
+                train.push(memory_tokens);
+            } else {
+                println!("memory.txt пока слишком короткий для отдельного окна обучения; он сохранён, но пока не используется");
+            }
         }
     }
     Some(Data { train, val })
@@ -2045,8 +2120,12 @@ fn t_softmax() -> bool {
 }
 fn t_adam() -> bool {
     let (mut p, mut m, mut v) = ([1.0f32], [0.0f32], [0.0f32]);
-    adam(&mut p, &[0.5], &mut m, &mut v, 1, 0.1);
-    p[0] < 1.0
+    let first = adam(&mut p, &[0.5], &mut m, &mut v, 1, 0.1);
+    let mut p2 = [1.0f32];
+    let (mut m2, mut v2) = ([0.0f32], [0.0f32]);
+    let huge = adam(&mut p2, &[0.5], &mut m2, &mut v2, u64::MAX, 0.1);
+    p[0] < 1.0 && p[0].is_finite() && first.is_finite()
+        && p2[0].is_finite() && huge.is_finite()
 }
 #[cfg(test)]
 fn t_model() -> bool {
@@ -2157,8 +2236,8 @@ fn main() {
     println!("Модель {}: {} параметров ({:.3} млн)", mode, TOTAL, TOTAL as f64 / 1_000_000.0);
     println!("Архитектура: {} слоёв × {} прохода с общими весами; D={}, F={}, vocab={}, контекст={}", N_LAYER, LOOP, D, F, VOCAB, CTX);
     println!("Важно: LOOP повторно использует те же веса и не умножает число параметров.");
-    println!("Контекст 2048; FULL хранит локальные attention-строки компактно (32 позиции), micro-batch=1 экономит RAM.");
-    println!("Обучение: micro-batch={} окно, block={} токенов; LR={}, warmup={}, план={} шагов; линейные слои и глобальный attention через CUDA/cuBLAS, локальное окно 32 — компактный CPU-путь", BATCH, BLOCK, LR, WARMUP, PLAN_STEPS);
+    println!("Контекст 2048; FULL хранит локальные attention-строки компактно (32 позиции).");
+    println!("Обучение: micro-batch={} × accumulation={} окон, effective={} токенов/optimizer step; LR={}, warmup={}, cosine-план={} шагов; Adam/decay на CPU", BATCH, ACCUM_STEPS, BATCH * ACCUM_STEPS * BLOCK, LR, WARMUP, PLAN_STEPS);
     println!("BPE: словарь {} (спец 6 + байты 256 + merges {})", VOCAB, bpe().merges.len());
     match gpu::name() {
         Some(n) => println!("CUDA/cuBLAS GPU: {}", n),
