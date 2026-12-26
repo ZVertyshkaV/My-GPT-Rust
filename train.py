@@ -3,7 +3,7 @@
   python train.py export     сделать model50.gguf
   python train.py gen "текст"
 """
-import array, math, os, re, struct, sys, time
+import array, hashlib, math, os, re, struct, sys, time
 import numpy as np
 import torch
 import torch.nn as nn
@@ -104,30 +104,38 @@ class Tokenizer:
             if 6 <= int(i) < VOCAB and b"\xff" not in self.pieces[int(i)]
         ).decode("utf-8", "replace")
 
+def token_cache_key(path):
+    """Связывает Python-кэш с корпусом и точным содержимым обеих таблиц BPE."""
+    h = hashlib.sha256()
+    for name in (path, "vocab_v5.txt", "tokens_v5.txt"):
+        st = os.stat(name)
+        h.update(os.path.normcase(os.path.abspath(name)).encode("utf-8"))
+        h.update(f"{st.st_size}:{st.st_mtime_ns}\0".encode("ascii"))
+    for name in ("vocab_v5.txt", "tokens_v5.txt"):
+        with open(name, "rb") as f:
+            for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                h.update(chunk)
+    return h.hexdigest()
+
+
 def load_tokens(tok, path):
-    """Берёт кэш только если корпус и обе таблицы токенизатора не новее него."""
-    newest = max(
-        os.path.getmtime(path),
-        os.path.getmtime("vocab_v5.txt"),
-        os.path.getmtime("tokens_v5.txt"),
-    )
-    for cache in (path + ".u16", path + ".tok"):
-        if not os.path.exists(cache) or os.path.getmtime(cache) < newest:
-            continue
-        try:
-            raw = open(cache, "rb").read()
-            if cache.endswith(".tok"):
-                sep = raw.find(b"\n")
-                if sep < 0 or not raw[:sep].startswith(b"tokcache-v2:"):
-                    continue
-                raw = raw[sep + 1:]
-            if not raw or len(raw) % 2:
-                continue
+    """Python использует собственный подписанный кэш и никогда не принимает Rust .tok/.u16."""
+    cache = path + ".py.u16"
+    key = token_cache_key(path)
+    try:
+        with open(cache, "rb") as f:
+            header = f.readline().decode("ascii").strip().split(":")
+            raw = f.read()
+        if (len(header) == 3 and header[0] == "pytorch-tokcache-v1"
+                and header[1] == key and hashlib.sha256(raw).hexdigest() == header[2]
+                and raw and len(raw) % 2 == 0):
             values = np.frombuffer(raw, dtype="<u2")
-            if values.size and int(values.max()) < VOCAB:
+            # Encoded text contains EOS (3) and ordinary tokens, never reserved IDs 0/1/2/4/5.
+            if values.size and int(values.max()) < VOCAB and not np.isin(values, [0, 1, 2, 4, 5]).any():
                 return values
-        except (OSError, ValueError):
-            continue
+    except (OSError, UnicodeError, ValueError):
+        pass
+
     print(f"Режу {path} на токены (один раз, это может занять много минут)...", flush=True)
     out = array.array("H")
     with open(path, encoding="utf-8", errors="replace", newline="") as f:
@@ -138,9 +146,17 @@ def load_tokens(tok, path):
                 out.append(3)
             if n % 200_000 == 0:
                 print(f"  {n} строк", flush=True)
-    with open(path + ".u16", "wb") as f:
-        out.tofile(f)
-    return np.frombuffer(out, dtype=np.uint16)
+
+    raw = out.tobytes()
+    header = f"pytorch-tokcache-v1:{key}:{hashlib.sha256(raw).hexdigest()}\n"
+    tmp = cache + ".tmp"
+    with open(tmp, "wb") as f:
+        f.write(header.encode("ascii"))
+        f.write(raw)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, cache)
+    return np.frombuffer(raw, dtype="<u2")
 
 # ---------- модель: GQA + RoPE + QK-Norm + SwiGLU + RMSNorm ----------
 class RMS(nn.Module):
