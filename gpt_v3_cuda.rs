@@ -26,7 +26,7 @@ const N_KV: usize = 4; // K/V-головы: пара Q-голов делит о�
 const HD: usize = D / N_HEAD; // 96; смена голов меняет формат весов
 const KV: usize = N_KV * HD;
 const F: usize = 1856; // ширина SwiGLU FFN для модели около 50 млн параметров
-const BLOCK: usize = 128; // окно обучения (как задано в ТЗ)
+const BLOCK: usize = 2048; // контекст 2K; окна обучения и генерации
 const CTX: usize = BLOCK;
 const VOCAB: usize = 8192;
 // сборка pocket: только то, что умеет llama.cpp (архитектура qwen3)
@@ -37,8 +37,8 @@ const ATTN_RES: f32 = if POCKET { 0.0 } else { 0.1 };
 const CLAMP: f32 = if POCKET { f32::MAX } else { 10.0 };
 const MTP_WEIGHT: f32 = 0.3;
 const ROPE_BASE: f32 = 10000.0;
-const BATCH: usize = 4;
-const LR: f32 = 0.001;
+const BATCH: usize = 1; // один micro-batch: ограничиваем RAM на длинном контексте
+const LR: f32 = 0.0003; // ниже LR для длинных последовательностей и micro-batch=1
 const BETA1: f32 = 0.9;
 const BETA2: f32 = 0.999;
 const EPS: f32 = 1e-8;
@@ -50,8 +50,8 @@ const BRAIN: &str = if POCKET { "brain_v6.bin" } else { "brain_v6_full.bin" };
 const MEMORY: &str = "memory.txt";
 const MERGES_FILE: &str = "vocab_v5.txt";
 const TOKENS_FILE: &str = "tokens_v5.txt";
-const PLAN_STEPS: f32 = 20000.0; // на столько шагов рассчитано затухание LR
-const WARMUP: f32 = 200.0;
+const PLAN_STEPS: f32 = 50000.0; // график для увеличенного числа токенов на шаг
+const WARMUP: f32 = 500.0;
 const WEIGHT_DECAY: f32 = 0.05;
 const MIN_CORPUS: u64 = 1024 * 1024; // меньше этого словарь строить нельзя
 const BPE_BYTES: u64 = 8 * 1024 * 1024; // сколько корпуса читать для словаря
@@ -538,7 +538,7 @@ mod gpu {
     }
     unsafe impl Send for Gpu {}
 
-    const MAX: usize = super::VOCAB * super::D; // ровно 8192x768 = 6 291 456 float32 (24 МиБ); максимальный входной блок
+    const MAX: usize = super::BLOCK * super::VOCAB; // 2048x8192 = 16 777 216 float32 (64 МиБ); покрывает logits и attention
     const CUDA_MEMCPY_HOST_TO_DEVICE: i32 = 1;
     const CUDA_MEMCPY_DEVICE_TO_HOST: i32 = 2;
     const CUBLAS_OP_N: i32 = 0;
@@ -876,9 +876,10 @@ fn rmsnorm_back(gamma: &[f32], grad: &mut [f32], hat: &[f32], rstd: &[f32], dy: 
     }
 }
 
-/// p-RoPE: theta растёт с длиной контекста; при ctx=128 это обычные 10000
-fn rope_base(ctx: usize) -> f32 {
-    ROPE_BASE * (ctx as f32 / 128.0).sqrt()
+/// Стандартный RoPE base остаётся неизменным при расширении контекста:
+/// так старые веса, обученные на 128 токенах, сохраняют прежнюю геометрию позиций.
+fn rope_base(_ctx: usize) -> f32 {
+    ROPE_BASE
 }
 
 /// Таблица cos/sin для позиций
@@ -914,9 +915,19 @@ fn rope_all(x: &mut [f32], table: &[(f32, f32)], heads: usize, sign: f32) {
     }
 }
 
-/// Первая позиция, которую видит токен i в слое l
+/// Первая позиция, которую видит токен i в слое l.
 fn first_seen(l: usize, i: usize) -> usize {
     if is_local(l) { i.saturating_sub(WINDOW - 1) } else { 0 }
+}
+
+/// Ширина сохранённой attention-строки: локальным слоям хватает WINDOW элементов.
+const fn attention_width(l: usize) -> usize {
+    if is_local(l) { WINDOW } else { BLOCK }
+}
+
+/// Смещение в компактной attention-матрице.
+fn attention_slot(l: usize, j: usize, lo: usize) -> usize {
+    if is_local(l) { j - lo } else { j }
 }
 
 // === MODEL: предаллоцированные буферы ===
@@ -952,13 +963,16 @@ impl Work {
         let n = BLOCK * D;
         let nk = BLOCK * KV;
         let layers = (0..N_LAYER * LOOP)
-            .map(|_| Cache {
-                hat1: zeros(n), rstd1: zeros(BLOCK), n1: zeros(n),
-                qr: zeros(n), qhat: zeros(n), qstd: zeros(BLOCK * N_HEAD), q: zeros(n),
-                kr: zeros(nk), khat: zeros(nk), kstd: zeros(BLOCK * N_KV), k: zeros(nk),
-                v: zeros(nk), att: zeros(N_HEAD * BLOCK * BLOCK), ao: zeros(n), proj: zeros(n), og: zeros(n),
-                hat2: zeros(n), rstd2: zeros(BLOCK), n2: zeros(n),
-                gate: zeros(BLOCK * F), up: zeros(BLOCK * F), act: zeros(BLOCK * F),
+            .map(|pass| {
+                let att_width = attention_width(pass % N_LAYER);
+                Cache {
+                    hat1: zeros(n), rstd1: zeros(BLOCK), n1: zeros(n),
+                    qr: zeros(n), qhat: zeros(n), qstd: zeros(BLOCK * N_HEAD), q: zeros(n),
+                    kr: zeros(nk), khat: zeros(nk), kstd: zeros(BLOCK * N_KV), k: zeros(nk),
+                    v: zeros(nk), att: zeros(N_HEAD * BLOCK * att_width), ao: zeros(n), proj: zeros(n), og: zeros(n),
+                    hat2: zeros(n), rstd2: zeros(BLOCK), n2: zeros(n),
+                    gate: zeros(BLOCK * F), up: zeros(BLOCK * F), act: zeros(BLOCK * F),
+                }
             })
             .collect();
         let big = |yes: bool, len: usize| if yes { zeros(len) } else { Vec::new() };
@@ -1005,16 +1019,18 @@ fn attention_forward(q: &[f32], k: &[f32], v: &[f32], att: &mut [f32], ao: &mut 
         probs.fill(0.0);
         for i in 0..t {
             let lo = first_seen(layer, i);
-            let row = (h * BLOCK + i) * BLOCK;
-            att[row..row + BLOCK].fill(0.0);
+            let width = attention_width(layer);
+            let row = (h * t + i) * width;
+            att[row..row + width].fill(0.0);
             for j in lo..=i {
                 let score = (if qk_gpu { scores[i * t + j] } else {
                     dot(&qh[i * HD..(i + 1) * HD], &kh[j * HD..(j + 1) * HD])
                 }) * scale;
-                att[row + j] = score;
+                att[row + attention_slot(layer, j, lo)] = score;
             }
-            softmax(&mut att[row + lo..row + i + 1]);
-            probs[i * t + lo..i * t + i + 1].copy_from_slice(&att[row + lo..row + i + 1]);
+            let valid = i - lo + 1;
+            softmax(&mut att[row..row + valid]);
+            probs[i * t + lo..i * t + i + 1].copy_from_slice(&att[row..row + valid]);
         }
         result.fill(0.0);
         let pv_gpu = gpu::mm(gpu::Op::Ab, &probs, &vh, &mut result, t, HD, t);
@@ -1054,9 +1070,11 @@ fn attention_backward(q: &[f32], k: &[f32], v: &[f32], att: &[f32], dout: &[f32]
             kh[i * HD..(i + 1) * HD].copy_from_slice(&k[i * KV + kv * HD..i * KV + (kv + 1) * HD]);
             vh[i * HD..(i + 1) * HD].copy_from_slice(&v[i * KV + kv * HD..i * KV + (kv + 1) * HD]);
             oh[i * HD..(i + 1) * HD].copy_from_slice(&dout[i * D + h * HD..i * D + (h + 1) * HD]);
-            let row = (h * BLOCK + i) * BLOCK;
             let lo = first_seen(layer, i);
-            prob[i * t + lo..i * t + i + 1].copy_from_slice(&att[row + lo..row + i + 1]);
+            let width = attention_width(layer);
+            let row = (h * t + i) * width;
+            let valid = i - lo + 1;
+            prob[i * t + lo..i * t + i + 1].copy_from_slice(&att[row..row + valid]);
         }
 
         // dV = P^T * dO; dScore = dO * V^T.
@@ -1098,9 +1116,10 @@ fn attention_backward(q: &[f32], k: &[f32], v: &[f32], att: &[f32], dout: &[f32]
             for j in lo..=i {
                 mean += prob[i * t + j] * dot(dout_row, &vh[j * HD..(j + 1) * HD]);
             }
-            let row = (h * BLOCK + i) * BLOCK;
+            let width = attention_width(layer);
+            let row = (h * t + i) * width;
             for j in lo..=i {
-                let a = att[row + j];
+                let a = att[row + attention_slot(layer, j, lo)];
                 let at = j * KV + kv * HD;
                 let ds_value = a * (dot(dout_row, &vh[j * HD..(j + 1) * HD]) - mean) * scale;
                 axpy(a, dout_row, &mut dv[at..at + HD]);
@@ -1380,18 +1399,11 @@ impl Model {
                 let start = (self.rng.next() % (d.len() - BLOCK) as u64) as usize;
                 fill_window(w, d, start);
             }
-            let p = &self.p;
-            std::thread::scope(|s| {
-                for (worker_id, w) in workers.iter_mut().enumerate() {
-                    s.spawn(move || {
-                        gpu::set_worker(worker_id);
-                        backprop(p, w);
-                    });
-                }
-            });
             total.fill(0.0);
             let mut loss = 0.0;
-            for w in workers.iter() {
+            for (worker_id, w) in workers.iter_mut().enumerate() {
+                gpu::set_worker(worker_id);
+                backprop(&self.p, w);
                 axpy(1.0 / BATCH as f32, &w.grad, &mut total);
                 loss += w.loss / BATCH as f32;
             }
@@ -1898,33 +1910,34 @@ fn t_generation_tokens() -> bool {
         && (MERGE_BASE..VOCAB).all(|id| tok.is_generatable(id) == !tok.pieces[id].contains(&0xff))
 }
 fn t_attention() -> bool {
-    let t = BLOCK;
+    let t = 64;
     let q: Vec<f32> = (0..t * D).map(|i| ((i * 13 % 97) as f32 * 0.01).sin()).collect();
     let k: Vec<f32> = (0..t * KV).map(|i| ((i * 7 % 89) as f32 * 0.013).cos()).collect();
     let v: Vec<f32> = (0..t * KV).map(|i| ((i * 11 % 83) as f32 * 0.009).sin()).collect();
     let scale = 1.0 / (HD as f32).sqrt();
 
-    let mut att = zeros(N_HEAD * BLOCK * BLOCK);
+    let width = attention_width(0);
+    let mut att = zeros(N_HEAD * t * width);
     let mut ao = zeros(t * D);
     attention_forward(&q, &k, &v, &mut att, &mut ao, t, 0, scale);
 
     // Independent CPU reference for forward attention.
-    let mut ref_att = zeros(N_HEAD * BLOCK * BLOCK);
+    let mut ref_att = zeros(N_HEAD * t * width);
     let mut ref_ao = zeros(t * D);
     for h in 0..N_HEAD {
         let kv = h / (N_HEAD / N_KV);
         for i in 0..t {
             let lo = first_seen(0, i);
-            let row = (h * BLOCK + i) * BLOCK;
+            let row = (h * t + i) * width;
             for j in lo..=i {
-                ref_att[row + j] = dot(
+                ref_att[row + attention_slot(0, j, lo)] = dot(
                     &q[i * D + h * HD..i * D + (h + 1) * HD],
                     &k[j * KV + kv * HD..j * KV + (kv + 1) * HD],
                 ) * scale;
             }
-            softmax(&mut ref_att[row + lo..row + i + 1]);
+            softmax(&mut ref_att[row..row + i - lo + 1]);
             for j in lo..=i {
-                axpy(ref_att[row + j], &v[j * KV + kv * HD..j * KV + (kv + 1) * HD],
+                axpy(ref_att[row + attention_slot(0, j, lo)], &v[j * KV + kv * HD..j * KV + (kv + 1) * HD],
                     &mut ref_ao[i * D + h * HD..i * D + (h + 1) * HD]);
             }
         }
@@ -1935,10 +1948,10 @@ fn t_attention() -> bool {
         for i in 0..t {
             let lo = first_seen(0, i);
             let row = (h * BLOCK + i) * BLOCK;
-            let sum: f32 = att[row + lo..row + i + 1].iter().sum();
+            let valid = i - lo + 1;
+            let sum: f32 = att[row..row + valid].iter().sum();
             normalized &= (sum - 1.0).abs() < 1e-3;
-            normalized &= att[row..row + lo].iter().all(|x| x.abs() < 1e-7);
-            normalized &= att[row + i + 1..row + BLOCK].iter().all(|x| x.abs() < 1e-7);
+            normalized &= att[row + valid..row + width].iter().all(|x| x.abs() < 1e-7);
         }
     }
     let forward_close = ao.iter().zip(&ref_ao).all(|(a, b)| (a - b).abs() < 2e-3)
@@ -1961,7 +1974,7 @@ fn t_attention() -> bool {
             let mean = dot(dout_row, &ref_ao[i * D + h * HD..i * D + (h + 1) * HD]);
             let row = (h * BLOCK + i) * BLOCK;
             for j in first_seen(0, i)..=i {
-                let a = ref_att[row + j];
+                let a = ref_att[row + attention_slot(0, j, first_seen(0, i))];
                 let base = j * KV + kv * HD;
                 let ds = a * (dot(dout_row, &v[base..base + HD]) - mean) * scale;
                 axpy(a, dout_row, &mut ref_dv[base..base + HD]);
@@ -2007,7 +2020,9 @@ fn t_rope() -> bool {
     let same_len = (dot(&x, &x) - dot(&orig, &orig)).abs() < 1e-3;
     rope(&mut x, &table[5 * HD / 2..6 * HD / 2], -1.0);
     same_len && x.iter().zip(&orig).all(|(a, b)| (a - b).abs() < 1e-5)
-        && (rope_base(128) - 10000.0).abs() < 0.5 && (rope_base(256) - 14142.1).abs() < 1.0
+        && (rope_base(128) - 10000.0).abs() < 0.5
+        && (rope_base(256) - 10000.0).abs() < 0.5
+        && (rope_base(2048) - 10000.0).abs() < 0.5
 }
 fn t_softmax() -> bool {
     let mut a = [1000.0, 1001.0, 999.0];
@@ -2115,9 +2130,10 @@ fn main() {
     let mut model = Model::new();
     let mode = if POCKET { "POCKET" } else { "FULL" };
     println!("Модель {}: {} параметров ({:.3} млн)", mode, TOTAL, TOTAL as f64 / 1_000_000.0);
-    println!("Архитектура: {} слоёв × {} прохода с общими весами; D={}, F={}, vocab={}", N_LAYER, LOOP, D, F, VOCAB);
+    println!("Архитектура: {} слоёв × {} прохода с общими весами; D={}, F={}, vocab={}, контекст={}", N_LAYER, LOOP, D, F, VOCAB, CTX);
     println!("Важно: LOOP повторно использует те же веса и не умножает число параметров.");
-    println!("Обучение: batch={} окна, block={} токенов; линейные слои и матричная часть attention/backward идут через CUDA/cuBLAS; RMSNorm, RoPE, softmax, активации, loss и Adam пока CPU", BATCH, BLOCK);
+    println!("Контекст 2048; FULL хранит локальные attention-строки компактно (32 позиции), micro-batch=1 экономит RAM.");
+    println!("Обучение: micro-batch={} окно, block={} токенов; LR={}, warmup={}, план={} шагов; линейные слои и матричная часть attention/backward через CUDA/cuBLAS", BATCH, BLOCK, LR, WARMUP, PLAN_STEPS);
     println!("BPE: словарь {} (спец 6 + байты 256 + merges {})", VOCAB, bpe().merges.len());
     match gpu::name() {
         Some(n) => println!("CUDA/cuBLAS GPU: {}", n),
