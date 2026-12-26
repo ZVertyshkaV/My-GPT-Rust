@@ -19,6 +19,7 @@ MICRO = 4 if TINY else 16          # окон за один проход по в
 STEPS = 30000                      # на столько шагов рассчитано затухание LR
 LR, WARMUP = 6e-4, 1000
 PRINT, CHECK = 100, 500
+EARLY_STOP_PATIENCE, EARLY_STOP_MIN_DELTA = 20, 0.001
 CKPT, TABLE = "brain50.pt", "loss.csv"
 DEV = "cuda" if torch.cuda.is_available() else "cpu"
 
@@ -40,6 +41,9 @@ class Tokenizer:
             self.ranks[(a, b)] = len(self.new)
             self.new.append(c)
         self.cache = {}
+        # Резервные/специальные ID не должны попадать в обычную генерацию.
+        self.invalid_ids = {0, 1, 2, 4, 5}
+        self.invalid_ids.update(i for i in range(6, VOCAB) if b"\xff" in self.pieces[i])
 
     def word(self, w):
         hit = self.cache.get(w)
@@ -67,17 +71,35 @@ class Tokenizer:
         return [i for w in WORDS.findall(text) for i in self.word(w)]
 
     def decode(self, ids):
-        return b"".join(self.pieces[i] for i in ids if i >= 6).decode("utf-8", "replace")
+        return b"".join(
+            self.pieces[i] for i in ids
+            if 6 <= int(i) < VOCAB and b"\xff" not in self.pieces[int(i)]
+        ).decode("utf-8", "replace")
 
 def load_tokens(tok, path):
-    """Берёт готовый кэш (свой или от Rust-версии), иначе режет текст на токены."""
-    newest = max(os.path.getmtime(path), os.path.getmtime("vocab_v5.txt"))
+    """Берёт кэш только если корпус и обе таблицы токенизатора не новее него."""
+    newest = max(
+        os.path.getmtime(path),
+        os.path.getmtime("vocab_v5.txt"),
+        os.path.getmtime("tokens_v5.txt"),
+    )
     for cache in (path + ".u16", path + ".tok"):
-        if os.path.exists(cache) and os.path.getmtime(cache) >= newest:
+        if not os.path.exists(cache) or os.path.getmtime(cache) < newest:
+            continue
+        try:
             raw = open(cache, "rb").read()
             if cache.endswith(".tok"):
-                raw = raw[raw.index(b"\n") + 1:]
-            return np.frombuffer(raw, dtype="<u2")
+                sep = raw.find(b"\n")
+                if sep < 0:
+                    continue
+                raw = raw[sep + 1:]
+            if not raw or len(raw) % 2:
+                continue
+            values = np.frombuffer(raw, dtype="<u2")
+            if values.size and int(values.max()) < VOCAB:
+                return values
+        except (OSError, ValueError):
+            continue
     print(f"Режу {path} на токены (один раз, это может занять много минут)...", flush=True)
     out = array.array("H")
     with open(path, encoding="utf-8", errors="replace", newline="") as f:
@@ -165,9 +187,10 @@ def windows(data, starts):
     return to_device([data[s:s + BLOCK + 1] for s in starts])
 
 # ---------- обучение ----------
-def save(model, opt, step):
-    torch.save({"model": model.state_dict(), "opt": opt.state_dict(), "step": step}, CKPT + ".tmp")
-    os.replace(CKPT + ".tmp", CKPT)
+def save(model, opt, step, path=CKPT):
+    tmp = path + ".tmp"
+    torch.save({"model": model.state_dict(), "opt": opt.state_dict(), "step": step}, tmp)
+    os.replace(tmp, path)
 
 def train(steps_limit):
     tok = Tokenizer()
@@ -212,6 +235,8 @@ def train(steps_limit):
     rng = np.random.default_rng()
     micro, total, count, t0 = MICRO, 0.0, 0, time.time()
     end = step + steps_limit
+    best_path = CKPT[:-3] + ".best.pt"
+    best_metric, stale_checks = None, 0
     p = np.array(weights) / sum(weights)
     # HOURS=10 python train.py: сам остановится и сохранится (для Kaggle)
     stop_at = time.time() + float(os.environ.get("HOURS", "1e9")) * 3600
@@ -259,7 +284,24 @@ def train(steps_limit):
                             f.write("шаг;loss;код;русский;gemini;web\n")
                         f.write(f"{step};{total / count:.3f};" + ";".join(
                             f"{val[n]:.3f}" if n in val else "" for n in ("код", "русский", "gemini", "web")) + "\n")
+                    metric = float(sum(val.values()) / len(val)) if val else float("inf")
+                    if math.isfinite(metric):
+                        if best_metric is None or metric < best_metric - EARLY_STOP_MIN_DELTA:
+                            best_metric, stale_checks = metric, 0
+                            save(model, opt, step, best_path)
+                            print(f"  лучший validation loss: {metric:.4f}")
+                        else:
+                            stale_checks += 1
+                            print(f"  early stopping: без улучшения {stale_checks}/{EARLY_STOP_PATIENCE}")
                     save(model, opt, step)
+                    if best_metric is not None and stale_checks >= EARLY_STOP_PATIENCE:
+                        print("  early stopping: восстанавливаю лучший checkpoint")
+                        best = torch.load(best_path, map_location=DEV, weights_only=True)
+                        model.load_state_dict(best["model"])
+                        opt.load_state_dict(best["opt"])
+                        step = int(best["step"])
+                        save(model, opt, step)
+                        break
                 total, count, t0 = 0.0, 0, time.time()
     except KeyboardInterrupt:
         print("\nОстановлено, сохраняю...")
@@ -287,7 +329,10 @@ def generate(model, tok, text, n=200, temp=0.7, top_k=40):
     ids = tok.encode(text) or [3]
     start = len(ids)
     for _ in range(n):
-        logits = model(torch.tensor([ids[-BLOCK:]], device=next(model.parameters()).device))[0, -1]
+        logits = model(torch.tensor([ids[-BLOCK:]], device=next(model.parameters()).device))[0, -1].clone()
+        if tok.invalid_ids:
+            blocked = torch.tensor(sorted(tok.invalid_ids), device=logits.device, dtype=torch.long)
+            logits[blocked] = -torch.inf
         if temp <= 0:
             nxt = int(logits.argmax())
         else:
@@ -309,7 +354,10 @@ def export(path="model50.gguf"):
             extra += 1
     show = lambda bs: "".join(chars[b] for b in bs)
     names = ["<pad>", "<unk>", "<bos>", "<eos>", "<rust>", "<rus>"]
-    tokens = names + [show(tok.pieces[i]) for i in range(6, VOCAB)]
+    tokens = names + [
+        show(tok.pieces[i]) if i not in tok.invalid_ids else f"<unused{i}>"
+        for i in range(6, VOCAB)
+    ]
     merges = [show(tok.pieces[a]) + " " + show(tok.pieces[b]) for a, b in tok.ranks]
 
     def s(x):
@@ -322,7 +370,7 @@ def export(path="model50.gguf"):
     st = lambda k, v: kv(k, 8, s(v))
     arr = lambda k, kind, n, body: kv(k, 9, struct.pack("<IQ", kind, n) + body)
     meta = [st("general.architecture", "qwen3"), st("general.name", "my-gpt-50m"),
-            u32("general.file_type", 1), u32("qwen3.context_length", 1024), u32("qwen3.embedding_length", DIM),
+            u32("general.file_type", 1), u32("qwen3.context_length", BLOCK), u32("qwen3.embedding_length", DIM),
             u32("qwen3.feed_forward_length", FFN), u32("qwen3.block_count", LAYERS),
             u32("qwen3.attention.head_count", HEADS), u32("qwen3.attention.head_count_kv", KV),
             u32("qwen3.attention.key_length", HD), u32("qwen3.attention.value_length", HD),
@@ -332,7 +380,10 @@ def export(path="model50.gguf"):
             u32("tokenizer.ggml.bos_token_id", 2), u32("tokenizer.ggml.eos_token_id", 3),
             kv("tokenizer.ggml.add_bos_token", 7, b"\0"),
             arr("tokenizer.ggml.tokens", 8, len(tokens), b"".join(map(s, tokens))),
-            arr("tokenizer.ggml.token_type", 5, VOCAB, struct.pack(f"<{VOCAB}i", *([3] * 6 + [1] * (VOCAB - 6)))),
+            arr("tokenizer.ggml.token_type", 5, VOCAB, struct.pack(
+                f"<{VOCAB}i",
+                *([5, 2, 3, 3, 4, 4] + [5 if i in tok.invalid_ids else 1 for i in range(6, VOCAB)])
+            )),
             arr("tokenizer.ggml.merges", 8, len(merges), b"".join(map(s, merges)))]
 
     infos, blobs, offset = [], [], 0
