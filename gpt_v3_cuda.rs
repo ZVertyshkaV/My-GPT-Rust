@@ -387,6 +387,12 @@ impl Bpe {
         }
         String::from_utf8_lossy(&bytes).into_owned()
     }
+
+    /// Разрешаем только реальные текстовые токены и EOS.
+    /// Пустышки словаря содержат 0xFF и не встречаются в корректном UTF-8 корпусе.
+    fn is_generatable(&self, id: usize) -> bool {
+        id == 3 || ((BYTE_BASE..VOCAB).contains(&id) && !self.pieces[id].contains(&0xff))
+    }
 }
 
 fn init_tokenizer() {
@@ -1237,12 +1243,17 @@ impl Model {
             let recent_start = seq.len().saturating_sub(BLOCK);
             let mut seen = std::collections::HashSet::new();
             seen.extend(seq[recent_start..].iter().copied());
-            top.extend(w.logits[last..last + VOCAB].iter().enumerate().map(|(id,&logit)| {
-                let adjusted = if seen.contains(&id) { if logit >= 0.0 { logit / 1.05 } else { logit * 1.05 } } else { logit };
-                (adjusted, id)
-            }));
+            top.extend(w.logits[last..last + VOCAB].iter().enumerate()
+                .filter(|(id, _)| bpe().is_generatable(*id))
+                .map(|(id, &logit)| {
+                    let adjusted = if seen.contains(&id) { if logit >= 0.0 { logit / 1.05 } else { logit * 1.05 } } else { logit };
+                    (adjusted, id)
+                }));
+            if top.is_empty() {
+                break;
+            }
             top.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
-            top.truncate(top_k);
+            top.truncate(top_k.max(1).min(top.len()));
             let mx = top[0].0;
             let probs: Vec<f32> = top.iter().map(|x| ((x.0-mx)/temp.max(0.05)).exp()).collect();
             let denom: f32 = probs.iter().sum();
@@ -1257,7 +1268,7 @@ impl Model {
                 }
                 r -= pr;
             }
-            if pick == 0 || pick == 3 {
+            if pick == 3 {
                 break;
             }
             seq.push(pick);
@@ -1269,8 +1280,11 @@ impl Model {
     /// Заголовок, затем строки p, m, v; запись через tmp + rename
     fn save(&self, path: &str) -> io::Result<()> {
         let tmp = format!("{}.tmp", path);
+        let fingerprint = tokenizer_fingerprint().ok_or_else(|| io::Error::new(
+            io::ErrorKind::InvalidData, "не удалось вычислить отпечаток токенизатора"
+        ))?;
         let mut f = BufWriter::new(File::create(&tmp)?);
-        writeln!(f, "{} {} {} {}", VERSION, TOTAL, self.t, self.loss)?;
+        writeln!(f, "{} {} {} {} {}", VERSION, TOTAL, self.t, self.loss, fingerprint)?;
         for vec in [&self.p, &self.m, &self.v] {
             for x in vec {
                 f.write_all(&x.to_le_bytes())?;
@@ -1292,30 +1306,71 @@ impl Model {
         let Some(end) = data.iter().position(|&b| b == b'\n') else { return false };
         let head: Vec<&str> = std::str::from_utf8(&data[..end]).unwrap_or("").split_whitespace().collect();
         let body = &data[end + 1..];
-        if head.len() < 4 || head[0] != VERSION || head[1].parse::<usize>() != Ok(TOTAL) || body.len() != TOTAL * 12 {
+        if (head.len() != 4 && head.len() != 5)
+            || head[0] != VERSION
+            || head[1].parse::<usize>() != Ok(TOTAL)
+            || body.len() != TOTAL * 12 {
+            return false;
+        }
+        if head.len() == 5 && tokenizer_fingerprint().as_deref() != Some(head[4]) {
+            eprintln!("отклоняю веса: словарь токенизатора отличается от словаря, с которым они были сохранены");
+            return false;
+        }
+        if head.len() == 4 {
+            eprintln!("предупреждение: старый файл весов не содержит отпечатка токенизатора; загружаю без проверки совместимости");
+        }
+        let Ok(step) = head[2].parse::<u64>() else { return false; };
+        let Ok(loss) = head[3].parse::<f32>() else { return false; };
+        if body.chunks_exact(4).any(|c| {
+            !f32::from_le_bytes([c[0], c[1], c[2], c[3]]).is_finite()
+        }) {
+            eprintln!("отклоняю веса: обнаружены NaN или бесконечные значения");
             return false;
         }
         let mut values = body.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]));
         for vec in [&mut self.p, &mut self.m, &mut self.v] {
             vec.iter_mut().zip(&mut values).for_each(|(x, v)| *x = v);
         }
-        self.t = head[2].parse().unwrap_or(0);
-        self.loss = head[3].parse().unwrap_or(f32::NAN);
+        self.t = step;
+        self.loss = loss;
         true
     }
 }
 
-/// Отпечаток корпуса и словаря: если совпал, кэш токенов годится
+/// FNV-1a по небольшим файлам словаря; корпус целиком в память не загружается.
+fn hash_file(path: &str) -> Option<u64> {
+    let mut file = File::open(path).ok()?;
+    let mut hash = 0xcbf29ce484222325u64;
+    let mut buffer = [0u8; 8192];
+    loop {
+        let n = file.read(&mut buffer).ok()?;
+        if n == 0 { break; }
+        for &byte in &buffer[..n] {
+            hash ^= byte as u64;
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+    }
+    Some(hash)
+}
+
+/// Идентификатор пары файлов, определяющих отображение token ID -> bytes.
+fn tokenizer_fingerprint() -> Option<String> {
+    Some(format!("{:016x}-{:016x}", hash_file(MERGES_FILE)?, hash_file(TOKENS_FILE)?))
+}
+
+/// Отпечаток корпуса и обоих файлов словаря: старый кэш не переживает смену токенизатора.
 fn stamp(path: &str) -> String {
     let one = |p: &str| {
         fs::metadata(p)
             .map(|m| {
-                let t = m.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
+                let t = m.modified().ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map_or(0, |d| d.as_nanos());
                 format!("{}-{}", m.len(), t)
             })
-            .unwrap_or_default()
+            .unwrap_or_else(|_| "missing".to_string())
     };
-    format!("{} {}", one(path), one(MERGES_FILE))
+    format!("tokcache-v2:{}:{}:{}", one(path), one(MERGES_FILE), tokenizer_fingerprint().unwrap_or_else(|| "missing".to_string()))
 }
 
 fn read_cache(cache: &str, key: &str) -> Option<Vec<u16>> {
@@ -1324,11 +1379,21 @@ fn read_cache(cache: &str, key: &str) -> Option<Vec<u16>> {
     if &data[..end] != key.as_bytes() {
         return None;
     }
-    Some(data[end + 1..].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect())
+    let payload = &data[end + 1..];
+    if payload.len() % 2 != 0 {
+        return None;
+    }
+    let tokens: Vec<u16> = payload.chunks_exact(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .collect();
+    if tokens.iter().any(|&id| !bpe().is_generatable(id as usize)) {
+        return None;
+    }
+    Some(tokens)
 }
 
 /// Токенизирует построчно; второй раз берёт готовое из <файл>.tok
-fn read_tokens(path: &str, fallback: &str) -> Vec<u16> {
+fn read_tokens(path: &str) -> Vec<u16> {
     let cache = format!("{}.tok", path);
     let key = stamp(path);
     let exists = fs::metadata(path).is_ok();
@@ -1338,10 +1403,14 @@ fn read_tokens(path: &str, fallback: &str) -> Vec<u16> {
         }
         println!("Токенизирую {} (один раз, дальше из кэша)...", path);
     }
-    let mut reader: Box<dyn BufRead + '_> = match File::open(path) {
-        Ok(f) => Box::new(io::BufReader::new(f)),
-        Err(_) => Box::new(fallback.as_bytes()),
+    let file = match File::open(path) {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("не удалось открыть корпус {}: {}", path, e);
+            return Vec::new();
+        }
     };
+    let mut reader: Box<dyn BufRead + '_> = Box::new(io::BufReader::new(file));
     let mut all: Vec<u16> = Vec::new();
     let mut seen: HashMap<String, Vec<u16>> = HashMap::new();
     let mut raw = Vec::new();
@@ -1400,13 +1469,25 @@ struct Data {
 }
 
 fn load_data(rust_file: Option<&str>) -> Option<Data> {
-    if let Some(f) = rust_file {
-        if fs::metadata(f).is_err() {
-            println!("файл {} не найден", f);
-            return None;
+    let rust_path = rust_file.unwrap_or("rust_corpus.txt");
+    for (label, path) in [("Rust", rust_path), ("русский", "rus_corpus.txt")] {
+        match fs::metadata(path) {
+            Ok(meta) if meta.is_file() && meta.len() > 0 => {
+                if meta.len() < MIN_CORPUS {
+                    println!("предупреждение: корпус {} меньше 1 МБ ({} байт)", label, meta.len());
+                }
+            }
+            Ok(_) => {
+                println!("корпус {} пуст или не является файлом: {}", label, path);
+                return None;
+            }
+            Err(e) => {
+                println!("корпус {} недоступен ({}): {}. Обучение отменено, короткий запасной текст не используется.", label, path, e);
+                return None;
+            }
         }
     }
-    let mut train = vec![read_tokens(rust_file.unwrap_or("rust_corpus.txt"), SAMPLE_RUST), read_tokens("rus_corpus.txt", SAMPLE_RUS)];
+    let mut train = vec![read_tokens(rust_path), read_tokens("rus_corpus.txt")];
     println!("Корпус: Rust {} токенов, русский {} токенов", train[0].len(), train[1].len());
     if train.iter().any(|d| d.is_empty()) {
         println!("один из корпусов пуст");
@@ -1615,6 +1696,12 @@ fn t_tokenizer() -> bool {
     encode("привет").len() == 1 && encode("пожалуйста").len() <= 2 && decode(&encode(text)) == text
         && bpe().merges.len() == VOCAB - MERGE_BASE
 }
+fn t_generation_tokens() -> bool {
+    let tok = bpe();
+    (0..SPECIAL).all(|id| tok.is_generatable(id) == (id == 3))
+        && !tok.is_generatable(BYTE_BASE + 255)
+        && (MERGE_BASE..VOCAB).all(|id| tok.is_generatable(id) == !tok.pieces[id].contains(&0xff))
+}
 fn t_morph() -> bool {
     crosses_morpheme("дел".as_bytes(), "ать".as_bytes()) && !crosses_morpheme("а".as_bytes(), "т".as_bytes())
         && split_words("a  b, в") == vec!["a", " ", " b", ",", " в"]
@@ -1658,8 +1745,9 @@ fn t_model() -> bool {
 }
 
 fn self_test() -> bool {
-    let tests: [(&str, fn() -> bool); 7] = [
-        ("tokenizer", t_tokenizer), ("morph", t_morph), ("rmsnorm", t_rmsnorm), ("rope", t_rope),
+    let tests: [(&str, fn() -> bool); 8] = [
+        ("tokenizer", t_tokenizer), ("generation tokens", t_generation_tokens),
+        ("morph", t_morph), ("rmsnorm", t_rmsnorm), ("rope", t_rope),
         ("softmax", t_softmax), ("adam", t_adam), ("forward+backward", t_model),
     ];
     let mut all = true;
@@ -1675,6 +1763,7 @@ fn self_test() -> bool {
 mod tests {
     use super::*;
     #[test] fn tokenizer() { assert!(t_tokenizer()); }
+    #[test] fn generation_tokens() { assert!(t_generation_tokens()); }
     #[test] fn morph() { assert!(t_morph()); }
     #[test] fn rms() { assert!(t_rmsnorm()); }
     #[test] fn rotation() { assert!(t_rope()); }
