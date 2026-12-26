@@ -1903,10 +1903,34 @@ fn t_attention() -> bool {
     let q: Vec<f32> = (0..t * D).map(|i| ((i * 13 % 97) as f32 * 0.01).sin()).collect();
     let k: Vec<f32> = (0..t * KV).map(|i| ((i * 7 % 89) as f32 * 0.013).cos()).collect();
     let v: Vec<f32> = (0..t * KV).map(|i| ((i * 11 % 83) as f32 * 0.009).sin()).collect();
+    let scale = 1.0 / (HD as f32).sqrt();
+
     let mut att = zeros(N_HEAD * BLOCK * BLOCK);
     let mut ao = zeros(t * D);
-    let scale = 1.0 / (HD as f32).sqrt();
     attention_forward(&q, &k, &v, &mut att, &mut ao, t, 0, scale);
+
+    // Independent CPU reference for forward attention.
+    let mut ref_att = zeros(N_HEAD * BLOCK * BLOCK);
+    let mut ref_ao = zeros(t * D);
+    for h in 0..N_HEAD {
+        let kv = h / (N_HEAD / N_KV);
+        for i in 0..t {
+            let lo = first_seen(0, i);
+            let row = (h * BLOCK + i) * BLOCK;
+            for j in lo..=i {
+                ref_att[row + j] = dot(
+                    &q[i * D + h * HD..i * D + (h + 1) * HD],
+                    &k[j * KV + kv * HD..j * KV + (kv + 1) * HD],
+                ) * scale;
+            }
+            softmax(&mut ref_att[row + lo..row + i + 1]);
+            for j in lo..=i {
+                axpy(ref_att[row + j], &v[j * KV + kv * HD..j * KV + (kv + 1) * HD],
+                    &mut ref_ao[i * D + h * HD..i * D + (h + 1) * HD]);
+            }
+        }
+    }
+
     let mut normalized = true;
     for h in 0..N_HEAD {
         for i in 0..t {
@@ -1918,12 +1942,41 @@ fn t_attention() -> bool {
             normalized &= att[row + i + 1..row + BLOCK].iter().all(|x| x.abs() < 1e-7);
         }
     }
+    let forward_close = ao.iter().zip(&ref_ao).all(|(a, b)| (a - b).abs() < 2e-3)
+        && att.iter().zip(&ref_att).all(|(a, b)| (a - b).abs() < 2e-3);
+
     let dout: Vec<f32> = (0..t * D).map(|i| ((i * 5 % 71) as f32 * 0.02).cos()).collect();
     let mut dq = zeros(t * D);
     let mut dk = zeros(t * KV);
     let mut dv = zeros(t * KV);
     attention_backward(&q, &k, &v, &att, &dout, &mut dq, &mut dk, &mut dv, t, 0, scale);
-    normalized && ao.iter().all(|x| x.is_finite())
+
+    // Independent CPU reference for attention gradients.
+    let mut ref_dq = zeros(t * D);
+    let mut ref_dk = zeros(t * KV);
+    let mut ref_dv = zeros(t * KV);
+    for h in 0..N_HEAD {
+        let kv = h / (N_HEAD / N_KV);
+        for i in 0..t {
+            let dout_row = &dout[i * D + h * HD..i * D + (h + 1) * HD];
+            let mean = dot(dout_row, &ref_ao[i * D + h * HD..i * D + (h + 1) * HD]);
+            let row = (h * BLOCK + i) * BLOCK;
+            for j in first_seen(0, i)..=i {
+                let a = ref_att[row + j];
+                let base = j * KV + kv * HD;
+                let ds = a * (dot(dout_row, &v[base..base + HD]) - mean) * scale;
+                axpy(a, dout_row, &mut ref_dv[base..base + HD]);
+                axpy(ds, &k[base..base + HD], &mut ref_dq[i * D + h * HD..i * D + (h + 1) * HD]);
+                axpy(ds, &q[i * D + h * HD..i * D + (h + 1) * HD], &mut ref_dk[base..base + HD]);
+            }
+        }
+    }
+    let backward_close = dq.iter().zip(&ref_dq).all(|(a, b)| (a - b).abs() < 5e-3)
+        && dk.iter().zip(&ref_dk).all(|(a, b)| (a - b).abs() < 5e-3)
+        && dv.iter().zip(&ref_dv).all(|(a, b)| (a - b).abs() < 5e-3);
+
+    normalized && forward_close && backward_close
+        && ao.iter().all(|x| x.is_finite())
         && dq.iter().chain(&dk).chain(&dv).all(|x| x.is_finite())
         && dq.iter().any(|x| x.abs() > 0.0)
         && dk.iter().any(|x| x.abs() > 0.0)
