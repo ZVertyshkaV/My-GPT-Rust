@@ -102,9 +102,6 @@ const HEAD: usize = LNF + D;
 const MTP: usize = HEAD + VOCAB * D; // проекция MTP, выходная матрица общая с head
 const TOTAL: usize = MTP + D * D;
 
-const SAMPLE_RUST: &str = "fn main() {\n    let mut sum = 0;\n    for i in 0..10 {\n        sum += i;\n    }\n    println!(\"{}\", sum);\n}\n\nfn add(a: i32, b: i32) -> i32 {\n    a + b\n}\n\nstruct Point {\n    x: f32,\n    y: f32,\n}\n\nimpl Point {\n    fn len(&self) -> f32 {\n        (self.x * self.x + self.y * self.y).sqrt()\n    }\n}\n";
-const SAMPLE_RUS: &str = "привет\nПривет! Чем могу помочь?\nкак дела\nВсё хорошо, спасибо. А у тебя как дела?\nчто такое Rust\nRust это язык программирования, быстрый и надёжный.\nчто такое функция\nФункция это кусок кода, который можно вызвать по имени.\nчто такое переменная\nПеременная это имя для значения в памяти.\nспасибо\nПожалуйста, обращайся!\nпока\nПока, удачи!\n";
-
 // === RNG ===
 struct Rng(u64);
 impl Rng {
