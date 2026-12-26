@@ -11,6 +11,7 @@ import torch.nn.functional as F
 
 TINY = os.environ.get("TINY") == "1"  # крошечная модель только для проверки кода
 VOCAB = 8192
+BYTE_BASE, MERGE_BASE = 6, 262
 DIM, LAYERS, HEADS, KV, FFN = (64, 2, 4, 2, 128) if TINY else (512, 14, 8, 4, 1408)
 HD = DIM // HEADS
 BLOCK = 32 if TINY else 256
@@ -32,14 +33,41 @@ class Tokenizer:
             if not os.path.exists(name):
                 sys.exit(f"Нет {name}: положи train.py в папку, где лежат таблицы словаря")
         self.pieces = [b""] * VOCAB
-        for line in open("tokens_v5.txt", encoding="ascii"):
-            i, hexa = line.split()
-            self.pieces[int(i)] = bytes.fromhex(hexa)
+        seen = set()
+        with open("tokens_v5.txt", encoding="ascii") as f:
+            for line in f:
+                parts = line.split()
+                if len(parts) != 2:
+                    sys.exit("Повреждён tokens_v5.txt: ожидались ID и hex-байты")
+                i, hexa = int(parts[0]), parts[1]
+                if not BYTE_BASE <= i < VOCAB or i in seen:
+                    sys.exit(f"Повреждён tokens_v5.txt: повторный или неверный ID {i}")
+                try:
+                    self.pieces[i] = bytes.fromhex(hexa)
+                except ValueError:
+                    sys.exit(f"Повреждён tokens_v5.txt: неверный hex у ID {i}")
+                if not self.pieces[i]:
+                    sys.exit(f"Пустой токен у ID {i}")
+                seen.add(i)
+        missing = [i for i in range(BYTE_BASE, VOCAB) if i not in seen]
+        if missing:
+            sys.exit(f"tokens_v5.txt неполный: отсутствует {len(missing)} ID")
         self.ranks, self.new = {}, []
-        for line in open("vocab_v5.txt", encoding="ascii"):
-            a, b, c = map(int, line.split())
-            self.ranks[(a, b)] = len(self.new)
-            self.new.append(c)
+        with open("vocab_v5.txt", encoding="ascii") as f:
+            for line in f:
+                try:
+                    a, b, c = map(int, line.split())
+                except ValueError:
+                    sys.exit("Повреждён vocab_v5.txt: строка должна содержать три ID")
+                if (a, b) in self.ranks or a < BYTE_BASE or b < BYTE_BASE or c != MERGE_BASE + len(self.new) or c >= VOCAB or a >= c or b >= c:
+                    sys.exit(f"Повреждён vocab_v5.txt: некорректная или повторная merge-пара {(a, b, c)}")
+                self.ranks[(a, b)] = len(self.new)
+                self.new.append(c)
+        if len(self.new) != VOCAB - MERGE_BASE:
+            sys.exit(f"vocab_v5.txt неполный: merge-строк {len(self.new)}, ожидалось {VOCAB - MERGE_BASE}")
+        for (a, b), c in zip(self.ranks, self.new):
+            if self.pieces[c] != self.pieces[a] + self.pieces[b]:
+                sys.exit(f"Словарь не согласован: токен {c} не равен слиянию {a}+{b}")
         self.cache = {}
         # Резервные/специальные ID не должны попадать в обычную генерацию.
         self.invalid_ids = {0, 1, 2, 4, 5}
@@ -90,7 +118,7 @@ def load_tokens(tok, path):
             raw = open(cache, "rb").read()
             if cache.endswith(".tok"):
                 sep = raw.find(b"\n")
-                if sep < 0:
+                if sep < 0 or not raw[:sep].startswith(b"tokcache-v2:"):
                     continue
                 raw = raw[sep + 1:]
             if not raw or len(raw) % 2:
