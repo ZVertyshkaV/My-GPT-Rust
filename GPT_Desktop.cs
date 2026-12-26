@@ -116,7 +116,7 @@ namespace GPTDesktop
             brand.Controls.Add(caption);
 
             var mode = new Label();
-            mode.Text = fullMode ? "FULL ARCHITECTURE" : "POCKET ARCHITECTURE";
+            mode.Text = fullMode ? "FULL • 2K CONTEXT" : "POCKET • 2K CONTEXT";
             mode.Font = new Font("Segoe UI", 8F, FontStyle.Bold);
             mode.ForeColor = Green;
             mode.Location = new Point(5, 72);
@@ -225,7 +225,7 @@ namespace GPTDesktop
             top.Controls.Add(subtitle);
 
             modeLabel = new Label();
-            modeLabel.Text = fullMode ? "FULL • 50.34M" : "POCKET • 49.16M";
+            modeLabel.Text = fullMode ? "FULL • 50.34M • CTX 2K" : "POCKET • 49.16M • CTX 2K";
             modeLabel.Font = new Font("Segoe UI", 8F, FontStyle.Bold);
             modeLabel.ForeColor = Accent;
             modeLabel.AutoSize = true;
