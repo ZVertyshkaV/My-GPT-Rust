@@ -1193,8 +1193,9 @@ impl Model {
                 break;
             }
             for w in workers.iter_mut() {
-                // код и русский поровну; память получает каждое 8-е окно
-                let src = if data.len() > 2 && turn % 8 == 7 { 2 } else { turn % 2 };
+                // Русский корпус: 75%; Rust: 25%. Если есть memory.txt, одно из 8 окон берётся из памяти.
+                let slot = turn % 8;
+                let src = if data.len() > 2 && slot == 7 { 2 } else if slot >= 6 { 0 } else { 1 };
                 turn += 1;
                 let d = &data[src];
                 let start = (self.rng.next() % (d.len() - BLOCK) as u64) as usize;
