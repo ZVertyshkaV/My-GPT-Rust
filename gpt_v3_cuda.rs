@@ -2088,7 +2088,18 @@ mod tests {
     fn cuda_attention_backend_is_live() {
         let before = gpu::gemm_count();
         assert!(t_attention());
-        assert!(gpu::gemm_count() > before, "CUDA attention test did not execute a cuBLAS GEMM");
+
+        // FULL layer 0 is intentionally local/CPU; layer 2 is global and must use cuBLAS.
+        let layer = if POCKET { 0 } else { 2 };
+        let t = 64;
+        let q = vec![0.01f32; t * D];
+        let k = vec![0.02f32; t * KV];
+        let v = vec![0.03f32; t * KV];
+        let mut att = zeros(N_HEAD * t * attention_width(layer));
+        let mut ao = zeros(t * D);
+        attention_forward(&q, &k, &v, &mut att, &mut ao, t, layer, 1.0 / (HD as f32).sqrt());
+
+        assert!(gpu::gemm_count() > before, "CUDA global attention test did not execute a cuBLAS GEMM");
     }
     #[test] fn model() { assert!(t_model()); }
 }
