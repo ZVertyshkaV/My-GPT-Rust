@@ -1,0 +1,368 @@
+"""GPT на ~50M параметров: обучение на видеокарте, экспорт в GGUF (qwen3) для PocketPal.
+  python train.py            обучать (Ctrl+C сохраняет и выходит)
+  python train.py export     сделать model50.gguf
+  python train.py gen "текст"
+"""
+import array, math, os, re, struct, sys, time
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+TINY = os.environ.get("TINY") == "1"  # крошечная модель только для проверки кода
+VOCAB = 8192
+DIM, LAYERS, HEADS, KV, FFN = (64, 2, 4, 2, 128) if TINY else (512, 14, 8, 4, 1408)
+HD = DIM // HEADS
+BLOCK = 32 if TINY else 256
+BATCH = 4 if TINY else 32          # окон на один шаг
+MICRO = 4 if TINY else 16          # окон за один проход по видеокарте
+STEPS = 30000                      # на столько шагов рассчитано затухание LR
+LR, WARMUP = 6e-4, 1000
+PRINT, CHECK = 100, 500
+CKPT, TABLE = "brain50.pt", "loss.csv"
+DEV = "cuda" if torch.cuda.is_available() else "cpu"
+
+# ---------- токенизатор: те же таблицы, что и в Rust-версии ----------
+WORDS = re.compile(r"'s|'t|'re|'ve|'m|'ll|'d| ?[^\W\d_]+| ?\d+| ?(?:[^\s\w]|_)+|\s+(?!\S)|\s+")
+
+class Tokenizer:
+    def __init__(self):
+        for name in ("tokens_v5.txt", "vocab_v5.txt"):
+            if not os.path.exists(name):
+                sys.exit(f"Нет {name}: положи train.py в папку, где лежат таблицы словаря")
+        self.pieces = [b""] * VOCAB
+        for line in open("tokens_v5.txt", encoding="ascii"):
+            i, hexa = line.split()
+            self.pieces[int(i)] = bytes.fromhex(hexa)
+        self.ranks, self.new = {}, []
+        for line in open("vocab_v5.txt", encoding="ascii"):
+            a, b, c = map(int, line.split())
+            self.ranks[(a, b)] = len(self.new)
+            self.new.append(c)
+        self.cache = {}
+
+    def word(self, w):
+        hit = self.cache.get(w)
+        if hit is not None:
+            return hit
+        ids = [6 + b for b in w.encode("utf-8", "replace")]
+        while len(ids) > 1:
+            best = min((self.ranks.get(p, 1 << 30), i) for i, p in enumerate(zip(ids, ids[1:])))
+            if best[0] == 1 << 30:
+                break
+            pair, new, out, i = (ids[best[1]], ids[best[1] + 1]), self.new[best[0]], [], 0
+            while i < len(ids):
+                if i + 1 < len(ids) and ids[i] == pair[0] and ids[i + 1] == pair[1]:
+                    out.append(new)
+                    i += 2
+                else:
+                    out.append(ids[i])
+                    i += 1
+            ids = out
+        if len(self.cache) < 2_000_000:
+            self.cache[w] = ids
+        return ids
+
+    def encode(self, text):
+        return [i for w in WORDS.findall(text) for i in self.word(w)]
+
+    def decode(self, ids):
+        return b"".join(self.pieces[i] for i in ids if i >= 6).decode("utf-8", "replace")
+
+def load_tokens(tok, path):
+    """Берёт готовый кэш (свой или от Rust-версии), иначе режет текст на токены."""
+    newest = max(os.path.getmtime(path), os.path.getmtime("vocab_v5.txt"))
+    for cache in (path + ".u16", path + ".tok"):
+        if os.path.exists(cache) and os.path.getmtime(cache) >= newest:
+            raw = open(cache, "rb").read()
+            if cache.endswith(".tok"):
+                raw = raw[raw.index(b"\n") + 1:]
+            return np.frombuffer(raw, dtype="<u2")
+    print(f"Режу {path} на токены (один раз, это может занять много минут)...", flush=True)
+    out = array.array("H")
+    with open(path, encoding="utf-8", errors="replace", newline="") as f:
+        for n, line in enumerate(f, 1):
+            line = line.replace("\r", "").replace("\ufeff", "")
+            out.extend(tok.encode(line))
+            if not line.strip():
+                out.append(3)
+            if n % 200_000 == 0:
+                print(f"  {n} строк", flush=True)
+    with open(path + ".u16", "wb") as f:
+        out.tofile(f)
+    return np.frombuffer(out, dtype=np.uint16)
+
+# ---------- модель: GQA + RoPE + QK-Norm + SwiGLU + RMSNorm ----------
+class RMS(nn.Module):
+    def __init__(self, n):
+        super().__init__()
+        self.weight = nn.Parameter(torch.ones(n))
+
+    def forward(self, x):
+        return x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + 1e-5) * self.weight
+
+def rope(x, cos, sin):
+    a, b = x.chunk(2, -1)
+    return torch.cat((a * cos - b * sin, a * sin + b * cos), -1)
+
+def lin(i, o):
+    return nn.Linear(i, o, bias=False)
+
+class Block(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.attn_norm, self.ffn_norm = RMS(DIM), RMS(DIM)
+        self.attn_q, self.attn_k = lin(DIM, DIM), lin(DIM, KV * HD)
+        self.attn_v, self.attn_output = lin(DIM, KV * HD), lin(DIM, DIM)
+        self.attn_q_norm, self.attn_k_norm = RMS(HD), RMS(HD)
+        self.ffn_gate, self.ffn_up, self.ffn_down = lin(DIM, FFN), lin(DIM, FFN), lin(FFN, DIM)
+
+    def forward(self, x, cos, sin):
+        B, T, _ = x.shape
+        h = self.attn_norm(x)
+        q = self.attn_q(h).view(B, T, HEADS, HD).transpose(1, 2)
+        k = self.attn_k(h).view(B, T, KV, HD).transpose(1, 2)
+        v = self.attn_v(h).view(B, T, KV, HD).transpose(1, 2)
+        q, k = rope(self.attn_q_norm(q), cos, sin), rope(self.attn_k_norm(k), cos, sin)
+        k, v = (t.repeat_interleave(HEADS // KV, dim=1) for t in (k, v))
+        a = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+        x = x + self.attn_output(a.transpose(1, 2).reshape(B, T, DIM))
+        h = self.ffn_norm(x)
+        return x + self.ffn_down(F.silu(self.ffn_gate(h)) * self.ffn_up(h))
+
+class GPT(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.token_embd = nn.Embedding(VOCAB, DIM)
+        self.blk = nn.ModuleList(Block() for _ in range(LAYERS))
+        self.output_norm = RMS(DIM)
+        self.output = lin(DIM, VOCAB)
+        for name, p in self.named_parameters():
+            if p.dim() > 1:
+                std = 0.02 / math.sqrt(2 * LAYERS) if ("attn_output" in name or "ffn_down" in name) else 0.02
+                nn.init.normal_(p, std=std)
+
+    def forward(self, idx):
+        x = self.token_embd(idx)
+        inv = 10000.0 ** (-torch.arange(0, HD, 2, device=idx.device).float() / HD)
+        ang = torch.outer(torch.arange(idx.shape[1], device=idx.device).float(), inv)
+        cos, sin = ang.cos(), ang.sin()
+        for b in self.blk:
+            x = b(x, cos, sin)
+        return self.output(self.output_norm(x))
+
+def loss_of(model, x, y):
+    return F.cross_entropy(model(x).flatten(0, 1), y.flatten())
+
+def to_device(rows):
+    w = torch.from_numpy(np.stack(rows).astype(np.int64))
+    if DEV == "cuda":
+        w = w.pin_memory()
+    w = w.to(DEV, non_blocking=True)
+    return w[:, :-1], w[:, 1:]
+
+def windows(data, starts):
+    return to_device([data[s:s + BLOCK + 1] for s in starts])
+
+# ---------- обучение ----------
+def save(model, opt, step):
+    torch.save({"model": model.state_dict(), "opt": opt.state_dict(), "step": step}, CKPT + ".tmp")
+    os.replace(CKPT + ".tmp", CKPT)
+
+def train(steps_limit):
+    tok = Tokenizer()
+    names, train_sets, val_sets, weights = [], [], [], []
+    for path, name, weight in (("rust_corpus.txt", "код", 0.45), ("rus_corpus.txt", "русский", 0.45),
+                               ("gemini_corpus.txt", "gemini", 0.10), ("web_corpus.txt", "web", 0.10)):
+        if not os.path.exists(path):
+            continue
+        d = load_tokens(tok, path)
+        cut = max(len(d) // 50, BLOCK + 2)
+        if len(d) < cut + BLOCK * 4:
+            print(f"{path} слишком мал, пропускаю")
+            continue
+        train_part = d[:-cut]
+        # скачанное auto.py идёт только в обучение, поэтому «проверка» остаётся сравнимой
+        kind = {"код": "rust_", "русский": "rus_"}.get(name)
+        if kind and os.path.isdir("auto_data"):
+            extra = [load_tokens(tok, e.path) for e in sorted(os.scandir("auto_data"), key=lambda e: e.name)
+                     if e.name.startswith(kind) and e.name.endswith(".txt")]
+            train_part = np.concatenate([train_part, *extra])
+        print(f"{name}: {len(train_part):,} токенов")
+        names.append(name), train_sets.append(train_part), val_sets.append(d[-cut:]), weights.append(weight)
+    if not train_sets:
+        sys.exit("Нет данных. Запусти: python prepare_data.py")
+
+    model = GPT().to(DEV)
+    decay = [p for p in model.parameters() if p.dim() > 1]
+    other = [p for p in model.parameters() if p.dim() <= 1]
+    opt = torch.optim.AdamW([{"params": decay, "weight_decay": 0.05}, {"params": other, "weight_decay": 0.0}],
+                            lr=LR, betas=(0.9, 0.95), fused=DEV == "cuda")
+    step = 0
+    if os.path.exists(CKPT):
+        ck = torch.load(CKPT, map_location=DEV, weights_only=True)
+        model.load_state_dict(ck["model"]), opt.load_state_dict(ck["opt"])
+        step = ck["step"]
+    print(f"Параметров: {sum(p.numel() for p in model.parameters()):,} | {DEV} "
+          f"{torch.cuda.get_device_name() if DEV == 'cuda' else ''} | шаг {step}")
+    if DEV == "cpu" and not TINY:
+        print("ВНИМАНИЕ: видеокарта не найдена, на процессоре это слишком медленно. Поставь torch с CUDA.")
+
+    # без FP16: на GTX 16xx он часто даёт NaN
+    rng = np.random.default_rng()
+    micro, total, count, t0 = MICRO, 0.0, 0, time.time()
+    end = step + steps_limit
+    p = np.array(weights) / sum(weights)
+    # HOURS=10 python train.py: сам остановится и сохранится (для Kaggle)
+    stop_at = time.time() + float(os.environ.get("HOURS", "1e9")) * 3600
+    try:
+        while step < end and time.time() < stop_at and not os.path.exists("stop.flag"):
+            lr = LR * min(1, (step + 1) / WARMUP) * (0.1 + 0.45 * (1 + math.cos(math.pi * min(1, step / STEPS))))
+            for g in opt.param_groups:
+                g["lr"] = lr
+            src = rng.choice(len(train_sets), size=BATCH, p=p)
+            batch = [(s, rng.integers(0, len(train_sets[s]) - BLOCK - 1)) for s in src]
+            try:
+                opt.zero_grad(set_to_none=True)
+                step_loss = torch.zeros((), device=DEV)
+                for i in range(0, BATCH, micro):
+                    part = batch[i:i + micro]
+                    x, y = to_device([train_sets[s][a:a + BLOCK + 1] for s, a in part])
+                    loss = loss_of(model, x, y) * (len(part) / BATCH)
+                    loss.backward()
+                    step_loss += loss.detach()  # без .item(): не ждём видеокарту на каждом проходе
+                torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                opt.step()
+            except torch.OutOfMemoryError:
+                if micro == 1:
+                    raise
+                micro //= 2
+                opt.zero_grad(set_to_none=True)
+                torch.cuda.empty_cache()
+                print(f"Не хватило памяти видеокарты, режу проход до {micro} окон")
+                continue
+            step_loss = step_loss.item()
+            if not math.isfinite(step_loss):
+                sys.exit("loss = NaN, веса последнего сохранения целы")
+            step += 1
+            total, count = total + step_loss, count + 1
+            if step % PRINT == 0 or step == end:
+                dt = time.time() - t0
+                print(f"шаги {step - count + 1}-{step}: loss {total / count:.3f} | {dt:.0f} с "
+                      f"| {count * BATCH * BLOCK / dt:.0f} токенов/с", flush=True)
+                if step % CHECK == 0 or step == end:
+                    val = check(model, names, val_sets)
+                    print("  проверка: " + ", ".join(f"{n} {v:.3f}" for n, v in val.items()))
+                    new = not os.path.exists(TABLE)
+                    with open(TABLE, "a", encoding="utf-8-sig" if new else "utf-8") as f:
+                        if new:
+                            f.write("шаг;loss;код;русский;gemini;web\n")
+                        f.write(f"{step};{total / count:.3f};" + ";".join(
+                            f"{val[n]:.3f}" if n in val else "" for n in ("код", "русский", "gemini", "web")) + "\n")
+                    save(model, opt, step)
+                total, count, t0 = 0.0, 0, time.time()
+    except KeyboardInterrupt:
+        print("\nОстановлено, сохраняю...")
+    save(model, opt, step)
+    print(f"Сохранено в {CKPT}, шаг {step}")
+
+@torch.no_grad()
+def check(model, names, val_sets):
+    out = {}
+    for n, d in zip(names, val_sets):
+        starts = np.linspace(0, len(d) - BLOCK - 2, 16).astype(int)
+        out[n] = sum(loss_of(model, *windows(d, starts[i:i + 4])).item() for i in range(0, 16, 4)) / 4
+    return out
+
+# ---------- генерация и GGUF ----------
+def load_model():
+    if not os.path.exists(CKPT):
+        sys.exit("Сначала обучи модель: python train.py")
+    model = GPT()
+    model.load_state_dict(torch.load(CKPT, map_location="cpu", weights_only=True)["model"])
+    return model.eval()
+
+@torch.no_grad()
+def generate(model, tok, text, n=200, temp=0.7, top_k=40):
+    ids = tok.encode(text) or [3]
+    start = len(ids)
+    for _ in range(n):
+        logits = model(torch.tensor([ids[-BLOCK:]], device=next(model.parameters()).device))[0, -1]
+        if temp <= 0:
+            nxt = int(logits.argmax())
+        else:
+            v, i = logits.topk(top_k)
+            nxt = int(i[torch.multinomial(F.softmax(v / temp, -1), 1)])
+        if nxt in (0, 3):
+            break
+        ids.append(nxt)
+    return tok.decode(ids[start:])
+
+def export(path="model50.gguf"):
+    model, tok = load_model(), Tokenizer()
+    chars, extra = [], 0
+    for b in range(256):
+        if 33 <= b <= 126 or 161 <= b <= 172 or b >= 174:
+            chars.append(chr(b))
+        else:
+            chars.append(chr(256 + extra))
+            extra += 1
+    show = lambda bs: "".join(chars[b] for b in bs)
+    names = ["<pad>", "<unk>", "<bos>", "<eos>", "<rust>", "<rus>"]
+    tokens = names + [show(tok.pieces[i]) for i in range(6, VOCAB)]
+    merges = [show(tok.pieces[a]) + " " + show(tok.pieces[b]) for a, b in tok.ranks]
+
+    def s(x):
+        x = x.encode("utf-8")
+        return struct.pack("<Q", len(x)) + x
+    def kv(key, kind, payload):
+        return s(key) + struct.pack("<I", kind) + payload
+    u32 = lambda k, v: kv(k, 4, struct.pack("<I", v))
+    f32 = lambda k, v: kv(k, 6, struct.pack("<f", v))
+    st = lambda k, v: kv(k, 8, s(v))
+    arr = lambda k, kind, n, body: kv(k, 9, struct.pack("<IQ", kind, n) + body)
+    meta = [st("general.architecture", "qwen3"), st("general.name", "my-gpt-50m"),
+            u32("general.file_type", 1), u32("qwen3.context_length", 1024), u32("qwen3.embedding_length", DIM),
+            u32("qwen3.feed_forward_length", FFN), u32("qwen3.block_count", LAYERS),
+            u32("qwen3.attention.head_count", HEADS), u32("qwen3.attention.head_count_kv", KV),
+            u32("qwen3.attention.key_length", HD), u32("qwen3.attention.value_length", HD),
+            f32("qwen3.attention.layer_norm_rms_epsilon", 1e-5), f32("qwen3.rope.freq_base", 10000.0),
+            st("tokenizer.ggml.model", "gpt2"), st("tokenizer.ggml.pre", "gpt-2"),
+            st("tokenizer.chat_template", "{{ messages[-1]['content'] }}"),
+            u32("tokenizer.ggml.bos_token_id", 2), u32("tokenizer.ggml.eos_token_id", 3),
+            kv("tokenizer.ggml.add_bos_token", 7, b"\0"),
+            arr("tokenizer.ggml.tokens", 8, len(tokens), b"".join(map(s, tokens))),
+            arr("tokenizer.ggml.token_type", 5, VOCAB, struct.pack(f"<{VOCAB}i", *([3] * 6 + [1] * (VOCAB - 6)))),
+            arr("tokenizer.ggml.merges", 8, len(merges), b"".join(map(s, merges)))]
+
+    infos, blobs, offset = [], [], 0
+    for name, p in model.state_dict().items():
+        # матрицы в F16 (файл около 100 МБ), нормы в F32
+        a = p.numpy().astype("<f2" if p.dim() > 1 else "<f4")
+        shape = a.shape[::-1]
+        infos.append(s(name if name.endswith(".weight") else name + ".weight") + struct.pack("<I", len(shape))
+                     + struct.pack(f"<{len(shape)}Q", *shape) + struct.pack("<IQ", 1 if p.dim() > 1 else 0, offset))
+        data = a.tobytes()
+        data += b"\0" * (-len(data) % 32)
+        blobs.append(data)
+        offset += len(data)
+    head = b"GGUF" + struct.pack("<IQQ", 3, len(infos), len(meta)) + b"".join(meta) + b"".join(infos)
+    with open(path, "wb") as f:
+        f.write(head + b"\0" * (-len(head) % 32))
+        for blob in blobs:
+            f.write(blob)
+    print(f"Записан {path}, {os.path.getsize(path) / 1e6:.0f} МБ")
+
+if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    cmd = sys.argv[1] if len(sys.argv) > 1 else "train"
+    if cmd == "export":
+        export()
+    elif cmd == "gen":
+        m = load_model().to(DEV)
+        text = open("prompt.txt", encoding="utf-8-sig").read() if sys.argv[2:] == ["--file"] else " ".join(sys.argv[2:])
+        print(text + generate(m, Tokenizer(), text))
+    else:
+        if "stop.flag" in os.listdir(".") and not os.environ.get("AUTO"):
+            os.remove("stop.flag")  # остался от прошлого запуска
+        train(int(sys.argv[2]) if len(sys.argv) > 2 else STEPS)

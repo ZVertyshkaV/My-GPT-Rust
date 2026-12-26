@@ -1,0 +1,1860 @@
+//! GPT на чистом Rust (std-only)
+//! Архитектура: 6 слоёв x 2 прохода: [окно, окно, глобальный] x 2, GQA 4/2,
+//!   p-RoPE, QK-Norm, Clamped SwiGLU, Gated Attention, Attention Residual, MTP
+//! Токенизатор: byte-level MorphBPE, 8192 токена
+//! Телефон (GGUF для llama.cpp/PocketPal): добавить --cfg pocket
+//! Сборка CPU: rustc -O --edition 2021 gpt.rs -o gpt && ./gpt
+//! Сборка CUDA: --cfg cuda; Windows загружает cudart/cuBLAS динамически
+//! Тесты: rustc -O --edition 2021 --test gpt.rs -o t && ./t
+//! Команды: обучи, /переучи, сгенерируй, запомни, не так, тест, тест русский, экспорт, /статистика, выход
+#![allow(unexpected_cfgs)]
+
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufRead, BufWriter, Read, Seek, Write};
+use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::cmp::Reverse;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+const N_LAYER: usize = 6;
+const LOOP: usize = 2; // те же слои прогоняются дважды (Loop Transformer)
+const D: usize = 384;
+const N_HEAD: usize = 4; // Q-головы
+const N_KV: usize = 2; // K/V-головы: пара Q-голов делит одну
+const HD: usize = D / N_HEAD; // 96; смена голов меняет формат весов
+const KV: usize = N_KV * HD;
+const F: usize = 1024;
+const BLOCK: usize = 128; // окно обучения (как задано в ТЗ)
+const CTX: usize = BLOCK;
+const VOCAB: usize = 8192;
+// сборка pocket: только то, что умеет llama.cpp (архитектура qwen3)
+// по умолчанию архитектура, которую понимают llama.cpp и PocketPal; --cfg full включает окна и гейты (без экспорта)
+const POCKET: bool = !cfg!(full);
+const WINDOW: usize = 32;
+const ATTN_RES: f32 = if POCKET { 0.0 } else { 0.1 };
+const CLAMP: f32 = if POCKET { f32::MAX } else { 10.0 };
+const MTP_WEIGHT: f32 = 0.3;
+const ROPE_BASE: f32 = 10000.0;
+const BATCH: usize = 4;
+const LR: f32 = 0.001;
+const BETA1: f32 = 0.9;
+const BETA2: f32 = 0.999;
+const EPS: f32 = 1e-8;
+const NORM_EPS: f32 = 1e-5;
+const MAX_STEPS: usize = 50000;
+// Позволяет остановить обучение командой «стоп» или «выход» из другого потока ввода.
+static STOP_TRAINING: AtomicBool = AtomicBool::new(false);
+const BRAIN: &str = if POCKET { "brain_v5.bin" } else { "brain_v5_full.bin" };
+const MEMORY: &str = "memory.txt";
+const MERGES_FILE: &str = "vocab_v5.txt";
+const TOKENS_FILE: &str = "tokens_v5.txt";
+const PLAN_STEPS: f32 = 20000.0; // на столько шагов рассчитано затухание LR
+const WARMUP: f32 = 200.0;
+const WEIGHT_DECAY: f32 = 0.05;
+const MIN_CORPUS: u64 = 1024 * 1024; // меньше этого словарь строить нельзя
+const BPE_BYTES: u64 = 8 * 1024 * 1024; // сколько корпуса читать для словаря
+const SPECIAL: usize = 6;
+const BYTE_BASE: usize = SPECIAL;
+const MERGE_BASE: usize = BYTE_BASE + 256;
+const MAX_SOURCE_BYTES: u64 = 500 * 1024 * 1024;
+const MAX_TRAIN_TOKENS: usize = 150_000_000; // по 2 байта на токен, до 300 МБ ОЗУ на корпус
+
+// Типы слоёв: 2 локальных + 1 глобальный; последний слой глобальный с K=V
+const fn is_local(l: usize) -> bool {
+    !POCKET && l % 3 != 2
+}
+const fn is_gated(l: usize) -> bool {
+    !POCKET && l % 3 == 2
+}
+const fn is_unified(l: usize) -> bool {
+    l == N_LAYER - 1
+}
+
+/// Смещения весов слоя в плоском векторе; у каждого слоя только нужные ему веса
+struct Off {
+    norm1: usize, qn: usize, kn: usize, wq: usize, wk: usize, wv: usize, wg: usize,
+    wo: usize, norm2: usize, gate: usize, up: usize, down: usize, end: usize,
+}
+
+const fn layout(l: usize) -> Off {
+    let start = if l == 0 { VOCAB * D } else { layout(l - 1).end };
+    let norm1 = start;
+    let qn = norm1 + D;
+    let kn = qn + HD;
+    let wq = kn + HD;
+    let wk = wq + D * D;
+    let wv = if is_unified(l) { wk } else { wk + KV * D };
+    let wg = wv + KV * D;
+    let wo = wg + if is_gated(l) { D * D } else { 0 };
+    let norm2 = wo + D * D;
+    let gate = norm2 + D;
+    let up = gate + F * D;
+    let down = up + F * D;
+    Off { norm1, qn, kn, wq, wk, wv, wg, wo, norm2, gate, up, down, end: down + D * F }
+}
+
+const VERSION: &str = if POCKET { "v5p" } else { "v5f" };
+const EMB: usize = 0;
+const LNF: usize = layout(N_LAYER - 1).end;
+const HEAD: usize = LNF + D;
+const MTP: usize = HEAD + VOCAB * D; // проекция MTP, выходная матрица общая с head
+const TOTAL: usize = MTP + D * D;
+
+const SAMPLE_RUST: &str = "fn main() {\n    let mut sum = 0;\n    for i in 0..10 {\n        sum += i;\n    }\n    println!(\"{}\", sum);\n}\n\nfn add(a: i32, b: i32) -> i32 {\n    a + b\n}\n\nstruct Point {\n    x: f32,\n    y: f32,\n}\n\nimpl Point {\n    fn len(&self) -> f32 {\n        (self.x * self.x + self.y * self.y).sqrt()\n    }\n}\n";
+const SAMPLE_RUS: &str = "привет\nПривет! Чем могу помочь?\nкак дела\nВсё хорошо, спасибо. А у тебя как дела?\nчто такое Rust\nRust это язык программирования, быстрый и надёжный.\nчто такое функция\nФункция это кусок кода, который можно вызвать по имени.\nчто такое переменная\nПеременная это имя для значения в памяти.\nспасибо\nПожалуйста, обращайся!\nпока\nПока, удачи!\n";
+
+// === RNG ===
+struct Rng(u64);
+impl Rng {
+    fn new() -> Self {
+        let seed = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(42);
+        Rng(seed | 1)
+    }
+    fn next(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        x
+    }
+    fn uniform(&mut self) -> f32 {
+        (self.next() >> 40) as f32 / (1u64 << 24) as f32
+    }
+    fn normal(&mut self) -> f32 {
+        let r = (-2.0 * (1.0 - self.uniform()).ln()).sqrt();
+        r * (std::f32::consts::TAU * self.uniform()).cos()
+    }
+}
+
+// === BYTE-LEVEL MorphBPE TOKENIZER ===
+// id: 0 pad, 1 unk, 2 bos, 3 eos, 4 rust, 5 rus; 6..261 байты; дальше слияния
+#[derive(Clone)]
+struct Bpe {
+    pieces: Vec<Vec<u8>>,
+    merges: Vec<(usize, usize)>,
+    ranks: HashMap<(usize, usize), usize>,
+}
+static TOKENIZER: OnceLock<Bpe> = OnceLock::new();
+
+const SUFFIXES: [&str; 11] = ["ать", "ить", "еть", "ый", "ая", "ое", "ие", "ого", "ему", "ами", "ях"];
+
+fn is_cyrillic(b: &[u8]) -> bool {
+    std::str::from_utf8(b).map_or(false, |s| !s.is_empty() && s.chars().any(|c| ('\u{400}'..='\u{4FF}').contains(&c)))
+}
+
+/// Упрощённая морфемная граница: не приклеиваем готовое окончание к русской основе
+fn crosses_morpheme(a: &[u8], b: &[u8]) -> bool {
+    is_cyrillic(a) && SUFFIXES.iter().any(|s| s.as_bytes() == b)
+}
+
+/// Режет текст как pre-tokenizer GPT-2 в llama.cpp: BPE не склеивает через эти границы
+fn split_words(text: &str) -> Vec<&str> {
+    let c: Vec<(usize, char)> = text.char_indices().collect();
+    let n = c.len();
+    let at = |i: usize| if i < n { c[i].0 } else { text.len() };
+    let class = |ch: char| {
+        if ch.is_whitespace() { 0 } else if ch.is_alphabetic() { 1 } else if ch.is_numeric() { 2 } else { 3 }
+    };
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < n {
+        let rest = &text[at(i)..];
+        if let Some(s) = ["'s", "'t", "'re", "'ve", "'m", "'ll", "'d"].iter().find(|s| rest.starts_with(**s)) {
+            out.push(&rest[..s.len()]);
+            i += s.len();
+            continue;
+        }
+        let mut j = i;
+        if c[i].1 == ' ' && i + 1 < n && class(c[i + 1].1) != 0 {
+            j += 1;
+        }
+        let k = class(c[j].1);
+        let mut e = j;
+        while e < n && class(c[e].1) == k {
+            e += 1;
+        }
+        // последний пробел перед словом остаётся этому слову
+        if k == 0 && e < n && e - i > 1 {
+            e -= 1;
+        }
+        out.push(&text[at(i)..at(e)]);
+        i = e;
+    }
+    out
+}
+
+fn merge_pair(seq: &[usize], a: usize, b: usize, new: usize) -> Vec<usize> {
+    let mut out = Vec::with_capacity(seq.len());
+    let mut i = 0;
+    while i < seq.len() {
+        if i + 1 < seq.len() && seq[i] == a && seq[i + 1] == b {
+            out.push(new);
+            i += 2;
+        } else {
+            out.push(seq[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+/// До BPE_BYTES кусками по всему файлу, а не только из начала
+fn sample_file(path: &str) -> Option<Vec<u8>> {
+    const PART: u64 = 128 * 1024;
+    let mut f = File::open(path).ok()?;
+    let len = f.metadata().ok()?.len();
+    let mut out = Vec::new();
+    if len <= BPE_BYTES {
+        f.read_to_end(&mut out).ok()?;
+        return Some(out);
+    }
+    let parts = BPE_BYTES / PART;
+    for i in 0..parts {
+        f.seek(io::SeekFrom::Start(i * (len - PART) / (parts - 1))).ok()?;
+        (&mut f).take(PART).read_to_end(&mut out).ok()?;
+        out.push(b'\n');
+    }
+    Some(out)
+}
+
+impl Bpe {
+    fn load() -> Option<Self> {
+        let mut pieces = vec![Vec::new(); VOCAB];
+        for line in fs::read_to_string(TOKENS_FILE).ok()?.lines() {
+            let (id, hex) = line.split_once(' ')?;
+            let id: usize = id.parse().ok()?;
+            if id >= VOCAB || hex.len() % 2 != 0 || !hex.is_ascii() {
+                return None;
+            }
+            pieces[id] = (0..hex.len() / 2).map(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).ok()).collect::<Option<_>>()?;
+        }
+        let mut merges = Vec::new();
+        let mut ranks = HashMap::new();
+        for line in fs::read_to_string(MERGES_FILE).ok()?.lines() {
+            let v: Vec<usize> = line.split_whitespace().filter_map(|x| x.parse().ok()).collect();
+            if v.len() != 3 || v[2] != MERGE_BASE + merges.len() || v[2] >= VOCAB || v[0] >= v[2] || v[1] >= v[2] {
+                return None;
+            }
+            ranks.insert((v[0], v[1]), merges.len());
+            merges.push((v[0], v[1]));
+        }
+        // словарь другого размера не принимается
+        if merges.len() != VOCAB - MERGE_BASE || pieces[BYTE_BASE..].iter().any(|p| p.is_empty()) {
+            return None;
+        }
+        Some(Self { pieces, merges, ranks })
+    }
+
+    fn train() -> Self {
+        // уникальные слова с частотами: намного быстрее, чем гонять весь корпус
+        let mut freq: HashMap<Vec<u8>, i64> = HashMap::new();
+        for (path, fallback, weight) in [("rus_corpus.txt", SAMPLE_RUS, 1i64), ("rust_corpus.txt", SAMPLE_RUST, 1)] {
+            let data = sample_file(path).unwrap_or_else(|| fallback.as_bytes().to_vec());
+            for w in split_words(&String::from_utf8_lossy(&data)) {
+                *freq.entry(w.as_bytes().to_vec()).or_insert(0) += weight;
+            }
+        }
+        for w in ["привет", "пожалуйста", "нейросеть", "спасибо", "пока", "что", "такое", "fn", "let", "mut", "struct", "impl", "match", "pub", "use", "mod", "return", "self", "main"] {
+            *freq.entry(w.as_bytes().to_vec()).or_insert(0) += 1000;
+        }
+        let mut words: Vec<(Vec<u8>, i64)> = freq.into_iter().collect();
+        words.sort();
+        let mut seqs: Vec<Vec<usize>> = words.iter().map(|(w, _)| w.iter().map(|&b| BYTE_BASE + b as usize).collect()).collect();
+
+        let mut pieces = vec![Vec::new(); VOCAB];
+        for b in 0..256 {
+            pieces[BYTE_BASE + b] = vec![b as u8];
+        }
+        let mut counts: HashMap<(usize, usize), i64> = HashMap::new();
+        let mut index: HashMap<(usize, usize), HashSet<usize>> = HashMap::new();
+        for (i, s) in seqs.iter().enumerate() {
+            for p in s.windows(2) {
+                *counts.entry((p[0], p[1])).or_insert(0) += words[i].1;
+                index.entry((p[0], p[1])).or_default().insert(i);
+            }
+        }
+        // куча с ленивой проверкой: устаревшие записи пропускаются
+        let mut heap: BinaryHeap<(i64, Reverse<(usize, usize)>)> = counts.iter().map(|(&p, &c)| (c, Reverse(p))).collect();
+        let mut merges = Vec::new();
+        let mut ranks = HashMap::new();
+        let mut next = MERGE_BASE;
+        while next < VOCAB {
+            let Some((count, Reverse(pair))) = heap.pop() else { break };
+            if counts.get(&pair) != Some(&count) || count < 2 {
+                continue;
+            }
+            let (a, b) = pair;
+            if crosses_morpheme(&pieces[a], &pieces[b]) {
+                continue;
+            }
+            pieces[next] = [pieces[a].as_slice(), pieces[b].as_slice()].concat();
+            ranks.insert(pair, merges.len());
+            merges.push(pair);
+            let mut touched = HashSet::new();
+            for i in index.remove(&pair).unwrap_or_default() {
+                let new = merge_pair(&seqs[i], a, b, next);
+                if new.len() == seqs[i].len() {
+                    continue;
+                }
+                for p in seqs[i].windows(2) {
+                    *counts.entry((p[0], p[1])).or_insert(0) -= words[i].1;
+                    touched.insert((p[0], p[1]));
+                }
+                for p in new.windows(2) {
+                    *counts.entry((p[0], p[1])).or_insert(0) += words[i].1;
+                    index.entry((p[0], p[1])).or_default().insert(i);
+                    touched.insert((p[0], p[1]));
+                }
+                seqs[i] = new;
+            }
+            for p in touched {
+                if let Some(&c) = counts.get(&p) {
+                    heap.push((c, Reverse(p)));
+                }
+            }
+            next += 1;
+        }
+        if next < VOCAB {
+            println!("корпус мал: настоящих слияний {}, остальное заполняю пустышками", next - MERGE_BASE);
+        }
+        // Пустышки содержат байт 0xFF, которого нет в UTF-8, поэтому никогда не применяются
+        let ff = BYTE_BASE + 255;
+        let mut queue: std::collections::VecDeque<usize> = (BYTE_BASE..MERGE_BASE).collect();
+        while next < VOCAB {
+            let Some(a) = queue.pop_front() else { break };
+            for (x, y) in [(a, ff), (ff, a)] {
+                if next < VOCAB && !ranks.contains_key(&(x, y)) {
+                    pieces[next] = [pieces[x].as_slice(), pieces[y].as_slice()].concat();
+                    ranks.insert((x, y), merges.len());
+                    merges.push((x, y));
+                    queue.push_back(next);
+                    next += 1;
+                }
+            }
+        }
+        Self { pieces, merges, ranks }
+    }
+
+    fn save(&self) -> io::Result<()> {
+        let tmp_t = format!("{}.tmp", TOKENS_FILE);
+        let mut tf = BufWriter::new(File::create(&tmp_t)?);
+        for (id, bytes) in self.pieces.iter().enumerate().skip(SPECIAL) {
+            write!(tf, "{} ", id)?;
+            for b in bytes {
+                write!(tf, "{:02x}", b)?;
+            }
+            writeln!(tf)?;
+        }
+        tf.into_inner().map_err(|e| e.into_error())?.sync_all()?;
+        fs::rename(tmp_t, TOKENS_FILE)?;
+        let tmp_m = format!("{}.tmp", MERGES_FILE);
+        let mut vf = BufWriter::new(File::create(&tmp_m)?);
+        for (i, (a, b)) in self.merges.iter().enumerate() {
+            writeln!(vf, "{} {} {}", a, b, MERGE_BASE + i)?;
+        }
+        vf.into_inner().map_err(|e| e.into_error())?.sync_all()?;
+        fs::rename(tmp_m, MERGES_FILE)
+    }
+
+    /// BPE внутри одного слова: каждый раз применяется самое раннее слияние
+    fn encode_word(&self, word: &[u8]) -> Vec<usize> {
+        let mut ids: Vec<usize> = word.iter().map(|&b| BYTE_BASE + b as usize).collect();
+        while let Some(rank) = ids.windows(2).filter_map(|p| self.ranks.get(&(p[0], p[1]))).min().copied() {
+            let (a, b) = self.merges[rank];
+            ids = merge_pair(&ids, a, b, MERGE_BASE + rank);
+        }
+        ids
+    }
+
+    fn encode(&self, text: &str) -> Vec<usize> {
+        let mut cache: HashMap<&str, Vec<usize>> = HashMap::new();
+        let mut out = Vec::new();
+        for w in split_words(text) {
+            out.extend_from_slice(cache.entry(w).or_insert_with(|| self.encode_word(w.as_bytes())));
+        }
+        out
+    }
+
+    fn decode(&self, ids: &[usize]) -> String {
+        let mut bytes = Vec::new();
+        for &id in ids {
+            if (BYTE_BASE..VOCAB).contains(&id) {
+                bytes.extend_from_slice(&self.pieces[id]);
+            }
+        }
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+}
+
+fn init_tokenizer() {
+    TOKENIZER.get_or_init(|| {
+        Bpe::load().unwrap_or_else(|| {
+            println!("Обучаю MorphBPE-словарь на {} токенов...", VOCAB);
+            let b = Bpe::train();
+            if let Some(e) = (!cfg!(test)).then(|| b.save().err()).flatten() {
+                eprintln!("не удалось сохранить BPE: {}", e);
+            }
+            b
+        })
+    });
+}
+fn bpe() -> &'static Bpe {
+    init_tokenizer();
+    TOKENIZER.get().expect("BPE initialized")
+}
+fn encode(text: &str) -> Vec<usize> {
+    bpe().encode(text)
+}
+fn decode(ids: &[usize]) -> String {
+    bpe().decode(ids)
+}
+
+// === Математика ===
+#[inline]
+fn dot(a: &[f32], b: &[f32]) -> f32 {
+    let mut acc = [0.0f32; 8];
+    let (ca, cb) = (a.chunks_exact(8), b.chunks_exact(8));
+    let tail: f32 = ca.remainder().iter().zip(cb.remainder()).map(|(x, y)| x * y).sum();
+    for (x, y) in ca.zip(cb) {
+        for i in 0..8 {
+            acc[i] += x[i] * y[i];
+        }
+    }
+    acc.iter().sum::<f32>() + tail
+}
+
+#[inline]
+fn axpy(a: f32, x: &[f32], y: &mut [f32]) {
+    for (yi, xi) in y.iter_mut().zip(x) {
+        *yi += a * *xi;
+    }
+}
+
+/// softmax на месте; максимум вычитается для стабильности
+fn softmax(a: &mut [f32]) {
+    let mx = a.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+    let mut sum = 0.0;
+    for v in a.iter_mut() {
+        *v = (*v - mx).exp();
+        sum += *v;
+    }
+    a.iter_mut().for_each(|v| *v /= sum);
+}
+
+#[inline]
+fn sigmoid(x: f32) -> f32 {
+    1.0 / (1.0 + (-x).exp())
+}
+
+// === GPU (CUDA + cuBLAS), включается флагом --cfg cuda ===
+#[cfg(not(cuda))]
+mod gpu {
+    #[derive(Clone, Copy)]
+    pub enum Op { Abt, Ab, Atb }
+    pub fn name() -> Option<String> { None }
+    pub fn set_worker(_: usize) {}
+    pub fn mm(_: Op, _: &[f32], _: &[f32], _: &mut [f32], _: usize, _: usize, _: usize) -> bool { false }
+}
+
+#[cfg(cuda)]
+mod gpu {
+    use std::ffi::{c_void, CStr};
+    use std::os::raw::c_char;
+    use std::ptr::null_mut;
+    use std::sync::{Mutex, OnceLock};
+    use std::cell::Cell;
+
+    type H = *mut c_void;
+    type CudaMalloc = unsafe extern "C" fn(*mut H, usize) -> i32;
+    type CudaFree = unsafe extern "C" fn(H) -> i32;
+    type CudaMemcpyAsync = unsafe extern "C" fn(H, *const c_void, usize, i32, H) -> i32;
+    type CudaGetDeviceCount = unsafe extern "C" fn(*mut i32) -> i32;
+    type CudaSetDevice = unsafe extern "C" fn(i32) -> i32;
+    type CudaStreamCreate = unsafe extern "C" fn(*mut H, u32) -> i32;
+    type CudaStreamSynchronize = unsafe extern "C" fn(H) -> i32;
+    type CudaStreamDestroy = unsafe extern "C" fn(H) -> i32;
+    type CublasCreate = unsafe extern "C" fn(*mut H) -> i32;
+    type CublasSetStream = unsafe extern "C" fn(H, H) -> i32;
+    type CublasDestroy = unsafe extern "C" fn(H) -> i32;
+    type CublasSgemm = unsafe extern "C" fn(H, i32, i32, i32, i32, i32,
+        *const f32, *const f32, i32, *const f32, i32, *const f32, *mut f32, i32) -> i32;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LoadLibraryW(name: *const u16) -> H;
+        fn GetProcAddress(module: H, name: *const c_char) -> *mut c_void;
+        fn FreeLibrary(module: H) -> i32;
+    }
+
+    #[derive(Clone, Copy)]
+    pub enum Op { Abt, Ab, Atb }
+
+    struct Gpu {
+        runtime_module: H,
+        cublas_module: H,
+        cuda_free: CudaFree,
+        cuda_memcpy_async: CudaMemcpyAsync,
+        cuda_set_device: CudaSetDevice,
+        cuda_stream_synchronize: CudaStreamSynchronize,
+        cuda_stream_destroy: CudaStreamDestroy,
+        cublas_destroy: CublasDestroy,
+        cublas_sgemm: CublasSgemm,
+        handle: H,
+        stream: H,
+        a: H,
+        b: H,
+        c: H,
+        out: Vec<f32>,
+        name: String,
+    }
+    unsafe impl Send for Gpu {}
+
+    const MAX: usize = 1 << 22; // 4M float32 = 16 MiB на буфер
+    const CUDA_MEMCPY_HOST_TO_DEVICE: i32 = 1;
+    const CUDA_MEMCPY_DEVICE_TO_HOST: i32 = 2;
+    const CUBLAS_OP_N: i32 = 0;
+    const CUBLAS_OP_T: i32 = 1;
+    static GPU: OnceLock<Option<Vec<Mutex<Gpu>>>> = OnceLock::new();
+    thread_local! { static WORKER: Cell<usize> = const { Cell::new(0) }; }
+
+    fn status(code: i32, what: &str) -> Result<(), String> {
+        if code == 0 { Ok(()) } else { Err(format!("{} вернул код {}", what, code)) }
+    }
+
+    unsafe fn library(name: &str) -> H {
+        let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+        LoadLibraryW(wide.as_ptr())
+    }
+
+    unsafe fn symbol<T: Copy>(module: H, name: &'static [u8]) -> Result<T, String> {
+        let p = GetProcAddress(module, name.as_ptr().cast());
+        if p.is_null() {
+            return Err(format!("в CUDA DLL нет символа {}", CStr::from_bytes_until_nul(name).unwrap().to_string_lossy()));
+        }
+        // В Windows x64 указатель на функцию имеет тот же размер, что и указатель данных.
+        Ok(std::mem::transmute_copy(&p))
+    }
+
+    unsafe fn alloc(f: CudaMalloc, len: usize, label: &str) -> Result<H, String> {
+        let mut p = null_mut();
+        status(f(&mut p, len.checked_mul(4).ok_or("переполнение размера CUDA-буфера")?), "cudaMalloc")?;
+        if p.is_null() { return Err(format!("cudaMalloc вернул пустой буфер {}", label)); }
+        Ok(p)
+    }
+
+    unsafe fn init() -> Result<Vec<Mutex<Gpu>>, String> {
+        // Сопоставляем runtime и cuBLAS одной версии. Никакого OpenCL здесь нет.
+        let pairs = [
+            ("cudart64_13.dll", "cublas64_13.dll", "CUDA 13"),
+            ("cudart64_12.dll", "cublas64_12.dll", "CUDA 12"),
+            ("cudart64_110.dll", "cublas64_11.dll", "CUDA 11"),
+            ("cudart64_102.dll", "cublas64_10.dll", "CUDA 10.2"),
+            ("cudart64_101.dll", "cublas64_10.dll", "CUDA 10.1"),
+        ];
+        let mut loaded = None;
+        for (rt_name, blas_name, version) in pairs {
+            let rt = library(rt_name);
+            if rt.is_null() { continue; }
+            let blas = library(blas_name);
+            if blas.is_null() { FreeLibrary(rt); continue; }
+            loaded = Some((rt, blas, version));
+            break;
+        }
+        let (runtime_module, cublas_module, version) = loaded.ok_or_else(||
+            "не найдены совместимые cudart64_*.dll и cublas64_*.dll. Установи CUDA Toolkit с компонентом cuBLAS и добавь его bin в PATH".to_string())?;
+
+        let cuda_malloc = symbol::<CudaMalloc>(runtime_module, b"cudaMalloc\0")?;
+        let cuda_free = symbol::<CudaFree>(runtime_module, b"cudaFree\0")?;
+        let cuda_memcpy_async = symbol::<CudaMemcpyAsync>(runtime_module, b"cudaMemcpyAsync\0")?;
+        let cuda_get_device_count = symbol::<CudaGetDeviceCount>(runtime_module, b"cudaGetDeviceCount\0")?;
+        let cuda_set_device = symbol::<CudaSetDevice>(runtime_module, b"cudaSetDevice\0")?;
+        let cuda_stream_create = symbol::<CudaStreamCreate>(runtime_module, b"cudaStreamCreateWithFlags\0")?;
+        let cuda_stream_synchronize = symbol::<CudaStreamSynchronize>(runtime_module, b"cudaStreamSynchronize\0")?;
+        let cuda_stream_destroy = symbol::<CudaStreamDestroy>(runtime_module, b"cudaStreamDestroy\0")?;
+        let cublas_create = symbol::<CublasCreate>(cublas_module, b"cublasCreate_v2\0")?;
+        let cublas_set_stream = symbol::<CublasSetStream>(cublas_module, b"cublasSetStream_v2\0")?;
+        let cublas_destroy = symbol::<CublasDestroy>(cublas_module, b"cublasDestroy_v2\0")?;
+        let cublas_sgemm = symbol::<CublasSgemm>(cublas_module, b"cublasSgemm_v2\0")?;
+
+        let mut count = 0i32;
+        status(cuda_get_device_count(&mut count), "cudaGetDeviceCount")?;
+        if count <= 0 { return Err("CUDA не обнаружила NVIDIA GPU".to_string()); }
+        status(cuda_set_device(0), "cudaSetDevice(0)")?;
+
+        // Отдельные cuBLAS handle, CUDA stream и буферы на каждый BATCH-воркер.
+        // Благодаря этому GPU не блокируется одним общим Mutex на все четыре потока.
+        let mut workers = Vec::with_capacity(super::BATCH);
+        for i in 0..super::BATCH {
+            let mut handle = null_mut();
+            status(cublas_create(&mut handle), "cublasCreate_v2")?;
+            let mut stream = null_mut();
+            if let Err(e) = status(cuda_stream_create(&mut stream, 1), "cudaStreamCreateWithFlags") {
+                let _ = cublas_destroy(handle);
+                return Err(e);
+            }
+            if let Err(e) = status(cublas_set_stream(handle, stream), "cublasSetStream_v2") {
+                let _ = cuda_stream_destroy(stream);
+                let _ = cublas_destroy(handle);
+                return Err(e);
+            }
+            let a = match alloc(cuda_malloc, MAX, "A") {
+                Ok(v) => v,
+                Err(e) => { let _ = cuda_stream_destroy(stream); let _ = cublas_destroy(handle); return Err(e); }
+            };
+            let b = match alloc(cuda_malloc, MAX, "B") {
+                Ok(v) => v,
+                Err(e) => { let _ = cuda_free(a); let _ = cuda_stream_destroy(stream); let _ = cublas_destroy(handle); return Err(e); }
+            };
+            let c = match alloc(cuda_malloc, MAX, "C") {
+                Ok(v) => v,
+                Err(e) => { let _ = cuda_free(a); let _ = cuda_free(b); let _ = cuda_stream_destroy(stream); let _ = cublas_destroy(handle); return Err(e); }
+            };
+            workers.push(Mutex::new(Gpu {
+                runtime_module, cublas_module, cuda_free, cuda_memcpy_async, cuda_set_device,
+                cuda_stream_synchronize, cuda_stream_destroy, cublas_destroy, cublas_sgemm,
+                handle, stream, a, b, c, out: vec![0.0; MAX],
+                name: format!("NVIDIA CUDA/cuBLAS {} ({} устройств; stream {})", version, count, i),
+            }));
+        }
+        Ok(workers)
+    }
+
+    fn get() -> Option<&'static [Mutex<Gpu>]> {
+        GPU.get_or_init(|| {
+            if std::env::var("CPU").map(|v| v == "1" || v.eq_ignore_ascii_case("true")).unwrap_or(false) {
+                return None;
+            }
+            match unsafe { init() } {
+                Ok(g) => Some(g),
+                Err(e) => {
+                    eprintln!("CUDA недоступна ({}), использую CPU", e);
+                    None
+                }
+            }
+        }).as_ref().map(|v| v.as_slice())
+    }
+
+    pub fn set_worker(index: usize) {
+        WORKER.with(|w| w.set(index));
+        if let Some(workers) = get() {
+            let idx = index % workers.len().max(1);
+            if let Some(g) = workers.get(idx) {
+                let g = g.lock().unwrap_or_else(|e| e.into_inner());
+                unsafe { let _ = (g.cuda_set_device)(0); }
+            }
+        }
+    }
+
+    pub fn name() -> Option<String> {
+        get().and_then(|workers| workers.first().map(|g| g.lock().unwrap_or_else(|e| e.into_inner()).name.clone()))
+    }
+
+    /// Вычисляет матрицы на NVIDIA cuBLAS; каждый worker использует собственный CUDA stream.
+    /// Row-major преобразуется в column-major через транспонирование C^T.
+    pub fn mm(op: Op, a: &[f32], b: &[f32], out: &mut [f32], m: usize, n: usize, k: usize) -> bool {
+        let Some(out_len) = m.checked_mul(n) else { return false };
+        let (a_need, b_need) = match op {
+            Op::Abt => (m.checked_mul(k), n.checked_mul(k)),
+            Op::Ab  => (m.checked_mul(k), k.checked_mul(n)),
+            Op::Atb => (k.checked_mul(m), k.checked_mul(n)),
+        };
+        let (Some(a_need), Some(b_need)) = (a_need, b_need) else { return false };
+        let work = out_len.checked_mul(k).unwrap_or(usize::MAX);
+        if a_need > MAX || b_need > MAX || out_len > MAX || a.len() < a_need || b.len() < b_need || out.len() < out_len
+            || m == 0 || n == 0 || k == 0 || work < 1_000_000
+            || m > i32::MAX as usize || n > i32::MAX as usize || k > i32::MAX as usize {
+            return false;
+        }
+        let Some(workers) = get() else { return false };
+        let idx = WORKER.with(|w| w.get() % workers.len().max(1));
+        let Some(lock) = workers.get(idx) else { return false };
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let g = &mut *guard;
+        let alpha = 1.0f32;
+        let beta = 0.0f32;
+        let (ta, tb, bm, bn, bk, ap, lda, bp, ldb, ldc) = match op {
+            // C^T = B * A^T; B and A are row-major in host memory.
+            Op::Abt => (CUBLAS_OP_T, CUBLAS_OP_N, n, m, k, g.b, k, g.a, k, n),
+            // C^T = B^T * A^T.
+            Op::Ab  => (CUBLAS_OP_N, CUBLAS_OP_N, n, m, k, g.b, n, g.a, k, n),
+            // C^T = B^T * A.
+            Op::Atb => (CUBLAS_OP_N, CUBLAS_OP_T, n, m, k, g.b, n, g.a, m, n),
+        };
+        let result = unsafe {
+            (|| -> Result<(), String> {
+                status((g.cuda_memcpy_async)(g.a, a.as_ptr().cast(), a_need * 4, CUDA_MEMCPY_HOST_TO_DEVICE, g.stream), "cudaMemcpyAsync A H2D")?;
+                status((g.cuda_memcpy_async)(g.b, b.as_ptr().cast(), b_need * 4, CUDA_MEMCPY_HOST_TO_DEVICE, g.stream), "cudaMemcpyAsync B H2D")?;
+                status((g.cublas_sgemm)(g.handle, ta, tb, bm as i32, bn as i32, bk as i32,
+                    &alpha, ap.cast(), lda as i32, bp.cast(), ldb as i32, &beta, g.c.cast(), ldc as i32), "cublasSgemm")?;
+                status((g.cuda_memcpy_async)(g.out.as_mut_ptr().cast(), g.c, out_len * 4, CUDA_MEMCPY_DEVICE_TO_HOST, g.stream), "cudaMemcpyAsync C D2H")?;
+                status((g.cuda_stream_synchronize)(g.stream), "cudaStreamSynchronize")?;
+                Ok(())
+            })()
+        };
+        if let Err(e) = result {
+            eprintln!("\n{}; этот матричный блок досчитаю на CPU", e);
+            return false;
+        }
+        for (dst, &value) in out.iter_mut().zip(g.out[..out_len].iter()) { *dst += value; }
+        true
+    }
+
+    impl Drop for Gpu {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = (self.cublas_destroy)(self.handle);
+                let _ = (self.cuda_stream_destroy)(self.stream);
+                let _ = (self.cuda_free)(self.a);
+                let _ = (self.cuda_free)(self.b);
+                let _ = (self.cuda_free)(self.c);
+                // Modules are shared by all worker contexts and live for process lifetime.
+            }
+        }
+    }
+}
+
+/// y = x W^T; x: t x inp, w: out x inp, y: t x out
+fn linear(w: &[f32], x: &[f32], y: &mut [f32], inp: usize, out: usize) {
+    y.fill(0.0);
+    if gpu::mm(gpu::Op::Abt, x, w, y, x.len() / inp, out, inp) {
+        return;
+    }
+    for (xr, yr) in x.chunks_exact(inp).zip(y.chunks_exact_mut(out)) {
+        for j in 0..out {
+            yr[j] = dot(&w[j * inp..(j + 1) * inp], xr);
+        }
+    }
+}
+
+// === BACKWARD: линейный слой ===
+/// gw += dy^T x; dx += dy W
+fn linear_back(w: &[f32], gw: &mut [f32], x: &[f32], dy: &[f32], dx: &mut [f32], inp: usize, out: usize) {
+    let t = x.len() / inp;
+    let done_w = gpu::mm(gpu::Op::Atb, dy, x, gw, out, inp, t);
+    let done_x = gpu::mm(gpu::Op::Ab, dy, w, dx, t, inp, out);
+    if done_w && done_x {
+        return;
+    }
+    for ((xr, dyr), dxr) in x.chunks_exact(inp).zip(dy.chunks_exact(out)).zip(dx.chunks_exact_mut(inp)) {
+        for j in 0..out {
+            let g = dyr[j];
+            if !done_w {
+                axpy(g, xr, &mut gw[j * inp..(j + 1) * inp]);
+            }
+            if !done_x {
+                axpy(g, &w[j * inp..(j + 1) * inp], dxr);
+            }
+        }
+    }
+}
+
+/// RMSNorm по строкам длины gamma.len(): hat = x / rms(x), y = hat * gamma
+fn rmsnorm(gamma: &[f32], x: &[f32], hat: &mut [f32], rstd: &mut [f32], y: &mut [f32]) {
+    let dim = gamma.len();
+    for (t, xr) in x.chunks_exact(dim).enumerate() {
+        rstd[t] = 1.0 / (dot(xr, xr) / dim as f32 + NORM_EPS).sqrt();
+        for d in 0..dim {
+            let i = t * dim + d;
+            hat[i] = xr[d] * rstd[t];
+            y[i] = hat[i] * gamma[d];
+        }
+    }
+}
+
+/// dx += rstd * (dh - hat * mean(dh * hat)), dh = dy * gamma
+fn rmsnorm_back(gamma: &[f32], grad: &mut [f32], hat: &[f32], rstd: &[f32], dy: &[f32], dx: &mut [f32]) {
+    let dim = gamma.len();
+    let mut buf = [0.0f32; D];
+    for (t, (dyr, hr)) in dy.chunks_exact(dim).zip(hat.chunks_exact(dim)).enumerate() {
+        let dh = &mut buf[..dim];
+        for d in 0..dim {
+            grad[d] += dyr[d] * hr[d];
+            dh[d] = dyr[d] * gamma[d];
+        }
+        let m = dot(dh, hr) / dim as f32;
+        for d in 0..dim {
+            dx[t * dim + d] += rstd[t] * (dh[d] - hr[d] * m);
+        }
+    }
+}
+
+/// p-RoPE: theta растёт с длиной контекста; при ctx=128 это обычные 10000
+fn rope_base(ctx: usize) -> f32 {
+    ROPE_BASE * (ctx as f32 / 128.0).sqrt()
+}
+
+/// Таблица cos/sin для позиций
+fn rope_table(ctx: usize) -> Vec<(f32, f32)> {
+    let base = rope_base(ctx);
+    let mut t = Vec::with_capacity(ctx * HD / 2);
+    for pos in 0..ctx {
+        for i in 0..HD / 2 {
+            let a = pos as f32 * base.powf(-2.0 * i as f32 / HD as f32);
+            t.push((a.cos(), a.sin()));
+        }
+    }
+    t
+}
+
+/// Поворот пар (x[i], x[i+HD/2]) как в Qwen; sign = -1 это обратный поворот
+fn rope(x: &mut [f32], table: &[(f32, f32)], sign: f32) {
+    let (lo, hi) = x.split_at_mut(HD / 2);
+    for ((a, b), &(c, s)) in lo.iter_mut().zip(hi.iter_mut()).zip(table) {
+        let (u, v) = (*a, *b);
+        *a = u * c - sign * s * v;
+        *b = sign * s * u + v * c;
+    }
+}
+
+/// Поворачивает все головы во всех позициях (строка = heads * HD)
+fn rope_all(x: &mut [f32], table: &[(f32, f32)], heads: usize, sign: f32) {
+    for (pos, row) in x.chunks_exact_mut(heads * HD).enumerate() {
+        let tb = &table[pos * HD / 2..(pos + 1) * HD / 2];
+        for head in row.chunks_exact_mut(HD) {
+            rope(head, tb, sign);
+        }
+    }
+}
+
+/// Первая позиция, которую видит токен i в слое l
+fn first_seen(l: usize, i: usize) -> usize {
+    if is_local(l) { i.saturating_sub(WINDOW - 1) } else { 0 }
+}
+
+// === MODEL: предаллоцированные буферы ===
+struct Cache {
+    hat1: Vec<f32>, rstd1: Vec<f32>, n1: Vec<f32>,
+    qr: Vec<f32>, qhat: Vec<f32>, qstd: Vec<f32>, q: Vec<f32>,
+    kr: Vec<f32>, khat: Vec<f32>, kstd: Vec<f32>, k: Vec<f32>,
+    v: Vec<f32>, att: Vec<f32>, ao: Vec<f32>, proj: Vec<f32>, og: Vec<f32>,
+    hat2: Vec<f32>, rstd2: Vec<f32>, n2: Vec<f32>,
+    gate: Vec<f32>, up: Vec<f32>, act: Vec<f32>,
+}
+
+struct Work {
+    layers: Vec<Cache>,
+    rope: Vec<(f32, f32)>,
+    x: Vec<f32>, tmp: Vec<f32>, attn: Vec<f32>,
+    hat: Vec<f32>, rstd: Vec<f32>, lnf: Vec<f32>,
+    logits: Vec<f32>, mtp_h: Vec<f32>, mtp: Vec<f32>,
+    dx: Vec<f32>, dy: Vec<f32>, carry: Vec<f32>, dh: Vec<f32>,
+    dq: Vec<f32>, dk: Vec<f32>, dv: Vec<f32>, dqr: Vec<f32>, dkr: Vec<f32>,
+    dgate: Vec<f32>, dup: Vec<f32>, dact: Vec<f32>, dlogits: Vec<f32>,
+    grad: Vec<f32>,
+    idx: Vec<usize>, tgt: Vec<usize>,
+    loss: f32,
+}
+
+fn zeros(n: usize) -> Vec<f32> {
+    vec![0.0; n]
+}
+
+impl Work {
+    fn new(train: bool) -> Self {
+        let n = BLOCK * D;
+        let nk = BLOCK * KV;
+        let layers = (0..N_LAYER * LOOP)
+            .map(|_| Cache {
+                hat1: zeros(n), rstd1: zeros(BLOCK), n1: zeros(n),
+                qr: zeros(n), qhat: zeros(n), qstd: zeros(BLOCK * N_HEAD), q: zeros(n),
+                kr: zeros(nk), khat: zeros(nk), kstd: zeros(BLOCK * N_KV), k: zeros(nk),
+                v: zeros(nk), att: zeros(N_HEAD * BLOCK * BLOCK), ao: zeros(n), proj: zeros(n), og: zeros(n),
+                hat2: zeros(n), rstd2: zeros(BLOCK), n2: zeros(n),
+                gate: zeros(BLOCK * F), up: zeros(BLOCK * F), act: zeros(BLOCK * F),
+            })
+            .collect();
+        let big = |yes: bool, len: usize| if yes { zeros(len) } else { Vec::new() };
+        Work {
+            layers,
+            rope: rope_table(CTX),
+            x: zeros(n), tmp: zeros(n), attn: zeros(n),
+            hat: zeros(n), rstd: zeros(BLOCK), lnf: zeros(n),
+            logits: zeros(BLOCK * VOCAB), mtp_h: big(train, n), mtp: big(train, BLOCK * VOCAB),
+            dx: big(train, n), dy: big(train, n), carry: big(train, n), dh: big(train, n),
+            dq: big(train, n), dk: big(train, nk), dv: big(train, nk), dqr: big(train, n), dkr: big(train, nk),
+            dgate: big(train, BLOCK * F), dup: big(train, BLOCK * F), dact: big(train, BLOCK * F),
+            dlogits: big(train, BLOCK * VOCAB),
+            grad: big(train, TOTAL),
+            idx: Vec::with_capacity(BLOCK), tgt: Vec::with_capacity(BLOCK),
+            loss: 0.0,
+        }
+    }
+}
+
+// === FORWARD ===
+/// По w.idx (t токенов) заполняет w.logits (t x VOCAB)
+fn forward(p: &[f32], w: &mut Work) {
+    let t = w.idx.len();
+    let n = t * D;
+    for (i, &id) in w.idx.iter().enumerate() {
+        w.x[i * D..(i + 1) * D].copy_from_slice(&p[EMB + id * D..EMB + (id + 1) * D]);
+    }
+    let scale = 1.0 / (HD as f32).sqrt();
+    for (pass, c) in w.layers.iter_mut().enumerate() {
+        let l = pass % N_LAYER;
+        let o = layout(l);
+        rmsnorm(&p[o.norm1..o.norm1 + D], &w.x[..n], &mut c.hat1, &mut c.rstd1, &mut c.n1);
+        linear(&p[o.wq..o.wq + D * D], &c.n1[..n], &mut c.qr[..n], D, D);
+        linear(&p[o.wk..o.wk + KV * D], &c.n1[..n], &mut c.kr[..t * KV], D, KV);
+        linear(&p[o.wv..o.wv + KV * D], &c.n1[..n], &mut c.v[..t * KV], D, KV);
+        // QK-Norm по каждой голове, затем RoPE
+        rmsnorm(&p[o.qn..o.qn + HD], &c.qr[..n], &mut c.qhat, &mut c.qstd, &mut c.q);
+        rmsnorm(&p[o.kn..o.kn + HD], &c.kr[..t * KV], &mut c.khat, &mut c.kstd, &mut c.k);
+        rope_all(&mut c.q[..n], &w.rope, N_HEAD, 1.0);
+        rope_all(&mut c.k[..t * KV], &w.rope, N_KV, 1.0);
+        for h in 0..N_HEAD {
+            let g = h / (N_HEAD / N_KV);
+            for i in 0..t {
+                let lo = first_seen(l, i);
+                let row = (h * BLOCK + i) * BLOCK;
+                let a = &mut c.att[row + lo..row + i + 1];
+                let qi = &c.q[i * D + h * HD..][..HD];
+                for (j, av) in a.iter_mut().enumerate() {
+                    *av = dot(qi, &c.k[(lo + j) * KV + g * HD..][..HD]) * scale;
+                }
+                softmax(a);
+                let out = &mut c.ao[i * D + h * HD..][..HD];
+                out.fill(0.0);
+                for (j, &av) in a.iter().enumerate() {
+                    axpy(av, &c.v[(lo + j) * KV + g * HD..][..HD], out);
+                }
+            }
+        }
+        linear(&p[o.wo..o.wo + D * D], &c.ao[..n], &mut c.proj[..n], D, D);
+        // Gated Attention на глобальных слоях
+        if is_gated(l) {
+            linear(&p[o.wg..o.wg + D * D], &c.n1[..n], &mut c.og[..n], D, D);
+            c.og[..n].iter_mut().for_each(|v| *v = sigmoid(*v));
+        } else {
+            c.og[..n].fill(1.0);
+        }
+        // Attention Residual: добавляем затухающий выход прошлого attention
+        for i in 0..n {
+            let prev = if pass == 0 { 0.0 } else { w.attn[i] };
+            w.attn[i] = c.og[i] * c.proj[i] + ATTN_RES * prev;
+        }
+        axpy(1.0, &w.attn[..n], &mut w.x[..n]);
+
+        // Clamped SwiGLU
+        rmsnorm(&p[o.norm2..o.norm2 + D], &w.x[..n], &mut c.hat2, &mut c.rstd2, &mut c.n2);
+        linear(&p[o.gate..o.gate + F * D], &c.n2[..n], &mut c.gate[..t * F], D, F);
+        linear(&p[o.up..o.up + F * D], &c.n2[..n], &mut c.up[..t * F], D, F);
+        for i in 0..t * F {
+            let g = c.gate[i].clamp(-CLAMP, CLAMP);
+            c.act[i] = g * sigmoid(g) * c.up[i].clamp(-CLAMP, CLAMP);
+        }
+        linear(&p[o.down..o.down + D * F], &c.act[..t * F], &mut w.tmp[..n], F, D);
+        axpy(1.0, &w.tmp[..n], &mut w.x[..n]);
+    }
+    rmsnorm(&p[LNF..LNF + D], &w.x[..n], &mut w.hat, &mut w.rstd, &mut w.lnf);
+    linear(&p[HEAD..HEAD + VOCAB * D], &w.lnf[..n], &mut w.logits[..t * VOCAB], D, VOCAB);
+}
+
+/// Кросс-энтропия по строкам; пишет градиент (с весом) и возвращает средний loss
+fn cross_entropy(logits: &[f32], targets: &[usize], dl: &mut [f32], weight: f32) -> f32 {
+    let t = targets.len();
+    let mut loss = 0.0;
+    for ((lg, d), &y) in logits.chunks_exact(VOCAB).zip(dl.chunks_exact_mut(VOCAB)).zip(targets) {
+        let mx = lg.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+        let mut sum = 0.0;
+        for (dv, &v) in d.iter_mut().zip(lg) {
+            *dv = (v - mx).exp();
+            sum += *dv;
+        }
+        loss += sum.ln() - (lg[y] - mx);
+        d.iter_mut().for_each(|v| *v *= weight / (sum * t as f32));
+        d[y] -= weight / t as f32;
+    }
+    loss / t as f32
+}
+
+// === BACKWARD ===
+/// Forward + полный backward; loss (только next) в w.loss, градиенты в w.grad
+fn backprop(p: &[f32], w: &mut Work) {
+    forward(p, w);
+    let t = w.idx.len();
+    let n = t * D;
+    w.grad.fill(0.0);
+    w.dy[..n].fill(0.0);
+    let head = &p[HEAD..HEAD + VOCAB * D];
+    let mtp_w = &p[MTP..MTP + D * D];
+
+    // MTP: позиция i предсказывает ещё и токен i+2
+    if t > 1 {
+        let m = t - 1;
+        linear(mtp_w, &w.lnf[..m * D], &mut w.mtp_h[..m * D], D, D);
+        linear(head, &w.mtp_h[..m * D], &mut w.mtp[..m * VOCAB], D, VOCAB);
+        cross_entropy(&w.mtp[..m * VOCAB], &w.tgt[1..t], &mut w.dlogits[..m * VOCAB], MTP_WEIGHT);
+        w.dh[..m * D].fill(0.0);
+        linear_back(head, &mut w.grad[HEAD..HEAD + VOCAB * D], &w.mtp_h[..m * D], &w.dlogits[..m * VOCAB], &mut w.dh[..m * D], D, VOCAB);
+        linear_back(mtp_w, &mut w.grad[MTP..MTP + D * D], &w.lnf[..m * D], &w.dh[..m * D], &mut w.dy[..m * D], D, D);
+    }
+    w.loss = cross_entropy(&w.logits[..t * VOCAB], &w.tgt, &mut w.dlogits[..t * VOCAB], 1.0);
+    linear_back(head, &mut w.grad[HEAD..HEAD + VOCAB * D], &w.lnf[..n], &w.dlogits[..t * VOCAB], &mut w.dy[..n], D, VOCAB);
+    w.dx[..n].fill(0.0);
+    rmsnorm_back(&p[LNF..LNF + D], &mut w.grad[LNF..LNF + D], &w.hat[..n], &w.rstd, &w.dy[..n], &mut w.dx[..n]);
+    w.carry[..n].fill(0.0);
+
+    let scale = 1.0 / (HD as f32).sqrt();
+    for pass in (0..N_LAYER * LOOP).rev() {
+        let l = pass % N_LAYER;
+        let o = layout(l);
+        let c = &w.layers[pass];
+        let g = &mut w.grad;
+
+        // SwiGLU
+        w.dact[..t * F].fill(0.0);
+        linear_back(&p[o.down..o.down + D * F], &mut g[o.down..o.down + D * F], &c.act[..t * F], &w.dx[..n], &mut w.dact[..t * F], F, D);
+        for i in 0..t * F {
+            let raw = c.gate[i];
+            let x = raw.clamp(-CLAMP, CLAMP);
+            let u = c.up[i].clamp(-CLAMP, CLAMP);
+            let s = sigmoid(x);
+            w.dup[i] = if c.up[i].abs() < CLAMP { w.dact[i] * x * s } else { 0.0 };
+            w.dgate[i] = if raw.abs() < CLAMP { w.dact[i] * u * s * (1.0 + x * (1.0 - s)) } else { 0.0 };
+        }
+        w.dy[..n].fill(0.0);
+        linear_back(&p[o.gate..o.gate + F * D], &mut g[o.gate..o.gate + F * D], &c.n2[..n], &w.dgate[..t * F], &mut w.dy[..n], D, F);
+        linear_back(&p[o.up..o.up + F * D], &mut g[o.up..o.up + F * D], &c.n2[..n], &w.dup[..t * F], &mut w.dy[..n], D, F);
+        rmsnorm_back(&p[o.norm2..o.norm2 + D], &mut g[o.norm2..o.norm2 + D], &c.hat2[..n], &c.rstd2, &w.dy[..n], &mut w.dx[..n]);
+
+        // градиент по выходу attention: от residual stream и от следующего слоя
+        for i in 0..n {
+            w.carry[i] = w.dx[i] + ATTN_RES * w.carry[i];
+        }
+        w.dy[..n].fill(0.0); // градиент по n1
+        if is_gated(l) {
+            for i in 0..n {
+                w.dh[i] = w.carry[i] * c.proj[i] * c.og[i] * (1.0 - c.og[i]);
+            }
+            linear_back(&p[o.wg..o.wg + D * D], &mut g[o.wg..o.wg + D * D], &c.n1[..n], &w.dh[..n], &mut w.dy[..n], D, D);
+        }
+        for i in 0..n {
+            w.dh[i] = w.carry[i] * c.og[i];
+        }
+        w.tmp[..n].fill(0.0);
+        linear_back(&p[o.wo..o.wo + D * D], &mut g[o.wo..o.wo + D * D], &c.ao[..n], &w.dh[..n], &mut w.tmp[..n], D, D);
+        w.dq[..n].fill(0.0);
+        w.dk[..t * KV].fill(0.0);
+        w.dv[..t * KV].fill(0.0);
+        for h in 0..N_HEAD {
+            let kv = h / (N_HEAD / N_KV);
+            for i in 0..t {
+                let dout = &w.tmp[i * D + h * HD..][..HD];
+                let mean = dot(dout, &c.ao[i * D + h * HD..][..HD]);
+                let row = (h * BLOCK + i) * BLOCK;
+                for s in first_seen(l, i)..=i {
+                    let a = c.att[row + s];
+                    let at = s * KV + kv * HD;
+                    let qo = i * D + h * HD;
+                    let ds = a * (dot(dout, &c.v[at..at + HD]) - mean) * scale;
+                    axpy(a, dout, &mut w.dv[at..at + HD]);
+                    axpy(ds, &c.k[at..at + HD], &mut w.dq[qo..qo + HD]);
+                    axpy(ds, &c.q[qo..qo + HD], &mut w.dk[at..at + HD]);
+                }
+            }
+        }
+        rope_all(&mut w.dq[..n], &w.rope, N_HEAD, -1.0);
+        rope_all(&mut w.dk[..t * KV], &w.rope, N_KV, -1.0);
+        w.dqr[..n].fill(0.0);
+        w.dkr[..t * KV].fill(0.0);
+        rmsnorm_back(&p[o.qn..o.qn + HD], &mut g[o.qn..o.qn + HD], &c.qhat[..n], &c.qstd, &w.dq[..n], &mut w.dqr[..n]);
+        rmsnorm_back(&p[o.kn..o.kn + HD], &mut g[o.kn..o.kn + HD], &c.khat[..t * KV], &c.kstd, &w.dk[..t * KV], &mut w.dkr[..t * KV]);
+        linear_back(&p[o.wq..o.wq + D * D], &mut g[o.wq..o.wq + D * D], &c.n1[..n], &w.dqr[..n], &mut w.dy[..n], D, D);
+        // при Unified K=V оба градиента складываются в одну матрицу
+        linear_back(&p[o.wk..o.wk + KV * D], &mut g[o.wk..o.wk + KV * D], &c.n1[..n], &w.dkr[..t * KV], &mut w.dy[..n], D, KV);
+        linear_back(&p[o.wv..o.wv + KV * D], &mut g[o.wv..o.wv + KV * D], &c.n1[..n], &w.dv[..t * KV], &mut w.dy[..n], D, KV);
+        rmsnorm_back(&p[o.norm1..o.norm1 + D], &mut g[o.norm1..o.norm1 + D], &c.hat1[..n], &c.rstd1, &w.dy[..n], &mut w.dx[..n]);
+    }
+    for (i, &id) in w.idx.iter().enumerate() {
+        axpy(1.0, &w.dx[i * D..(i + 1) * D], &mut w.grad[EMB + id * D..EMB + (id + 1) * D]);
+    }
+}
+
+// === ADAM ===
+/// m, v: моменты; t: номер шага; clipping по общей норме до 1.0
+fn adam(p: &mut [f32], g: &[f32], m: &mut [f32], v: &mut [f32], t: u64, lr: f32) {
+    let norm = g.iter().map(|x| (*x as f64) * (*x as f64)).sum::<f64>().sqrt() as f32;
+    let clip = if norm > 1.0 { 1.0 / norm } else { 1.0 };
+    let e = t as i32;
+    let (bc1, bc2) = (1.0 - BETA1.powi(e), 1.0 - BETA2.powi(e));
+    for i in 0..p.len() {
+        let gi = g[i] * clip;
+        m[i] = BETA1 * m[i] + (1.0 - BETA1) * gi;
+        v[i] = BETA2 * v[i] + (1.0 - BETA2) * gi * gi;
+        p[i] -= lr * (m[i] / bc1) / ((v[i] / bc2).sqrt() + EPS);
+    }
+}
+
+/// Weight decay только для матриц: векторы норм не трогаются
+fn decay(p: &mut [f32], k: f32) {
+    let mut scale = |a: usize, b: usize| p[a..b].iter_mut().for_each(|x| *x *= k);
+    scale(EMB, layout(0).norm1);
+    for l in 0..N_LAYER {
+        let o = layout(l);
+        scale(o.wq, o.norm2);
+        scale(o.gate, o.end);
+    }
+    scale(HEAD, TOTAL);
+}
+
+struct Model {
+    p: Vec<f32>,
+    m: Vec<f32>,
+    v: Vec<f32>,
+    t: u64,
+    loss: f32,
+    rng: Rng,
+}
+
+impl Model {
+    fn new() -> Self {
+        let mut rng = Rng::new();
+        let mut p = zeros(TOTAL);
+        let mut init = |from: usize, len: usize, std: f32| {
+            p[from..from + len].iter_mut().for_each(|x| *x = rng.normal() * std);
+        };
+        let small = 0.02 / (2.0 * (N_LAYER * LOOP) as f32).sqrt();
+        init(EMB, VOCAB * D, 0.02);
+        for l in 0..N_LAYER {
+            let o = layout(l);
+            init(o.wq, D * D, 0.02);
+            init(o.wk, o.wg - o.wk, 0.02);
+            if is_gated(l) {
+                init(o.wg, D * D, 0.02);
+            }
+            init(o.wo, D * D, small);
+            init(o.gate, 2 * F * D, 0.02);
+            init(o.down, D * F, small);
+        }
+        init(HEAD, VOCAB * D, 0.02);
+        for l in 0..N_LAYER {
+            let o = layout(l);
+            p[o.norm1..o.norm1 + D].fill(1.0);
+            p[o.qn..o.wq].fill(1.0);
+            p[o.norm2..o.norm2 + D].fill(1.0);
+        }
+        p[LNF..HEAD].fill(1.0);
+        for d in 0..D {
+            p[MTP + d * D + d] = 1.0;
+        }
+        Model { p, m: zeros(TOTAL), v: zeros(TOTAL), t: 0, loss: f32::NAN, rng }
+    }
+
+    // === TRAIN ===
+    /// Окна берутся по очереди из источников (код, русский, память)
+    fn validate(&self, w: &mut Work, val: &[Vec<u16>]) {
+        let names = ["код", "русский"];
+        for (d, name) in val.iter().zip(names) {
+            let mut sum = 0.0;
+            for k in 0..8 {
+                fill_window(w, d, k * (d.len() - BLOCK - 1) / 8);
+                forward(&self.p, w);
+                sum += cross_entropy(&w.logits[..BLOCK * VOCAB], &w.tgt, &mut w.dlogits[..BLOCK * VOCAB], 1.0);
+            }
+            eprintln!("проверка на незнакомом тексте ({}): loss {:.4}", name, sum / 8.0);
+        }
+    }
+
+    fn train(&mut self, set: &Data, steps: usize) {
+        let data = &set.train;
+        if data.is_empty() {
+            println!("нет данных для обучения");
+            return;
+        }
+        let mut workers: Vec<Work> = (0..BATCH).map(|_| Work::new(true)).collect();
+        let mut total = zeros(TOTAL);
+        let mut turn = 0usize;
+        let mut clock = Instant::now();
+        for step in 1..=steps {
+            if STOP_TRAINING.load(Ordering::Relaxed) {
+                eprintln!("\nОбучение остановлено. Сохраняю веса...");
+                break;
+            }
+            for w in workers.iter_mut() {
+                // код и русский поровну; память получает каждое 8-е окно
+                let src = if data.len() > 2 && turn % 8 == 7 { 2 } else { turn % 2 };
+                turn += 1;
+                let d = &data[src];
+                let start = (self.rng.next() % (d.len() - BLOCK) as u64) as usize;
+                fill_window(w, d, start);
+            }
+            let p = &self.p;
+            std::thread::scope(|s| {
+                for (worker_id, w) in workers.iter_mut().enumerate() {
+                    s.spawn(move || {
+                        gpu::set_worker(worker_id);
+                        backprop(p, w);
+                    });
+                }
+            });
+            total.fill(0.0);
+            let mut loss = 0.0;
+            for w in workers.iter() {
+                axpy(1.0 / BATCH as f32, &w.grad, &mut total);
+                loss += w.loss / BATCH as f32;
+            }
+            if !loss.is_finite() || total.iter().any(|x| !x.is_finite()) {
+                eprintln!("\nloss взорвался, уменьши LR (веса после этого шага не менялись)");
+                break;
+            }
+            self.t += 1;
+            // разогрев, потом плавное снижение до 10% к PLAN_STEPS
+            let progress = (self.t as f32 / PLAN_STEPS).min(1.0);
+            let cosine = 0.1 + 0.45 * (1.0 + (std::f32::consts::PI * progress).cos());
+            let lr = LR * (self.t as f32 / WARMUP).min(1.0) * cosine;
+            adam(&mut self.p, &total, &mut self.m, &mut self.v, self.t, lr);
+            decay(&mut self.p, 1.0 - lr * WEIGHT_DECAY);
+            self.loss = loss;
+            eprintln!("step {}/{} loss {:.4}  {:.1} с/шаг", step, steps, loss, clock.elapsed().as_secs_f32());
+            clock = Instant::now();
+            if step % 200 == 0 {
+                self.validate(&mut workers[0], &set.val);
+                self.save_report();
+            }
+        }
+        eprintln!();
+        self.validate(&mut workers[0], &set.val);
+        self.save_report();
+    }
+
+    // === GENERATE ===
+    fn generate(&mut self, prompt: &[usize], max_new: usize, temp: f32, top_k: usize) -> Vec<usize> {
+        let mut w = Work::new(false);
+        let mut seq = if prompt.is_empty() { vec![1] } else { prompt.to_vec() };
+        let first = seq.len();
+        let mut top: Vec<(f32, usize)> = Vec::with_capacity(VOCAB);
+        for _ in 0..max_new {
+            let start = seq.len().saturating_sub(BLOCK);
+            w.idx.clear();
+            w.idx.extend_from_slice(&seq[start..]);
+            forward(&self.p, &mut w);
+            let last = (w.idx.len() - 1) * VOCAB;
+            top.clear();
+            let recent_start = seq.len().saturating_sub(BLOCK);
+            let mut seen = std::collections::HashSet::new();
+            seen.extend(seq[recent_start..].iter().copied());
+            top.extend(w.logits[last..last + VOCAB].iter().enumerate().map(|(id,&logit)| {
+                let adjusted = if seen.contains(&id) { if logit >= 0.0 { logit / 1.05 } else { logit * 1.05 } } else { logit };
+                (adjusted, id)
+            }));
+            top.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
+            top.truncate(top_k);
+            let mx = top[0].0;
+            let probs: Vec<f32> = top.iter().map(|x| ((x.0-mx)/temp.max(0.05)).exp()).collect();
+            let denom: f32 = probs.iter().sum();
+            if !(denom > 0.0) { break; }
+            for (x,pr) in top.iter_mut().zip(probs) { x.0=pr; }
+            let mut r = self.rng.uniform() * top.iter().map(|x| x.0).sum::<f32>();
+            let mut pick = top[0].1;
+            for &(pr, v) in &top {
+                if r < pr {
+                    pick = v;
+                    break;
+                }
+                r -= pr;
+            }
+            if pick == 0 || pick == 3 {
+                break;
+            }
+            seq.push(pick);
+        }
+        seq.split_off(first.min(seq.len()))
+    }
+
+    // === IO (save/load) ===
+    /// Заголовок, затем строки p, m, v; запись через tmp + rename
+    fn save(&self, path: &str) -> io::Result<()> {
+        let tmp = format!("{}.tmp", path);
+        let mut f = BufWriter::new(File::create(&tmp)?);
+        writeln!(f, "{} {} {} {}", VERSION, TOTAL, self.t, self.loss)?;
+        for vec in [&self.p, &self.m, &self.v] {
+            for x in vec {
+                f.write_all(&x.to_le_bytes())?;
+            }
+        }
+        f.into_inner().map_err(|e| e.into_error())?.sync_all()?;
+        fs::rename(&tmp, path)
+    }
+
+    fn save_report(&self) {
+        if let Err(e) = self.save(BRAIN) {
+            eprintln!("\nне могу сохранить {}: {}", BRAIN, e);
+        }
+    }
+
+    /// false, если файл не подходит; модель тогда не меняется
+    fn load(&mut self, path: &str) -> bool {
+        let Ok(data) = fs::read(path) else { return false };
+        let Some(end) = data.iter().position(|&b| b == b'\n') else { return false };
+        let head: Vec<&str> = std::str::from_utf8(&data[..end]).unwrap_or("").split_whitespace().collect();
+        let body = &data[end + 1..];
+        if head.len() < 4 || head[0] != VERSION || head[1].parse::<usize>() != Ok(TOTAL) || body.len() != TOTAL * 12 {
+            return false;
+        }
+        let mut values = body.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]));
+        for vec in [&mut self.p, &mut self.m, &mut self.v] {
+            vec.iter_mut().zip(&mut values).for_each(|(x, v)| *x = v);
+        }
+        self.t = head[2].parse().unwrap_or(0);
+        self.loss = head[3].parse().unwrap_or(f32::NAN);
+        true
+    }
+}
+
+/// Отпечаток корпуса и словаря: если совпал, кэш токенов годится
+fn stamp(path: &str) -> String {
+    let one = |p: &str| {
+        fs::metadata(p)
+            .map(|m| {
+                let t = m.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
+                format!("{}-{}", m.len(), t)
+            })
+            .unwrap_or_default()
+    };
+    format!("{} {}", one(path), one(MERGES_FILE))
+}
+
+fn read_cache(cache: &str, key: &str) -> Option<Vec<u16>> {
+    let data = fs::read(cache).ok()?;
+    let end = data.iter().position(|&b| b == b'\n')?;
+    if &data[..end] != key.as_bytes() {
+        return None;
+    }
+    Some(data[end + 1..].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect())
+}
+
+/// Токенизирует построчно; второй раз берёт готовое из <файл>.tok
+fn read_tokens(path: &str, fallback: &str) -> Vec<u16> {
+    let cache = format!("{}.tok", path);
+    let key = stamp(path);
+    let exists = fs::metadata(path).is_ok();
+    if exists {
+        if let Some(t) = read_cache(&cache, &key) {
+            return t;
+        }
+        println!("Токенизирую {} (один раз, дальше из кэша)...", path);
+    }
+    let mut reader: Box<dyn BufRead + '_> = match File::open(path) {
+        Ok(f) => Box::new(io::BufReader::new(f)),
+        Err(_) => Box::new(fallback.as_bytes()),
+    };
+    let mut all: Vec<u16> = Vec::new();
+    let mut seen: HashMap<String, Vec<u16>> = HashMap::new();
+    let mut raw = Vec::new();
+    let mut bytes = 0u64;
+    loop {
+        raw.clear();
+        let n = reader.read_until(b'\n', &mut raw).unwrap_or(0);
+        bytes += n as u64;
+        if n == 0 || bytes > MAX_SOURCE_BYTES || all.len() >= MAX_TRAIN_TOKENS {
+            break;
+        }
+        let line = String::from_utf8_lossy(&raw).replace('\r', "").replace('\u{feff}', "");
+        for w in split_words(&line) {
+            if let Some(ids) = seen.get(w) {
+                all.extend_from_slice(ids);
+                continue;
+            }
+            let ids: Vec<u16> = bpe().encode_word(w.as_bytes()).iter().map(|&i| i as u16).collect();
+            all.extend_from_slice(&ids);
+            if seen.len() < 2_000_000 {
+                seen.insert(w.to_string(), ids);
+            }
+        }
+        if line.trim().is_empty() {
+            all.push(3);
+        }
+    }
+    if exists {
+        let write = || -> io::Result<()> {
+            let mut f = BufWriter::new(File::create(&cache)?);
+            writeln!(f, "{}", key)?;
+            for t in &all {
+                f.write_all(&t.to_le_bytes())?;
+            }
+            f.flush()
+        };
+        if let Err(e) = write() {
+            println!("кэш {} не записан: {}", cache, e);
+        }
+    }
+    all
+}
+
+/// Повторяет короткий текст, чтобы хватило на окно
+fn repeat_to_window(mut v: Vec<u16>) -> Vec<u16> {
+    let one = v.clone();
+    while !one.is_empty() && v.len() <= BLOCK + 1 {
+        v.extend_from_slice(&one);
+    }
+    v
+}
+
+struct Data {
+    train: Vec<Vec<u16>>, // Rust, русский, (память)
+    val: Vec<Vec<u16>>,   // отложенные 2% Rust и русского: на них модель не учится
+}
+
+fn load_data(rust_file: Option<&str>) -> Option<Data> {
+    if let Some(f) = rust_file {
+        if fs::metadata(f).is_err() {
+            println!("файл {} не найден", f);
+            return None;
+        }
+    }
+    let mut train = vec![read_tokens(rust_file.unwrap_or("rust_corpus.txt"), SAMPLE_RUST), read_tokens("rus_corpus.txt", SAMPLE_RUS)];
+    println!("Корпус: Rust {} токенов, русский {} токенов", train[0].len(), train[1].len());
+    if train.iter().any(|d| d.is_empty()) {
+        println!("один из корпусов пуст");
+        return None;
+    }
+    let mut val = Vec::new();
+    for d in train.iter_mut() {
+        let cut = d.len() / 50;
+        if cut > BLOCK * 4 {
+            val.push(d.split_off(d.len() - cut));
+        }
+    }
+    let mut train: Vec<Vec<u16>> = train.into_iter().map(repeat_to_window).collect();
+    if let Ok(mem) = fs::read_to_string(MEMORY) {
+        if !mem.trim().is_empty() {
+            train.push(repeat_to_window(encode(&mem).iter().map(|&i| i as u16).collect()));
+        }
+    }
+    Some(Data { train, val })
+}
+
+/// Окно: вход d[start..start+BLOCK], цель сдвинута на 1
+fn fill_window(w: &mut Work, d: &[u16], start: usize) {
+    w.idx.clear();
+    w.tgt.clear();
+    w.idx.extend(d[start..start + BLOCK].iter().map(|&x| x as usize));
+    w.tgt.extend(d[start + 1..start + BLOCK + 1].iter().map(|&x| x as usize));
+}
+
+fn remember(text: &str) {
+    let r = OpenOptions::new().create(true).append(true).open(MEMORY).and_then(|mut f| writeln!(f, "{}", text));
+    match r {
+        Ok(()) => println!("записал в {}; чтобы выучить, набери /переучи", MEMORY),
+        Err(e) => println!("не могу записать {}: {}", MEMORY, e),
+    }
+}
+
+// === GGUF (архитектура qwen3; точное совпадение только в сборке pocket) ===
+fn g_str(f: &mut impl Write, s: &str) -> io::Result<()> {
+    f.write_all(&(s.len() as u64).to_le_bytes())?;
+    f.write_all(s.as_bytes())
+}
+
+fn g_key(f: &mut impl Write, key: &str, kind: u32) -> io::Result<()> {
+    g_str(f, key)?;
+    f.write_all(&kind.to_le_bytes())
+}
+
+fn g_array(f: &mut impl Write, key: &str, kind: u32, len: usize) -> io::Result<()> {
+    g_key(f, key, 9)?;
+    f.write_all(&kind.to_le_bytes())?;
+    f.write_all(&(len as u64).to_le_bytes())
+}
+
+/// Таблица GPT-2: байт -> печатный символ Unicode
+fn byte_chars() -> Vec<char> {
+    let mut extra = 0u32;
+    (0..=255u32)
+        .map(|b| {
+            let printable = (33..=126).contains(&b) || (161..=172).contains(&b) || b >= 174;
+            let code = if printable {
+                b
+            } else {
+                extra += 1;
+                255 + extra
+            };
+            char::from_u32(code).unwrap_or('?')
+        })
+        .collect()
+}
+
+fn export_gguf(p: &[f32], path: &str) -> io::Result<()> {
+    if !POCKET {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "qwen3.cpp не умеет окна, гейты и attention residual этой сборки. Для телефона собери без --cfg full и обучи заново",
+        ));
+    }
+    // (имя, смещение, размеры в порядке ggml)
+    let mut ts: Vec<(String, usize, Vec<usize>)> = vec![("token_embd.weight".into(), EMB, vec![D, VOCAB])];
+    for l in 0..N_LAYER * LOOP {
+        let o = layout(l % N_LAYER);
+        // Unified K=V: в файле одна и та же матрица записана как attn_k и attn_v
+        let parts: [(&str, usize, Vec<usize>); 11] = [
+            ("attn_norm", o.norm1, vec![D]),
+            ("attn_q", o.wq, vec![D, D]),
+            ("attn_k", o.wk, vec![D, KV]),
+            ("attn_v", o.wv, vec![D, KV]),
+            ("attn_q_norm", o.qn, vec![HD]),
+            ("attn_k_norm", o.kn, vec![HD]),
+            ("attn_output", o.wo, vec![D, D]),
+            ("ffn_norm", o.norm2, vec![D]),
+            ("ffn_gate", o.gate, vec![D, F]),
+            ("ffn_up", o.up, vec![D, F]),
+            ("ffn_down", o.down, vec![F, D]),
+        ];
+        for (name, off, dims) in parts {
+            ts.push((format!("blk.{}.{}.weight", l, name), off, dims));
+        }
+    }
+    ts.push(("output_norm.weight".into(), LNF, vec![D]));
+    ts.push(("output.weight".into(), HEAD, vec![D, VOCAB]));
+
+    // Экспортируем тот же byte-BPE словарь, что использует обучение.
+    let tok = bpe();
+    let mut tokens = Vec::with_capacity(VOCAB);
+    tokens.push("<pad>".to_string()); tokens.push("<unk>".to_string());
+    tokens.push("<bos>".to_string()); tokens.push("<eos>".to_string());
+    tokens.push("<rust>".to_string()); tokens.push("<rus>".to_string());
+    let bc=byte_chars();
+    for id in BYTE_BASE..VOCAB {
+        if id < tok.pieces.len() && !tok.pieces[id].is_empty() {
+            let mut t=String::new();
+            for &b in &tok.pieces[id] { t.push(bc[b as usize]); }
+            tokens.push(t);
+        } else { tokens.push(format!("<unused{}>",id)); }
+    }
+    let piece = |id: usize| -> String { tok.pieces[id].iter().map(|&b| bc[b as usize]).collect() };
+    let merges: Vec<String> = tok.merges.iter().map(|&(a, b)| format!("{} {}", piece(a), piece(b))).collect();
+
+    let strings = [
+        ("general.architecture", "qwen3"),
+        ("general.name", "rust-micro-gpt-v2"),
+        ("tokenizer.ggml.model", "gpt2"),
+        ("tokenizer.ggml.pre", "gpt-2"),
+        ("tokenizer.chat_template", "{{ messages[-1]['content'] }}"),
+    ];
+    let ints = [
+        ("general.file_type", 0),
+        ("qwen3.attention.key_length", HD),
+        ("qwen3.attention.value_length", HD),
+        ("qwen3.context_length", CTX),
+        ("qwen3.embedding_length", D),
+        ("qwen3.feed_forward_length", F),
+        ("qwen3.block_count", N_LAYER * LOOP),
+        ("qwen3.attention.head_count", N_HEAD),
+        ("qwen3.attention.head_count_kv", N_KV),
+        ("qwen3.rope.dimension_count", HD),
+        ("tokenizer.ggml.bos_token_id", 2),
+        ("tokenizer.ggml.eos_token_id", 3),
+    ];
+    let floats = [("qwen3.attention.layer_norm_rms_epsilon", NORM_EPS), ("qwen3.rope.freq_base", rope_base(CTX))];
+
+    let tmp = format!("{}.tmp", path);
+    let mut f = BufWriter::new(File::create(&tmp)?);
+    f.write_all(b"GGUF")?;
+    f.write_all(&3u32.to_le_bytes())?;
+    f.write_all(&(ts.len() as u64).to_le_bytes())?;
+    let kv_count = strings.len() + ints.len() + floats.len() + 4; // + 3 массива и add_bos
+    f.write_all(&(kv_count as u64).to_le_bytes())?;
+    for (k, v) in strings {
+        g_key(&mut f, k, 8)?;
+        g_str(&mut f, v)?;
+    }
+    for (k, v) in ints {
+        g_key(&mut f, k, 4)?;
+        f.write_all(&(v as u32).to_le_bytes())?;
+    }
+    for (k, v) in floats {
+        g_key(&mut f, k, 6)?;
+        f.write_all(&v.to_le_bytes())?;
+    }
+    g_key(&mut f, "tokenizer.ggml.add_bos_token", 7)?;
+    f.write_all(&[0])?;
+    g_array(&mut f, "tokenizer.ggml.tokens", 8, tokens.len())?;
+    for t in &tokens {
+        g_str(&mut f, t)?;
+    }
+    g_array(&mut f, "tokenizer.ggml.token_type", 5, tokens.len())?;
+    for i in 0..tokens.len() {
+        f.write_all(&(if i == 0 { 3i32 } else if i <= 5 { 3i32 } else { 1i32 }).to_le_bytes())?;
+    }
+    g_array(&mut f, "tokenizer.ggml.merges", 8, merges.len())?;
+    for m in &merges {
+        g_str(&mut f, m)?;
+    }
+
+    let mut offset = 0u64;
+    for (name, _, dims) in &ts {
+        g_str(&mut f, name)?;
+        f.write_all(&(dims.len() as u32).to_le_bytes())?;
+        for &d in dims {
+            f.write_all(&(d as u64).to_le_bytes())?;
+        }
+        f.write_all(&0u32.to_le_bytes())?; // F32
+        f.write_all(&offset.to_le_bytes())?;
+        offset += (dims.iter().product::<usize>() as u64 * 4 + 31) / 32 * 32;
+    }
+    f.flush()?;
+    let pos = f.stream_position()?;
+    f.write_all(&vec![0u8; ((32 - pos % 32) % 32) as usize])?;
+    for (_, off, dims) in &ts {
+        let len: usize = dims.iter().product();
+        for x in &p[*off..*off + len] {
+            f.write_all(&x.to_le_bytes())?;
+        }
+        f.write_all(&vec![0u8; (32 - len * 4 % 32) % 32])?;
+    }
+    f.into_inner().map_err(|e| e.into_error())?.sync_all()?;
+    fs::rename(&tmp, path)
+}
+
+// === ТЕСТЫ (команда "тест" и rustc --test) ===
+fn t_tokenizer() -> bool {
+    let text = "fn main() {\n    let x = 1;\n}";
+    encode("привет").len() == 1 && encode("пожалуйста").len() <= 2 && decode(&encode(text)) == text
+        && bpe().merges.len() == VOCAB - MERGE_BASE
+}
+fn t_morph() -> bool {
+    crosses_morpheme("дел".as_bytes(), "ать".as_bytes()) && !crosses_morpheme("а".as_bytes(), "т".as_bytes())
+        && split_words("a  b, в") == vec!["a", " ", " b", ",", " в"]
+}
+fn t_rmsnorm() -> bool {
+    let x: Vec<f32> = (0..D).map(|i| i as f32 * 0.01 - 1.0).collect();
+    let (mut h, mut r, mut y) = (zeros(D), zeros(1), zeros(D));
+    rmsnorm(&vec![1.0; D], &x, &mut h, &mut r, &mut y);
+    (dot(&y, &y) / D as f32 - 1.0).abs() < 1e-3
+}
+fn t_rope() -> bool {
+    let table = rope_table(CTX);
+    let mut x: Vec<f32> = (0..HD).map(|i| (i as f32).sin()).collect();
+    let orig = x.clone();
+    rope(&mut x, &table[5 * HD / 2..6 * HD / 2], 1.0);
+    let same_len = (dot(&x, &x) - dot(&orig, &orig)).abs() < 1e-3;
+    rope(&mut x, &table[5 * HD / 2..6 * HD / 2], -1.0);
+    same_len && x.iter().zip(&orig).all(|(a, b)| (a - b).abs() < 1e-5)
+        && (rope_base(128) - 10000.0).abs() < 0.5 && (rope_base(256) - 14142.1).abs() < 1.0
+}
+fn t_softmax() -> bool {
+    let mut a = [1000.0, 1001.0, 999.0];
+    softmax(&mut a);
+    (a.iter().sum::<f32>() - 1.0).abs() < 1e-6
+}
+fn t_adam() -> bool {
+    let (mut p, mut m, mut v) = ([1.0f32], [0.0f32], [0.0f32]);
+    adam(&mut p, &[0.5], &mut m, &mut v, 1, 0.1);
+    p[0] < 1.0
+}
+fn t_model() -> bool {
+    let m = Model::new();
+    let mut w = Work::new(true);
+    let ids = encode("fn main() { привет мир, что такое спасибо }");
+    w.idx = ids[..ids.len() - 1].to_vec();
+    w.tgt = ids[1..].to_vec();
+    backprop(&m.p, &mut w);
+    let shape = w.logits[..w.idx.len() * VOCAB].iter().all(|x| x.is_finite());
+    let grad = w.grad[MTP..TOTAL].iter().any(|&g| g != 0.0);
+    shape && grad && w.loss.is_finite()
+}
+
+fn self_test() -> bool {
+    let tests: [(&str, fn() -> bool); 7] = [
+        ("tokenizer", t_tokenizer), ("morph", t_morph), ("rmsnorm", t_rmsnorm), ("rope", t_rope),
+        ("softmax", t_softmax), ("adam", t_adam), ("forward+backward", t_model),
+    ];
+    let mut all = true;
+    for (name, f) in tests {
+        let ok = f();
+        println!("{}: {}", name, if ok { "ok" } else { "ОШИБКА" });
+        all &= ok;
+    }
+    all
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test] fn tokenizer() { assert!(t_tokenizer()); }
+    #[test] fn morph() { assert!(t_morph()); }
+    #[test] fn rms() { assert!(t_rmsnorm()); }
+    #[test] fn rotation() { assert!(t_rope()); }
+    #[test] fn soft() { assert!(t_softmax()); }
+    #[test] fn adam_step() { assert!(t_adam()); }
+    #[test] fn model() { assert!(t_model()); }
+}
+
+// === MAIN ===
+/// Не затирает чужие веса: brain.old, brain.old1, ...
+fn backup_brain() {
+    for i in 0..100 {
+        let name = if i == 0 { "brain.old".to_string() } else { format!("brain.old{}", i) };
+        if fs::metadata(&name).is_err() {
+            match fs::rename(BRAIN, &name) {
+                Ok(()) => println!("{} от другой модели, переименован в {}", BRAIN, name),
+                Err(e) => println!("не могу переименовать {}: {}", BRAIN, e),
+            }
+            return;
+        }
+    }
+}
+
+fn print_help() {
+    println!("Команды:");
+    println!("  обучи [шагов]             — начать обучение (по умолчанию 50000)");
+    println!("  обучи <файл> [шагов]      — обучение на указанном файле Rust");
+    println!("  /переучи [шагов]          — продолжить обучение (по умолчанию 200)");
+    println!("  сгенерируй <текст>        — получить ответ");
+    println!("  запомни <текст>           — добавить пример в memory.txt");
+    println!("  не так <ответ>            — добавить исправление последнего запроса");
+    println!("  тест | тест русский       — выполнить тесты");
+    println!("  /статистика               — показать число шагов и loss");
+    println!("  /сохранить                — сохранить веса");
+    println!("  стоп                      — остановить текущее обучение и сохранить веса");
+    println!("  выход                     — остановить обучение, сохранить и закрыть программу");
+    println!("Обычный текст в окне приложения автоматически отправляется на генерацию.");
+}
+
+fn main() {
+    if fs::metadata(MERGES_FILE).is_err() {
+        for f in ["rust_corpus.txt", "rus_corpus.txt"] {
+            if fs::metadata(f).map_or(0, |m| m.len()) < MIN_CORPUS {
+                println!("Нет данных: {} отсутствует или меньше 1 МБ. Запусти get_data.ps1 и открой программу заново.", f);
+                return;
+            }
+        }
+    }
+    init_tokenizer();
+    let mut model = Model::new();
+    println!("GPT BPE: {} параметров, словарь {} (спец 6 + байты 256 + merges {})", TOTAL, VOCAB, bpe().merges.len());
+    println!("Обучение: batch={} (4 окна), block={} токенов; CPU target=native", BATCH, BLOCK);
+    match gpu::name() {
+        Some(n) => println!("CUDA/cuBLAS GPU: {} (матричные операции на NVIDIA; остальная математика CPU)", n),
+        None => println!("Считаю на CPU"),
+    }
+    if model.load(BRAIN) {
+        println!("Загружен {} (шаг {})", BRAIN, model.t);
+    } else if fs::metadata(BRAIN).is_ok() {
+        backup_brain();
+    }
+    print_help();
+
+    // Ввод вынесен в отдельный поток: команда «стоп»/«выход» может прервать обучение.
+    let (tx, rx) = mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        let stdin = io::stdin();
+        let mut input = String::new();
+        loop {
+            input.clear();
+            match stdin.read_line(&mut input) {
+                Ok(0) => break,
+                Ok(_) => {
+                    let command = input.trim().to_string();
+                    let lower = command.to_lowercase();
+                    if lower == "стоп" || lower == "stop" || lower == "выход" || lower == "exit" || lower == "/exit" || lower == "/quit" {
+                        STOP_TRAINING.store(true, Ordering::Relaxed);
+                    }
+                    if tx.send(command).is_err() { break; }
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let mut last_prompt = String::new();
+    let mut changed = false;
+    loop {
+        print!("\n> ");
+        let _ = io::stdout().flush();
+        let text = match rx.recv() {
+            Ok(s) => s,
+            Err(_) => break,
+        };
+        let text = text.trim();
+        let (cmd, arg) = text.split_once(' ').unwrap_or((text, ""));
+        let arg = arg.trim();
+        let cmd_lower = cmd.to_lowercase();
+        match cmd_lower.as_str() {
+            "обучи" | "обучить" | "train" | "/переучи" | "переучи" => {
+                // Новая сессия обучения сбрасывает флаг предыдущей остановки.
+                STOP_TRAINING.store(false, Ordering::Relaxed);
+                let mut parts = arg.split_whitespace();
+                let first = parts.next();
+                let (file, steps) = match first.and_then(|x| x.parse::<usize>().ok()) {
+                    Some(n) => (None, Some(n)),
+                    None => (first, parts.next().and_then(|x| x.parse().ok())),
+                };
+                let default = if cmd_lower == "/переучи" || cmd_lower == "переучи" { 200 } else { MAX_STEPS };
+                if let Some(data) = load_data(file) {
+                    println!("Обучение запущено. Для остановки отправь «стоп». Другие команды будут обработаны после обучения.");
+                    model.train(&data, steps.unwrap_or(default));
+                    changed = true;
+                }
+            }
+            "сгенерируй" | "generate" => {
+                if arg.is_empty() {
+                    println!("Напиши текст после команды: сгенерируй <текст>");
+                    continue;
+                }
+                last_prompt = arg.to_string();
+                let out = model.generate(&encode(arg), 200, 0.6, 40);
+                println!("{}{}", arg, decode(&out));
+            }
+            "запомни" if !arg.is_empty() => remember(arg),
+            "не" if arg.starts_with("так") => {
+                let right = arg.trim_start_matches("так").trim();
+                if right.is_empty() || last_prompt.is_empty() {
+                    println!("Сначала сгенерируй ответ, затем введи: не так <правильный ответ>");
+                } else {
+                    remember(&format!("{}\n{}", last_prompt, right));
+                }
+            }
+            "тест" if arg == "русский" => {
+                for prompt in ["привет", "как дела", "что такое", "спасибо", "пока"] {
+                    let mut start = encode(prompt); start.extend(encode("\n"));
+                    let out = model.generate(&start, 60, 0.6, 40);
+                    println!("{} -> {}", prompt, decode(&out).lines().next().unwrap_or(""));
+                }
+                let size = fs::metadata("rus_corpus.txt").map(|m| m.len()).unwrap_or(0);
+                if size < 200_000 {
+                    println!("внимание: русский корпус мал ({} байт), добавь данных", size);
+                }
+            }
+            "тест" => println!("{}", if self_test() { "все тесты прошли" } else { "есть ошибки" }),
+            "экспорт" | "export" => {
+                let path = if arg.is_empty() { "model.gguf" } else { arg };
+                match export_gguf(&model.p, path) {
+                    Ok(()) => println!("записан {}", path),
+                    Err(e) => println!("ошибка экспорта: {}", e),
+                }
+            }
+            "/статистика" | "статистика" => {
+                println!("параметров: {}, шагов: {}, loss: {:.4}", TOTAL, model.t, model.loss);
+            }
+            "/сохранить" | "сохранить" | "save" => {
+                model.save_report();
+                changed = false;
+                println!("веса сохранены в {}", BRAIN);
+            }
+            "стоп" | "stop" => {
+                println!("команда остановки получена. Если обучение шло, веса уже сохранены.");
+            }
+            "помощь" | "help" | "/help" => print_help(),
+            "выход" | "exit" | "/exit" | "/quit" | "q" => {
+                STOP_TRAINING.store(true, Ordering::Relaxed);
+                break;
+            }
+            "" => {}
+            _ => {
+                // Удобный режим чата: обычный текст считается запросом, а не неизвестной командой.
+                last_prompt = text.to_string();
+                let out = model.generate(&encode(text), 200, 0.6, 40);
+                println!("{}{}", text, decode(&out));
+            }
+        }
+    }
+    STOP_TRAINING.store(true, Ordering::Relaxed);
+    if changed {
+        model.save_report();
+    }
+    println!("GPT завершила работу.");
+}

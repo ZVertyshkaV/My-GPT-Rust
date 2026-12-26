@@ -1,0 +1,68 @@
+﻿$ErrorActionPreference = 'Stop'
+Set-Location -LiteralPath $PSScriptRoot
+
+$source = Join-Path $PSScriptRoot 'gpt_v3_cuda.rs'
+$output = Join-Path $PSScriptRoot 'gpt_cuda.exe'
+
+if (-not (Get-Command rustc -ErrorAction SilentlyContinue)) {
+    throw 'rustc не найден. Установи Rust stable x86_64-pc-windows-msvc и открой PowerShell заново.'
+}
+foreach ($f in @($source)) {
+    if (-not (Test-Path -LiteralPath $f)) { throw "Не найден файл: $f" }
+}
+
+# Ищем установленный CUDA Toolkit. nvidia-smi сам по себе не означает, что cuBLAS установлен.
+$binCandidates = [System.Collections.Generic.List[string]]::new()
+if ($env:CUDA_PATH) {
+    $binCandidates.Add((Join-Path $env:CUDA_PATH 'bin\x64'))
+    $binCandidates.Add((Join-Path $env:CUDA_PATH 'bin'))
+}
+$toolkitRoot = Join-Path $env:ProgramFiles 'NVIDIA GPU Computing Toolkit\CUDA'
+if (Test-Path $toolkitRoot) {
+    Get-ChildItem -LiteralPath $toolkitRoot -Directory -ErrorAction SilentlyContinue |
+        Sort-Object Name -Descending |
+        ForEach-Object {
+            $binCandidates.Add((Join-Path $_.FullName 'bin\x64'))
+            $binCandidates.Add((Join-Path $_.FullName 'bin'))
+        }
+}
+foreach ($p in ($env:PATH -split ';')) {
+    if ($p -and (Test-Path -LiteralPath $p)) { $binCandidates.Add($p) }
+}
+
+$versionPairs = @(
+    @{ Runtime = 'cudart64_13.dll'; Blas = 'cublas64_13.dll'; Name = 'CUDA 13' },
+    @{ Runtime = 'cudart64_12.dll'; Blas = 'cublas64_12.dll'; Name = 'CUDA 12' },
+    @{ Runtime = 'cudart64_110.dll'; Blas = 'cublas64_11.dll'; Name = 'CUDA 11' },
+    @{ Runtime = 'cudart64_102.dll'; Blas = 'cublas64_10.dll'; Name = 'CUDA 10.2' },
+    @{ Runtime = 'cudart64_101.dll'; Blas = 'cublas64_10.dll'; Name = 'CUDA 10.1' }
+)
+$selectedBin = $null
+$selectedVersion = $null
+foreach ($bin in ($binCandidates | Select-Object -Unique)) {
+    foreach ($pair in $versionPairs) {
+        if ((Test-Path (Join-Path $bin $pair.Runtime)) -and (Test-Path (Join-Path $bin $pair.Blas))) {
+            $selectedBin = $bin
+            $selectedVersion = $pair.Name
+            break
+        }
+    }
+    if ($selectedBin) { break }
+}
+if (-not $selectedBin) {
+    throw 'Не найдены cudart64_*.dll и cublas64_*.dll. Установи NVIDIA CUDA Toolkit (с компонентом cuBLAS), затем открой новое PowerShell.'
+}
+
+# DLL CUDA и их зависимости должны быть доступны и при запуске gpt_cuda.exe.
+$env:PATH = "$selectedBin;$env:PATH"
+Remove-Item Env:CPU -ErrorAction SilentlyContinue
+
+Write-Host "Rust: $(& rustc --version)" -ForegroundColor Cyan
+Write-Host "Найден ${selectedVersion}: $selectedBin" -ForegroundColor Cyan
+Write-Host 'Собираю настоящую CUDA/cuBLAS-версию...' -ForegroundColor Cyan
+& rustc -O --edition 2021 -C target-cpu=native --cfg cuda $source -o $output
+if ($LASTEXITCODE -ne 0) {
+    throw "Сборка завершилась с кодом $LASTEXITCODE. Выше находится ошибка rustc."
+}
+Write-Host "Готово: $output" -ForegroundColor Green
+Write-Host 'Запуск: .\gpt_cuda.exe' -ForegroundColor Green

@@ -1,0 +1,44 @@
+$ErrorActionPreference = 'Stop'
+Set-Location -LiteralPath $PSScriptRoot
+
+Write-Host 'Шаг 1/2: собираю модель CUDA/cuBLAS...' -ForegroundColor Cyan
+& (Join-Path $PSScriptRoot 'build_cuda.ps1')
+if ($LASTEXITCODE -ne 0 -or -not (Test-Path (Join-Path $PSScriptRoot 'gpt_cuda.exe'))) {
+    throw 'Не удалось собрать gpt_cuda.exe. Исправь ошибку CUDA/Rust выше.'
+}
+
+Write-Host 'Шаг 2/2: ищу компилятор C# для графического приложения...' -ForegroundColor Cyan
+$candidates = @(
+    (Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'),
+    (Join-Path $env:WINDIR 'Microsoft.NET\Framework\v4.0.30319\csc.exe')
+)
+$csc = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+if (-not $csc) {
+    $cmd = Get-Command csc.exe -ErrorAction SilentlyContinue
+    if ($cmd) { $csc = $cmd.Source }
+}
+if (-not $csc) {
+    $vsRoot = Join-Path $env:ProgramFiles 'Microsoft Visual Studio'
+    if (Test-Path $vsRoot) {
+        $csc = Get-ChildItem -LiteralPath $vsRoot -Filter csc.exe -File -Recurse -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -match 'Roslyn' } |
+            Select-Object -First 1 -ExpandProperty FullName
+    }
+}
+if (-not $csc) {
+    throw 'Не найден csc.exe. Установи .NET Framework 4.8 Developer Pack или Visual Studio Build Tools с .NET desktop build tools, затем повтори сборку.'
+}
+
+$guiSource = Join-Path $PSScriptRoot 'GPT_Desktop.cs'
+$guiExe = Join-Path $PSScriptRoot 'GPT_Desktop.exe'
+if (-not (Test-Path $guiSource)) { throw "Не найден $guiSource" }
+& $csc /nologo /target:winexe /platform:x64 "/out:$guiExe" /reference:System.dll /reference:System.Core.dll /reference:System.Drawing.dll /reference:System.Windows.Forms.dll $guiSource
+if ($LASTEXITCODE -ne 0 -or -not (Test-Path $guiExe)) {
+    throw 'Не удалось собрать GPT_Desktop.exe. Проверь сообщение компилятора выше.'
+}
+
+Write-Host ''
+Write-Host 'ГОТОВО!' -ForegroundColor Green
+Write-Host "Графическое приложение: $guiExe" -ForegroundColor Green
+Write-Host 'Запускаю GPT_Desktop.exe...' -ForegroundColor Green
+Start-Process -FilePath $guiExe -WorkingDirectory $PSScriptRoot
