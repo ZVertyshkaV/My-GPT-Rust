@@ -47,4 +47,8 @@ Write-Host ''
 Write-Host 'ГОТОВО!' -ForegroundColor Green
 Write-Host "Графическое приложение: $guiExe" -ForegroundColor Green
 Write-Host 'Запускаю GPT_Desktop.exe...' -ForegroundColor Green
-Start-Process -FilePath $guiExe -WorkingDirectory $PSScriptRoot
+if ($Full) {
+    Start-Process -FilePath $guiExe -WorkingDirectory $PSScriptRoot -ArgumentList '-full'
+} else {
+    Start-Process -FilePath $guiExe -WorkingDirectory $PSScriptRoot
+}
