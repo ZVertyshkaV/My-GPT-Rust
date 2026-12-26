@@ -1094,15 +1094,13 @@ fn attention_backward(q: &[f32], k: &[f32], v: &[f32], att: &[f32], dout: &[f32]
         // CPU reference fallback, used for short sequences or a CUDA failure.
         for i in 0..t {
             let dout_row = &oh[i * HD..(i + 1) * HD];
-            let mean = dot(dout_row, &{
-                let mut z = zeros(HD);
-                for j in first_seen(layer, i)..=i {
-                    axpy(prob[i * t + j], &vh[j * HD..(j + 1) * HD], &mut z);
-                }
-                z
-            });
+            let lo = first_seen(layer, i);
+            let mut mean = 0.0f32;
+            for j in lo..=i {
+                mean += prob[i * t + j] * dot(dout_row, &vh[j * HD..(j + 1) * HD]);
+            }
             let row = (h * BLOCK + i) * BLOCK;
-            for j in first_seen(layer, i)..=i {
+            for j in lo..=i {
                 let a = att[row + j];
                 let at = j * KV + kv * HD;
                 let ds_value = a * (dot(dout_row, &vh[j * HD..(j + 1) * HD]) - mean) * scale;
