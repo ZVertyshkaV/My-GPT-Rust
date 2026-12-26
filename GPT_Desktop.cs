@@ -41,7 +41,12 @@ namespace GPTDesktop
             ForeColor = TextMain;
             Font = new Font("Segoe UI", 9F);
             BuildLayout();
-            Shown += delegate { StartEngine(); };
+            Shown += delegate
+            {
+                AppendLog("GPT Local готовится к запуску.\r\n", Accent);
+                AppendLog("Подсказка: напиши сообщение внизу или используй действия слева.\r\n\r\n", TextMuted);
+                StartEngine();
+            };
             FormClosing += OnFormClosing;
         }
 
@@ -149,6 +154,7 @@ namespace GPTDesktop
             }
             AddAction(actions, "Подключить / запустить", delegate { StartEngine(); }, PanelAlt);
             AddAction(actions, "Помощь", delegate { SendCommand("помощь"); }, PanelAlt);
+            AddAction(actions, "Очистить окно", delegate { output.Clear(); }, PanelAlt);
 
             var footer = new Label();
             footer.Dock = DockStyle.Fill;
@@ -270,8 +276,6 @@ namespace GPTDesktop
             output.ScrollBars = RichTextBoxScrollBars.Vertical;
             card.Controls.Add(output);
 
-            AppendLog("GPT Local готовится к запуску.\r\n", Accent);
-            AppendLog("Подсказка: напиши сообщение внизу или используй действия слева.\r\n\r\n", TextMuted);
             return host;
         }
 
