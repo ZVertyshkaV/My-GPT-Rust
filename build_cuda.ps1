@@ -1,4 +1,8 @@
-﻿$ErrorActionPreference = 'Stop'
+﻿param(
+    [switch]$Full
+)
+
+$ErrorActionPreference = 'Stop'
 Set-Location -LiteralPath $PSScriptRoot
 
 $source = Join-Path $PSScriptRoot 'gpt_v3_cuda.rs'
@@ -59,8 +63,15 @@ Remove-Item Env:CPU -ErrorAction SilentlyContinue
 
 Write-Host "Rust: $(& rustc --version)" -ForegroundColor Cyan
 Write-Host "Найден ${selectedVersion}: $selectedBin" -ForegroundColor Cyan
-Write-Host 'Собираю настоящую CUDA/cuBLAS-версию...' -ForegroundColor Cyan
-& rustc -O --edition 2021 -C target-cpu=native --cfg cuda $source -o $output
+$rustArgs = @('-O', '--edition', '2021', '-C', 'target-cpu=native', '--cfg', 'cuda')
+if ($Full) {
+    $rustArgs += @('--cfg', 'full')
+    Write-Host 'Режим FULL: включены локальные окна и Gated Attention; экспорт GGUF отключён.' -ForegroundColor Yellow
+} else {
+    Write-Host 'Режим POCKET: совместимая базовая архитектура; доступен экспорт GGUF.' -ForegroundColor Cyan
+}
+Write-Host 'Собираю CUDA/cuBLAS-версию...' -ForegroundColor Cyan
+& rustc @rustArgs $source -o $output
 if ($LASTEXITCODE -ne 0) {
     throw "Сборка завершилась с кодом $LASTEXITCODE. Выше находится ошибка rustc."
 }
