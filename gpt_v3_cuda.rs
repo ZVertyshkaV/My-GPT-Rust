@@ -1425,12 +1425,15 @@ impl Model {
             decay(&mut self.p, 1.0 - lr * WEIGHT_DECAY);
             gpu::invalidate_weights();
             self.loss = loss;
-            eprintln!("step {}/{} loss {:.4}  {:.1} с/шаг  GPU GEMM={}", step, steps, loss, clock.elapsed().as_secs_f32(), gpu::gemm_count());
-            clock = Instant::now();
+            let step_seconds = clock.elapsed().as_secs_f32().max(1e-6);
+            let tokens_per_second = (BATCH * BLOCK) as f32 / step_seconds;
+            eprintln!("step {}/{} loss {:.4}  {:.1} с/шаг  {:.0} токенов/с  GPU GEMM={}",
+                step, steps, loss, step_seconds, tokens_per_second, gpu::gemm_count());
             if step % 200 == 0 {
                 self.validate(&mut workers[0], &set.val);
                 self.save_report();
             }
+            clock = Instant::now();
         }
         eprintln!();
         self.validate(&mut workers[0], &set.val);
@@ -2138,7 +2141,7 @@ fn main() {
     println!("Архитектура: {} слоёв × {} прохода с общими весами; D={}, F={}, vocab={}, контекст={}", N_LAYER, LOOP, D, F, VOCAB, CTX);
     println!("Важно: LOOP повторно использует те же веса и не умножает число параметров.");
     println!("Контекст 2048; FULL хранит локальные attention-строки компактно (32 позиции), micro-batch=1 экономит RAM.");
-    println!("Обучение: micro-batch={} окно, block={} токенов; LR={}, warmup={}, план={} шагов; линейные слои и матричная часть attention/backward через CUDA/cuBLAS", BATCH, BLOCK, LR, WARMUP, PLAN_STEPS);
+    println!("Обучение: micro-batch={} окно, block={} токенов; LR={}, warmup={}, план={} шагов; линейные слои и глобальный attention через CUDA/cuBLAS, локальное окно 32 — компактный CPU-путь", BATCH, BLOCK, LR, WARMUP, PLAN_STEPS);
     println!("BPE: словарь {} (спец 6 + байты 256 + merges {})", VOCAB, bpe().merges.len());
     match gpu::name() {
         Some(n) => println!("CUDA/cuBLAS GPU: {}", n),
