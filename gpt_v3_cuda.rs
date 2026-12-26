@@ -611,10 +611,9 @@ mod gpu {
         if count <= 0 { return Err("CUDA не обнаружила NVIDIA GPU".to_string()); }
         status(cuda_set_device(0), "cudaSetDevice(0)")?;
 
-        // Отдельные cuBLAS handle, CUDA stream и буферы на каждый BATCH-воркер.
-        // Благодаря этому GPU не блокируется одним общим Mutex на все четыре потока.
-        // Один общий CUDA-контекст: batch-потоки CPU могут параллельно готовить данные,
-        // а cuBLAS-команды сериализуются одной очередью. Это экономит VRAM на GTX 1650.
+        // Один общий cuBLAS handle, stream и комплект буферов.
+        // Четыре CPU-воркера параллельно готовят окна и градиенты, а GPU-команды
+        // проходят через одну защищённую очередь. Так уменьшается расход VRAM.
         let mut workers = Vec::with_capacity(1);
         for _ in 0..1 {
             let mut handle = null_mut();
