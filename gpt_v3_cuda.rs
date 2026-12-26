@@ -235,7 +235,8 @@ impl Bpe {
         let mut ranks = HashMap::new();
         for line in fs::read_to_string(MERGES_FILE).ok()?.lines() {
             let v: Vec<usize> = line.split_whitespace().filter_map(|x| x.parse().ok()).collect();
-            if v.len() != 3 || v[2] != MERGE_BASE + merges.len() || v[2] >= VOCAB || v[0] >= v[2] || v[1] >= v[2] {
+            if v.len() != 3 || v[2] != MERGE_BASE + merges.len() || v[2] >= VOCAB
+                || v[0] < BYTE_BASE || v[1] < BYTE_BASE || v[0] >= v[2] || v[1] >= v[2] {
                 return None;
             }
             ranks.insert((v[0], v[1]), merges.len());
@@ -245,14 +246,28 @@ impl Bpe {
         if merges.len() != VOCAB - MERGE_BASE || pieces[BYTE_BASE..].iter().any(|p| p.is_empty()) {
             return None;
         }
+        // Byte IDs must map to their exact byte, and every merge must match its parents.
+        for b in 0..256 {
+            if pieces[BYTE_BASE + b].as_slice() != [b as u8] {
+                return None;
+            }
+        }
+        for (rank, &(a, b)) in merges.iter().enumerate() {
+            let id = MERGE_BASE + rank;
+            if pieces[id] != [pieces[a].as_slice(), pieces[b].as_slice()].concat() {
+                return None;
+            }
+        }
         Some(Self { pieces, merges, ranks })
     }
 
     fn train() -> Self {
         // уникальные слова с частотами: намного быстрее, чем гонять весь корпус
         let mut freq: HashMap<Vec<u8>, i64> = HashMap::new();
-        for (path, fallback, weight) in [("rus_corpus.txt", SAMPLE_RUS, 1i64), ("rust_corpus.txt", SAMPLE_RUST, 1)] {
-            let data = sample_file(path).unwrap_or_else(|| fallback.as_bytes().to_vec());
+        for (path, weight) in [("rus_corpus.txt", 1i64), ("rust_corpus.txt", 1i64)] {
+            let data = sample_file(path)
+                .filter(|data| data.len() as u64 >= MIN_CORPUS)
+                .unwrap_or_else(|| panic!("не могу построить BPE: корпус {} отсутствует, недоступен или меньше 1 МБ", path));
             for w in split_words(&String::from_utf8_lossy(&data)) {
                 *freq.entry(w.as_bytes().to_vec()).or_insert(0) += weight;
             }
@@ -1355,7 +1370,8 @@ fn hash_file(path: &str) -> Option<u64> {
 
 /// Идентификатор пары файлов, определяющих отображение token ID -> bytes.
 fn tokenizer_fingerprint() -> Option<String> {
-    Some(format!("{:016x}-{:016x}", hash_file(MERGES_FILE)?, hash_file(TOKENS_FILE)?))
+    // Change this tag whenever split_words/BPE semantics change.
+    Some(format!("morphbpe-v2:{:016x}-{:016x}", hash_file(MERGES_FILE)?, hash_file(TOKENS_FILE)?))
 }
 
 /// Отпечаток корпуса и обоих файлов словаря: старый кэш не переживает смену токенизатора.
@@ -1804,10 +1820,11 @@ fn print_help() {
 }
 
 fn main() {
-    if fs::metadata(MERGES_FILE).is_err() {
+    // If either tokenizer file is missing, a new vocabulary must be built from real corpora.
+    if fs::metadata(MERGES_FILE).is_err() || fs::metadata(TOKENS_FILE).is_err() {
         for f in ["rust_corpus.txt", "rus_corpus.txt"] {
             if fs::metadata(f).map_or(0, |m| m.len()) < MIN_CORPUS {
-                println!("Нет данных: {} отсутствует или меньше 1 МБ. Запусти get_data.ps1 и открой программу заново.", f);
+                println!("Нет данных: {} отсутствует или меньше 1 МБ. Добавь настоящий корпус; словарь по коротким встроенным фразам не создаётся.", f);
                 return;
             }
         }
