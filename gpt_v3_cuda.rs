@@ -511,8 +511,8 @@ mod gpu {
     pub enum Op { Abt, Ab, Atb }
 
     struct Gpu {
-        runtime_module: H,
-        cublas_module: H,
+        _runtime_module: H,
+        _cublas_module: H,
         cuda_free: CudaFree,
         cuda_memcpy_async: CudaMemcpyAsync,
         cuda_set_device: CudaSetDevice,
@@ -631,7 +631,8 @@ mod gpu {
                 Err(e) => { let _ = cuda_free(a); let _ = cuda_free(b); let _ = cuda_stream_destroy(stream); let _ = cublas_destroy(handle); return Err(e); }
             };
             workers.push(Mutex::new(Gpu {
-                runtime_module, cublas_module, cuda_free, cuda_memcpy_async, cuda_set_device,
+                _runtime_module: runtime_module, _cublas_module: cublas_module,
+                cuda_free, cuda_memcpy_async, cuda_set_device,
                 cuda_stream_synchronize, cuda_stream_destroy, cublas_destroy, cublas_sgemm,
                 handle, stream, a, b, c, out: vec![0.0; MAX],
                 name: format!("NVIDIA CUDA/cuBLAS {} ({} устройств; stream {})", version, count, i),
