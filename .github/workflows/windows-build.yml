@@ -92,6 +92,7 @@ jobs:
                   'Start_Vertyshka_AI.ps1',
                   'vocab_v5.txt',
                   'tokens_v5.txt',
+                  'sft.example.jsonl',
                   'README_DESKTOP_RU.txt'
               )
               foreach ($file in $files) {
