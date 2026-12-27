@@ -2032,6 +2032,43 @@ fn fill_window_masked(w: &mut Work, d: &[u16], mask: Option<&[u8]>, start: usize
 #[derive(Debug)]
 enum JsonValue { Object(HashMap<String, JsonValue>), Array(Vec<JsonValue>), String(String), Other(String) }
 
+fn valid_json_number(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    if bytes.is_empty() { return false; }
+    let mut i = 0usize;
+    if bytes[i] == b'-' {
+        i += 1;
+        if i >= bytes.len() { return false; }
+    }
+    if bytes[i] == b'0' {
+        i += 1;
+        if i < bytes.len() && bytes[i].is_ascii_digit() { return false; }
+    } else if (b'1'..=b'9').contains(&bytes[i]) {
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_digit() { i += 1; }
+    } else {
+        return false;
+    }
+    if i < bytes.len() && bytes[i] == b'.' {
+        i += 1;
+        let start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() { i += 1; }
+        if i == start { return false; }
+    }
+    if i < bytes.len() && matches!(bytes[i], b'e' | b'E') {
+        i += 1;
+        if i < bytes.len() && matches!(bytes[i], b'+' | b'-') { i += 1; }
+        let start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() { i += 1; }
+        if i == start { return false; }
+    }
+    i == bytes.len()
+}
+
+fn valid_json_primitive(value: &str) -> bool {
+    matches!(value, "true" | "false" | "null") || valid_json_number(value)
+}
+
 struct JsonParser<'a> { bytes: &'a [u8], at: usize, depth: usize }
 impl<'a> JsonParser<'a> {
     fn new(s: &'a str) -> Self { Self { bytes: s.as_bytes(), at: 0, depth: 0 } }
@@ -2140,7 +2177,9 @@ impl<'a> JsonParser<'a> {
                     && !self.bytes[self.at].is_ascii_whitespace()
                     && !matches!(self.bytes[self.at], b',' | b']' | b'}') { self.at += 1; }
                 if self.at == start { return None; }
-                JsonValue::Other(std::str::from_utf8(&self.bytes[start..self.at]).ok()?.to_string())
+                let primitive = std::str::from_utf8(&self.bytes[start..self.at]).ok()?;
+                if !valid_json_primitive(primitive) { return None; }
+                JsonValue::Other(primitive.to_string())
             }
         };
         self.depth -= 1;
