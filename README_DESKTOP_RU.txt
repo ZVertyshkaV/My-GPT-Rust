@@ -8,6 +8,15 @@ gpt_cuda.exe — Rust/CUDA-движок, который запускается G
 Это два exe-файла, а не один самодостаточный бинарник. Рядом нужны словари,
 корпуса/checkpoint и CUDA Runtime + cuBLAS DLL.
 
+Скачать готовую Windows-сборку
+-------------------------------
+После успешного запуска workflow открой GitHub → Actions → "Vertyshka_AI
+Windows x64 build" → последний успешный запуск → Artifacts → скачай
+Vertyshka_AI-Windows-x64. Распакуй архив целиком в отдельную папку и запусти
+Start_Vertyshka_AI.ps1 из PowerShell 7. В архив входят оба exe, словари и
+PowerShell-скрипты; checkpoint и учебные корпуса не включены. Нужен CUDA
+Toolkit с cuBLAS, доступный через CUDA_PATH или PATH.
+
 Сборка и запуск — PowerShell 7
 ------------------------------
 Открой PowerShell 7 в корневой папке репозитория:
