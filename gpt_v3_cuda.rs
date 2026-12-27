@@ -2905,14 +2905,22 @@ No arbitrary shell, PowerShell, CMD, registry, network, or unrestricted filesyst
 }
 
 fn infer_with_local_tools(model: &mut Model, prompt: &str, max_tokens: usize, temperature: f32) -> (String, bool) {
-    let first = decode(&model.generate(&encode(prompt), max_tokens, temperature, 40));
-    if let Some((name, args, raw)) = extract_tool_call(&first) {
+    let mut context = prompt.to_string();
+    let mut answer = decode(&model.generate(&encode(&context), max_tokens, temperature, 40));
+    let mut used_tool = false;
+
+    // Ограничиваем цикл тремя вызовами, чтобы модель не могла зациклиться.
+    for _ in 0..3 {
+        let Some((name, args, _raw)) = extract_tool_call(&answer) else { break; };
         let result = execute_local_tool(&name, &args).unwrap_or_else(|e| format!("TOOL ERROR: {}", e));
-        let follow = format!("{}<tool_call>{}</tool_call>\n### tool:\n{}\n### assistant:\n", prompt, raw, result);
-        (decode(&model.generate(&encode(&follow), max_tokens, temperature, 40)), true)
-    } else {
-        (first, false)
+        context.push_str(&answer);
+        context.push_str("\n### tool:\n");
+        context.push_str(&result);
+        context.push_str("\n### assistant:\n");
+        answer = decode(&model.generate(&encode(&context), max_tokens, temperature, 40));
+        used_tool = true;
     }
+    (answer, used_tool)
 }
 
 fn api_chat(model: &mut Model, body: &str) -> Result<String, String> {
