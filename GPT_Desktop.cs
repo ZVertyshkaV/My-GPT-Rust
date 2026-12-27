@@ -503,6 +503,7 @@ namespace GPTDesktop
                 lower.StartsWith("сгенерируй") || lower.StartsWith("generate") ||
                 lower.StartsWith("запомни ") || lower.StartsWith("не так ") ||
                 lower == "тест" || lower.StartsWith("тест ") || lower == "sft" || lower.StartsWith("sft ") || lower == "/sft" || lower.StartsWith("/sft ") ||
+                lower == "api" || lower.StartsWith("api ") || lower == "/api" || lower.StartsWith("/api ") ||
                 lower.StartsWith("экспорт") || lower == "статистика" ||
                 lower == "/статистика" || lower == "сохранить" ||
                 lower == "/сохранить" || lower == "save" ||
