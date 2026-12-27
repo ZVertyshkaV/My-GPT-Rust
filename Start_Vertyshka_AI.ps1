@@ -8,9 +8,15 @@ Set-Location -LiteralPath $PSScriptRoot
 
 $exe = Join-Path $PSScriptRoot 'Vertyshka_AI.exe'
 $build = Join-Path $PSScriptRoot 'build_desktop.ps1'
+$modeFile = Join-Path $PSScriptRoot '.vertyshka-build-mode'
+$requestedMode = if ($Full) { 'FULL' } else { 'POCKET' }
+$builtMode = ''
+if (Test-Path -LiteralPath $modeFile) {
+    $builtMode = (Get-Content -LiteralPath $modeFile -Raw).Trim().ToUpperInvariant()
+}
 
-# FULL требует соответствующей пересборки Rust-движка, поэтому собираем явно.
-$mustBuild = $Rebuild -or $Full -or -not (Test-Path -LiteralPath $exe)
+# Не запускаем GUI в одном режиме, когда Rust EXE был собран в другом.
+$mustBuild = $Rebuild -or -not (Test-Path -LiteralPath $exe) -or $builtMode -ne $requestedMode
 if ($mustBuild) {
     if (-not (Test-Path -LiteralPath $build)) {
         throw "Не найден PowerShell-скрипт сборки: $build"
@@ -19,20 +25,16 @@ if ($mustBuild) {
     $buildArgs = @{ NoLaunch = $true }
     if ($Full) { $buildArgs.Full = $true }
 
-    Write-Host 'Собираю Vertyshka_AI через PowerShell...' -ForegroundColor Cyan
+    Write-Host "Собираю Vertyshka_AI ($requestedMode) через PowerShell..." -ForegroundColor Cyan
     & $build @buildArgs
 
-    if (-not (Test-Path -LiteralPath $exe)) {
-        throw 'Сборка не создала Vertyshka_AI.exe. Проверь сообщения rustc и C# компилятора выше.'
+    if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $exe)) {
+        throw 'Сборка не завершилась успешно. Проверь сообщения rustc и C# компилятора выше.'
     }
-}
-
-if (-not (Test-Path -LiteralPath $exe)) {
-    throw "Не найден исполняемый файл: $exe"
 }
 
 $startArgs = @()
 if ($Full) { $startArgs += '-full' }
 
-Write-Host "Запускаю $exe" -ForegroundColor Green
+Write-Host "Запускаю $exe [$requestedMode]" -ForegroundColor Green
 Start-Process -FilePath $exe -WorkingDirectory $PSScriptRoot -ArgumentList $startArgs
