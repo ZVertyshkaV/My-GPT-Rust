@@ -2531,6 +2531,33 @@ fn t_masked_loss() -> bool {
         && (loss - (VOCAB as f32).ln()).abs() < 1e-4
 }
 
+fn t_sft_loader_role_mask() -> bool {
+    let nonce = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let path = std::env::temp_dir().join(format!("vertyshka-sft-test-{}-{}.jsonl", std::process::id(), nonce));
+    let json = r#"{"messages":[{"role":"user","content":"SFTUNIQUEUSER"},{"role":"assistant","content":"SFTUNIQUEANSWER"},{"role":"tool","content":"SFTUNIQUETOOL"}]}"#;
+    if fs::write(&path, json).is_err() { return false; }
+    let loaded = load_sft_data(path.to_string_lossy().as_ref());
+    let _ = fs::remove_file(&path);
+    let Some(data) = loaded else { return false; };
+    if !data.sft || data.train.len() != 1 || data.train_masks.len() != 1 { return false; }
+    let tokens = &data.train[0];
+    let Some(mask) = data.train_masks[0].as_deref() else { return false; };
+    if tokens.len() != mask.len() { return false; }
+
+    let find_span = |text: &str| -> Option<std::ops::Range<usize>> {
+        let ids: Vec<u16> = encode(text).into_iter().map(|id| id as u16).collect();
+        if ids.is_empty() { return None; }
+        tokens.windows(ids.len()).position(|w| w == ids.as_slice()).map(|i| i..i + ids.len())
+    };
+    let Some(user) = find_span("SFTUNIQUEUSER") else { return false; };
+    let Some(assistant) = find_span("SFTUNIQUEANSWER") else { return false; };
+    let Some(tool) = find_span("SFTUNIQUETOOL") else { return false; };
+    let user_masked_out = mask[user].iter().all(|&m| m == 0);
+    let assistant_masked_in = mask[assistant].iter().all(|&m| m != 0);
+    let tool_masked_out = mask[tool].iter().all(|&m| m == 0);
+    user_masked_out && assistant_masked_in && tool_masked_out
+}
+
 fn t_sft_json_parser() -> bool {
     let parsed = JsonParser::new(r#"{"messages":[{"role":"user","content":"Привет \"мир\""},{"role":"assistant","content":"Ответ \\ ok"}]}"#).parse();
     match parsed {
@@ -2612,11 +2639,12 @@ fn t_model() -> bool {
 }
 
 fn self_test() -> bool {
-    let tests: [(&str, fn() -> bool); 13] = [
+    let tests: [(&str, fn() -> bool); 14] = [
         ("tokenizer", t_tokenizer), ("generation tokens", t_generation_tokens),
         ("parameter count", t_parameter_count), ("morph", t_morph),
         ("rmsnorm", t_rmsnorm), ("rope", t_rope), ("softmax", t_softmax),
         ("adam", t_adam), ("assistant loss mask", t_masked_loss), ("SFT JSONL parser", t_sft_json_parser),
+        ("SFT role mask loader", t_sft_loader_role_mask),
         ("workspace path guard", t_workspace_path_guard),
         ("KV cache equivalence", t_kv_cache_equivalence),
         ("attention forward+backward", t_attention),
@@ -2643,6 +2671,7 @@ mod tests {
     #[test] fn adam_step() { assert!(t_adam()); }
     #[test] fn assistant_loss_mask() { assert!(t_masked_loss()); }
     #[test] fn sft_jsonl_parser() { assert!(t_sft_json_parser()); }
+    #[test] fn sft_loader_role_mask() { assert!(t_sft_loader_role_mask()); }
     #[test] fn workspace_path_guard() { assert!(t_workspace_path_guard()); }
     #[test] fn kv_cache_equivalence() { assert!(t_kv_cache_equivalence()); }
     #[test] fn attention() { assert!(t_attention()); }
