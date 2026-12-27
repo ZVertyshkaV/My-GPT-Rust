@@ -40,7 +40,7 @@ namespace GPTDesktop
         private readonly List<Button> navigation = new List<Button>();
         private readonly List<Label> fileRows = new List<Label>();
         private readonly StringBuilder pendingAssistant = new StringBuilder();
-        private readonly Timer uiTimer = new Timer();
+        private readonly System.Windows.Forms.Timer uiTimer = new System.Windows.Forms.Timer();
 
         private Panel pageHost;
         private Panel chatPage;
@@ -633,10 +633,11 @@ namespace GPTDesktop
                 "Запустить raw-обучение на " + steps.ToString("N0") + " дополнительных шагов?\r\n\r\nСуществующий checkpoint будет загружен и продолжен. Сброса весов не будет. Сохранение выполняется периодически.",
                 "Предобучение Vertyshka_AI", MessageBoxButtons.YesNo, MessageBoxIcon.Warning) != DialogResult.Yes) return;
             requestedSteps = steps;
-            trainingActive = true;
+            trainingActive = false;
             trainingProgress.Value = 0;
             trainingInfo.Text = "Подготовка корпуса и запуск обучения...";
-            SendEngineCommand("обучи " + steps.ToString());
+            if (SendEngineCommand("обучи " + steps.ToString())) trainingActive = true;
+            else SetTrainingInfo("Команда не отправлена. Проверь запуск движка.", Red);
         }
 
         private void StartResumeTraining()
@@ -644,10 +645,11 @@ namespace GPTDesktop
             int steps = Decimal.ToInt32(resumeSteps.Value);
             if (MessageBox.Show("Добавить ещё " + steps.ToString("N0") + " шагов к текущему checkpoint?", "Продолжить обучение", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
             requestedSteps = steps;
-            trainingActive = true;
+            trainingActive = false;
             trainingProgress.Value = 0;
             trainingInfo.Text = "Подготовка продолжения обучения...";
-            SendEngineCommand("/переучи " + steps.ToString());
+            if (SendEngineCommand("/переучи " + steps.ToString())) trainingActive = true;
+            else SetTrainingInfo("Команда не отправлена. Проверь запуск движка.", Red);
         }
 
         private void StartSftTraining()
@@ -662,10 +664,11 @@ namespace GPTDesktop
             int steps = Decimal.ToInt32(sftSteps.Value);
             if (MessageBox.Show("Запустить assistant-only SFT: " + file + ", " + steps.ToString("N0") + " шагов?\r\n\r\nПеред SFT движок создаст резервную копию базового checkpoint.", "Диалоговое дообучение", MessageBoxButtons.YesNo, MessageBoxIcon.Warning) != DialogResult.Yes) return;
             requestedSteps = steps;
-            trainingActive = true;
+            trainingActive = false;
             trainingProgress.Value = 0;
             trainingInfo.Text = "Подготовка SFT...";
-            SendEngineCommand("sft " + file + " " + steps.ToString());
+            if (SendEngineCommand("sft " + file + " " + steps.ToString())) trainingActive = true;
+            else SetTrainingInfo("Команда не отправлена. Проверь запуск движка.", Red);
         }
 
         private void StopTraining()
@@ -888,6 +891,11 @@ namespace GPTDesktop
 
         private void HandleEngineEvent(string name)
         {
+            if (InvokeRequired)
+            {
+                try { BeginInvoke((MethodInvoker)delegate { HandleEngineEvent(name); }); } catch { }
+                return;
+            }
             if (name == "TRAIN_BEGIN")
             {
                 trainingActive = true;
@@ -1071,6 +1079,11 @@ namespace GPTDesktop
         private void RefreshFiles()
         {
             if (IsDisposed || fileRows.Count == 0) return;
+            if (InvokeRequired)
+            {
+                try { BeginInvoke((MethodInvoker)delegate { RefreshFiles(); }); } catch { }
+                return;
+            }
             string[] paths = {
                 fullMode ? "brain_v6_full.bin" : "brain_v6.bin",
                 "rus_corpus.txt", "rust_corpus.txt", "tokens_v5.txt",
