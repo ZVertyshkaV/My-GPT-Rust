@@ -497,6 +497,7 @@ namespace GPTDesktop
         private bool IsEngineCommand(string lower)
         {
             return lower == "обучи" || lower.StartsWith("обучи ") ||
+                lower == "чат" || lower.StartsWith("чат ") || lower == "chat" || lower.StartsWith("chat ") ||
                 lower.StartsWith("обучить") || lower.StartsWith("train") ||
                 lower.StartsWith("/переучи") || lower.StartsWith("переучи") ||
                 lower.StartsWith("сгенерируй") || lower.StartsWith("generate") ||
@@ -517,7 +518,7 @@ namespace GPTDesktop
             if (text.Length == 0) return;
             input.Clear();
             string lower = text.ToLowerInvariant();
-            SendCommand(IsEngineCommand(lower) ? text : "сгенерируй " + text);
+            SendCommand(IsEngineCommand(lower) ? text : "чат " + text);
             input.Focus();
         }
 
