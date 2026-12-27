@@ -30,3 +30,5 @@ eng_corpus.txt
 memory.txt
 *.tmp
 brain.old*
+
+.vertyshka-build-mode
