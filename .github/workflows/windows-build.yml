@@ -36,34 +36,6 @@ jobs:
           .\gpt_tests_full.exe
           if ($LASTEXITCODE -ne 0) { throw 'FULL CPU tests failed.' }
 
-      - name: Compile desktop GUI
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $candidates = @(
-              (Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'),
-              (Join-Path $env:WINDIR 'Microsoft.NET\Framework\v4.0.30319\csc.exe')
-          )
-          $csc = $candidates | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
-          if (-not $csc) {
-              $command = Get-Command csc.exe -ErrorAction SilentlyContinue
-              if ($command) { $csc = $command.Source }
-          }
-          if (-not $csc) {
-              $vs = Join-Path $env:ProgramFiles 'Microsoft Visual Studio'
-              if (Test-Path $vs) {
-                  $csc = Get-ChildItem -LiteralPath $vs -Filter csc.exe -File -Recurse -ErrorAction SilentlyContinue |
-                      Where-Object { $_.FullName -match 'Roslyn' } |
-                      Select-Object -First 1 -ExpandProperty FullName
-              }
-          }
-          if (-not $csc) { throw 'C# compiler csc.exe was not found on windows-latest.' }
-
-          & $csc /nologo /target:winexe /platform:x64 /out:Vertyshka_AI.exe /reference:System.dll /reference:System.Core.dll /reference:System.Drawing.dll /reference:System.Windows.Forms.dll .\GPT_Desktop.cs
-          if ($LASTEXITCODE -ne 0 -or -not (Test-Path .\Vertyshka_AI.exe)) {
-              throw 'Vertyshka_AI GUI build failed.'
-          }
-
       - name: Build and package POCKET and FULL CUDA engines
         shell: pwsh
         run: |
@@ -83,8 +55,32 @@ jobs:
                   throw "$mode CUDA-enabled Rust engine build failed."
               }
 
+              $candidates = @(
+                  (Join-Path $env:WINDIR 'Microsoft.NET\\Framework64\\v4.0.30319\\csc.exe'),
+                  (Join-Path $env:WINDIR 'Microsoft.NET\\Framework\\v4.0.30319\\csc.exe')
+              )
+              $csc = $candidates | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+              if (-not $csc) {
+                  $command = Get-Command csc.exe -ErrorAction SilentlyContinue
+                  if ($command) { $csc = $command.Source }
+              }
+              if (-not $csc) {
+                  $vs = Join-Path $env:ProgramFiles 'Microsoft Visual Studio'
+                  if (Test-Path $vs) {
+                      $csc = Get-ChildItem -LiteralPath $vs -Filter csc.exe -File -Recurse -ErrorAction SilentlyContinue |
+                          Where-Object { $_.FullName -match 'Roslyn' } |
+                          Select-Object -First 1 -ExpandProperty FullName
+                  }
+              }
+              if (-not $csc) { throw 'C# compiler csc.exe was not found on windows-latest.' }
+
+              $guiPath = Join-Path $package 'Vertyshka_AI.exe'
+              & $csc /nologo /target:winexe /platform:x64 "/out:$guiPath" "/resource:$enginePath,VertyshkaEngine" /reference:System.dll /reference:System.Core.dll /reference:System.Drawing.dll /reference:System.Windows.Forms.dll .\\GPT_Desktop.cs
+              if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $guiPath)) {
+                  throw "$mode Vertyshka_AI.exe build with embedded engine failed."
+              }
+
               $files = @(
-                  'Vertyshka_AI.exe',
                   'GPT_Desktop.cs',
                   'gpt_v3_cuda.rs',
                   'build_cuda.ps1',
