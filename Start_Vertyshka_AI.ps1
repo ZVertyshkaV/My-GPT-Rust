@@ -37,4 +37,8 @@ $startArgs = @()
 if ($Full) { $startArgs += '-full' }
 
 Write-Host "Запускаю $exe [$requestedMode]" -ForegroundColor Green
-Start-Process -FilePath $exe -WorkingDirectory $PSScriptRoot -ArgumentList $startArgs
+if ($Full) {
+    Start-Process -FilePath $exe -WorkingDirectory $PSScriptRoot -ArgumentList '-full'
+} else {
+    Start-Process -FilePath $exe -WorkingDirectory $PSScriptRoot
+}
