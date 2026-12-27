@@ -45,7 +45,7 @@ if ($LASTEXITCODE -ne 0 -or -not (Test-Path $guiExe)) {
 }
 
 $buildMode = if ($Full) { 'FULL' } else { 'POCKET' }
-Set-Content -LiteralPath (Join-Path $PSScriptRoot '.vertyshka-build-mode') -Value $buildMode -Encoding Ascii
+Set-Content -LiteralPath (Join-Path $PSScriptRoot 'vertyshka-build-mode.txt') -Value $buildMode -Encoding Ascii
 
 Write-Host ''
 Write-Host 'ГОТОВО!' -ForegroundColor Green
