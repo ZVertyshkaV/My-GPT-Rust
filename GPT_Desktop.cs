@@ -33,7 +33,7 @@ namespace GPTDesktop
         public MainForm(bool full)
         {
             fullMode = full;
-            Text = "GPT Local — Rust AI";
+            Text = "Vertyshka_AI 1.0.1 — локальный ИИ";
             StartPosition = FormStartPosition.CenterScreen;
             MinimumSize = new Size(900, 620);
             Size = new Size(1180, 780);
@@ -43,7 +43,7 @@ namespace GPTDesktop
             BuildLayout();
             Shown += delegate
             {
-                AppendLog("GPT Local готовится к запуску.\r\n", Accent);
+                AppendLog("Vertyshka_AI 1.0.1 готовится к запуску.\r\n", Accent);
                 AppendLog("Подсказка: напиши сообщение внизу или используй действия слева.\r\n\r\n", TextMuted);
                 StartEngine();
             };
@@ -100,7 +100,7 @@ namespace GPTDesktop
             var brand = new Panel();
             brand.Dock = DockStyle.Fill;
             var logo = new Label();
-            logo.Text = "GPT";
+            logo.Text = "VERTYSHKA";
             logo.Font = new Font("Segoe UI", 26F, FontStyle.Bold);
             logo.ForeColor = Accent;
             logo.Location = new Point(2, 0);
@@ -108,7 +108,7 @@ namespace GPTDesktop
             brand.Controls.Add(logo);
 
             var caption = new Label();
-            caption.Text = "LOCAL AI WORKSPACE";
+            caption.Text = "AI 1.0.1 • LOCAL WORKSPACE";
             caption.Font = new Font("Segoe UI", 8F, FontStyle.Bold);
             caption.ForeColor = TextMuted;
             caption.Location = new Point(5, 48);
@@ -158,7 +158,7 @@ namespace GPTDesktop
 
             var footer = new Label();
             footer.Dock = DockStyle.Fill;
-            footer.Text = "Локальный режим • без облака";
+            footer.Text = "Vertyshka_AI 1.0.1 • локальный режим";
             footer.TextAlign = ContentAlignment.MiddleLeft;
             footer.Font = new Font("Segoe UI", 8F);
             footer.ForeColor = TextMuted;
