@@ -4206,6 +4206,293 @@ fn print_help() {
     println!("Обычный текст в окне приложения автоматически отправляется на генерацию.");
 }
 
+
+fn cuda_check_close(label: &str, actual: &[f32], expected: &[f32], tol: f32) -> Result<(), String> {
+    if actual.len() != expected.len() {
+        return Err(format!("{}: размер {} != {}", label, actual.len(), expected.len()));
+    }
+    let mut max_diff = 0.0f32;
+    let mut max_index = 0usize;
+    for (i, (&a, &b)) in actual.iter().zip(expected).enumerate() {
+        if !a.is_finite() || !b.is_finite() {
+            return Err(format!("{}: NaN/Inf в элементе {}", label, i));
+        }
+        let diff = (a - b).abs();
+        if diff > max_diff { max_diff = diff; max_index = i; }
+    }
+    if max_diff > tol {
+        return Err(format!("{}: max |Δ| {:.3e} > {:.3e} (индекс {})", label, max_diff, tol, max_index));
+    }
+    Ok(())
+}
+
+/// Runtime parity test for every custom CUDA training kernel.
+/// It runs before model allocation/checkpoint loading and never changes model weights.
+fn cuda_kernel_self_test() -> Result<(), String> {
+    if !gpu::kernels_available() {
+        return Err("native CUDA kernel library не загружена".to_string());
+    }
+
+    // Global causal softmax and its derivative.
+    let (rows, seq, scale) = (11usize, 23usize, 0.17f32);
+    let scores: Vec<f32> = (0..rows * seq)
+        .map(|i| ((i * 17 % 101) as f32 * 0.031).sin() * 3.0)
+        .collect();
+    let mut probabilities = scores.clone();
+    if !gpu::causal_softmax(&mut probabilities, rows, seq, scale) {
+        return Err("CUDA causal softmax не запустился".to_string());
+    }
+    let mut ref_prob = scores.clone();
+    for row in 0..rows {
+        let valid = row % seq + 1;
+        let base = row * seq;
+        for j in 0..valid { ref_prob[base+j] *= scale; }
+        softmax(&mut ref_prob[base..base+valid]);
+    }
+    cuda_check_close("causal softmax", &probabilities, &ref_prob, 3e-5)?;
+
+    let dscore: Vec<f32> = (0..rows * seq)
+        .map(|i| ((i * 29 % 89) as f32 * 0.017).cos())
+        .collect();
+    let mut ds = zeros(rows * seq);
+    if !gpu::attention_softmax_backward(&probabilities, &dscore, &mut ds, rows, seq, scale) {
+        return Err("CUDA attention softmax backward не запустился".to_string());
+    }
+    let mut ref_ds = zeros(rows * seq);
+    for row in 0..rows {
+        let valid = row % seq + 1;
+        let base = row * seq;
+        let mut mean = 0.0f32;
+        for j in 0..valid { mean += probabilities[base+j] * dscore[base+j]; }
+        for j in 0..valid {
+            ref_ds[base+j] = probabilities[base+j] * (dscore[base+j] - mean) * scale;
+        }
+    }
+    cuda_check_close("attention softmax backward", &ds, &ref_ds, 4e-5)?;
+
+    // RMSNorm forward and backward.
+    let (norm_rows, dim) = (9usize, HD);
+    let gamma: Vec<f32> = (0..dim).map(|i| 0.8 + (i as f32 * 0.013).sin() * 0.1).collect();
+    let x: Vec<f32> = (0..norm_rows * dim)
+        .map(|i| (i as f32 * 0.021).sin() * 1.4)
+        .collect();
+    let mut hat = zeros(x.len());
+    let mut rstd = zeros(norm_rows);
+    let mut y = zeros(x.len());
+    if !gpu::rmsnorm(&gamma, &x, &mut hat, &mut rstd, &mut y) {
+        return Err("CUDA RMSNorm forward не запустился".to_string());
+    }
+    let mut ref_hat = zeros(x.len());
+    let mut ref_rstd = zeros(norm_rows);
+    let mut ref_y = zeros(x.len());
+    for row in 0..norm_rows {
+        let xr = &x[row*dim..(row+1)*dim];
+        ref_rstd[row] = 1.0 / (dot(xr, xr) / dim as f32 + NORM_EPS).sqrt();
+        for d in 0..dim {
+            let idx = row*dim+d;
+            ref_hat[idx] = xr[d] * ref_rstd[row];
+            ref_y[idx] = ref_hat[idx] * gamma[d];
+        }
+    }
+    cuda_check_close("RMSNorm hat", &hat, &ref_hat, 4e-5)?;
+    cuda_check_close("RMSNorm rstd", &rstd, &ref_rstd, 4e-5)?;
+    cuda_check_close("RMSNorm output", &y, &ref_y, 4e-5)?;
+
+    let dy: Vec<f32> = (0..x.len()).map(|i| (i as f32 * 0.037).cos() * 0.2).collect();
+    let mut grad = vec![0.03f32; dim];
+    let mut ref_grad = grad.clone();
+    let mut dx = vec![0.07f32; x.len()];
+    let mut ref_dx = dx.clone();
+    for row in 0..norm_rows {
+        let base = row*dim;
+        let mut dh = vec![0.0f32; dim];
+        for d in 0..dim {
+            ref_grad[d] += dy[base+d] * ref_hat[base+d];
+            dh[d] = dy[base+d] * gamma[d];
+        }
+        let mean = dh.iter().zip(&ref_hat[base..base+dim]).map(|(a,b)| a*b).sum::<f32>() / dim as f32;
+        for d in 0..dim {
+            ref_dx[base+d] += ref_rstd[row] * (dh[d] - ref_hat[base+d] * mean);
+        }
+    }
+    if !gpu::rmsnorm_back(&gamma, &mut grad, &hat, &rstd, &dy, &mut dx) {
+        return Err("CUDA RMSNorm backward не запустился".to_string());
+    }
+    cuda_check_close("RMSNorm dGamma", &grad, &ref_grad, 5e-5)?;
+    cuda_check_close("RMSNorm dX", &dx, &ref_dx, 5e-5)?;
+
+    // RoPE, including the interleaved cosine/sine table ABI.
+    let (rope_tokens, rope_heads) = (7usize, 3usize);
+    let rope_tab = rope_table(rope_tokens);
+    let mut rope_x: Vec<f32> = (0..rope_tokens * rope_heads * HD)
+        .map(|i| (i as f32 * 0.019).sin())
+        .collect();
+    let mut ref_rope = rope_x.clone();
+    for token in 0..rope_tokens {
+        let tb = &rope_tab[token*HD/2..(token+1)*HD/2];
+        for head in 0..rope_heads {
+            let base = (token*rope_heads+head)*HD;
+            rope(&mut ref_rope[base..base+HD], tb, 1.0);
+        }
+    }
+    if !gpu::rope(&mut rope_x, &rope_tab, rope_heads, HD, 1.0) {
+        return Err("CUDA RoPE не запустился".to_string());
+    }
+    cuda_check_close("RoPE", &rope_x, &ref_rope, 2e-6)?;
+
+    // Masked cross entropy (including ignored rows and fractional mask weight).
+    let ce_rows = 4usize;
+    let logits: Vec<f32> = (0..ce_rows * VOCAB)
+        .map(|i| ((i * 13 % 97) as f32 * 0.009) - 0.4)
+        .collect();
+    let targets = [17usize, 23usize, 311usize, 7001usize];
+    let masks = [1.0f32, 0.0, 1.0, 0.5];
+    let weight = 0.7f32;
+    let mut ce_grad = zeros(ce_rows * VOCAB);
+    let Some(ce_loss) = gpu::cross_entropy_masked(&logits, &targets, &mut ce_grad, &masks, weight) else {
+        return Err("CUDA masked cross entropy не запустился".to_string());
+    };
+    let active: f32 = masks.iter().sum();
+    let mut ref_ce_grad = zeros(ce_rows * VOCAB);
+    let mut ref_ce_loss = 0.0f32;
+    for row in 0..ce_rows {
+        let m = masks[row];
+        if m == 0.0 { continue; }
+        let base = row * VOCAB;
+        let lg = &logits[base..base+VOCAB];
+        let mx = lg.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let sum: f32 = lg.iter().map(|v| (v-mx).exp()).sum();
+        ref_ce_loss += m * (sum.ln() - (lg[targets[row]] - mx));
+        let scale_row = weight * m / (sum * active);
+        for j in 0..VOCAB {
+            ref_ce_grad[base+j] = scale_row * (lg[j]-mx).exp()
+                - if j == targets[row] { weight*m/active } else { 0.0 };
+        }
+    }
+    ref_ce_loss /= active;
+    if (ce_loss - ref_ce_loss).abs() > 2e-4 {
+        return Err(format!("masked cross entropy loss: CUDA {:.6} CPU {:.6}", ce_loss, ref_ce_loss));
+    }
+    cuda_check_close("masked cross entropy dLogits", &ce_grad, &ref_ce_grad, 2e-6)?;
+
+    // SwiGLU forward and backward, including clamp boundaries.
+    let n = 1031usize;
+    let gate: Vec<f32> = (0..n).map(|i| ((i as f32 * 0.13).sin()) * 12.0).collect();
+    let up: Vec<f32> = (0..n).map(|i| ((i as f32 * 0.071).cos()) * 12.0).collect();
+    let dact: Vec<f32> = (0..n).map(|i| ((i as f32 * 0.11).sin()) * 0.3).collect();
+    let mut act = zeros(n);
+    let mut ref_act = zeros(n);
+    if !gpu::swiglu_forward(&gate, &up, &mut act, CLAMP) {
+        return Err("CUDA SwiGLU forward не запустился".to_string());
+    }
+    for i in 0..n {
+        let g = gate[i].clamp(-CLAMP, CLAMP);
+        ref_act[i] = g * sigmoid(g) * up[i].clamp(-CLAMP, CLAMP);
+    }
+    cuda_check_close("SwiGLU forward", &act, &ref_act, 2e-6)?;
+    let mut dgate = zeros(n);
+    let mut dup = zeros(n);
+    let mut ref_dgate = zeros(n);
+    let mut ref_dup = zeros(n);
+    if !gpu::swiglu_backward(&dact, &gate, &up, &mut dgate, &mut dup, CLAMP) {
+        return Err("CUDA SwiGLU backward не запустился".to_string());
+    }
+    for i in 0..n {
+        let raw = gate[i];
+        let g = raw.clamp(-CLAMP, CLAMP);
+        let u = up[i].clamp(-CLAMP, CLAMP);
+        let sig = sigmoid(g);
+        ref_dup[i] = if up[i].abs() < CLAMP { dact[i] * g * sig } else { 0.0 };
+        ref_dgate[i] = if raw.abs() < CLAMP { dact[i] * u * sig * (1.0 + g*(1.0-sig)) } else { 0.0 };
+    }
+    cuda_check_close("SwiGLU dGate", &dgate, &ref_dgate, 2e-6)?;
+    cuda_check_close("SwiGLU dUp", &dup, &ref_dup, 2e-6)?;
+
+    // Local GQA attention forward/backward, which is the main previously CPU-only path.
+    let (t, layer) = (40usize, 0usize);
+    let scale = 1.0 / (HD as f32).sqrt();
+    let q: Vec<f32> = (0..t * D).map(|i| ((i * 13 % 97) as f32 * 0.01).sin()).collect();
+    let k: Vec<f32> = (0..t * KV).map(|i| ((i * 7 % 89) as f32 * 0.013).cos()).collect();
+    let v: Vec<f32> = (0..t * KV).map(|i| ((i * 11 % 83) as f32 * 0.009).sin()).collect();
+    let mut att = zeros(N_HEAD * BLOCK * WINDOW);
+    let mut ao = zeros(t * D);
+    if !gpu::local_attention_forward(&q, &k, &v, &mut att, &mut ao, t, scale) {
+        return Err("CUDA local attention forward не запустился".to_string());
+    }
+    let mut ref_att = zeros(N_HEAD * BLOCK * WINDOW);
+    let mut ref_ao = zeros(t * D);
+    for h in 0..N_HEAD {
+        let kv = h / (N_HEAD / N_KV);
+        for i in 0..t {
+            let lo = first_seen(layer, i);
+            let row = (h * BLOCK + i) * WINDOW;
+            for j in lo..=i {
+                ref_att[row + (j-lo)] = dot(
+                    &q[i*D+h*HD..i*D+(h+1)*HD],
+                    &k[j*KV+kv*HD..j*KV+(kv+1)*HD],
+                ) * scale;
+            }
+            let valid = i-lo+1;
+            softmax(&mut ref_att[row..row+valid]);
+            for j in lo..=i {
+                axpy(ref_att[row+(j-lo)], &v[j*KV+kv*HD..j*KV+(kv+1)*HD],
+                    &mut ref_ao[i*D+h*HD..i*D+(h+1)*HD]);
+            }
+        }
+    }
+    // Compare valid entries only; padding slots are intentionally unused by attention.
+    for h in 0..N_HEAD {
+        for i in 0..t {
+            let lo = first_seen(layer, i);
+            let valid = i-lo+1;
+            let row = (h*BLOCK+i)*WINDOW;
+            cuda_check_close("local attention probabilities", &att[row..row+valid],
+                &ref_att[row..row+valid], 8e-5)?;
+        }
+    }
+    cuda_check_close("local attention output", &ao, &ref_ao, 3e-4)?;
+
+    let dout: Vec<f32> = (0..t*D).map(|i| ((i*5%71) as f32*0.02).cos()).collect();
+    let mut dq = zeros(t*D);
+    let mut dk = zeros(t*KV);
+    let mut dv = zeros(t*KV);
+    if !gpu::local_attention_backward(&q,&k,&v,&att,&dout,&mut dq,&mut dk,&mut dv,t,scale) {
+        return Err("CUDA local attention backward не запустился".to_string());
+    }
+    let mut ref_dq = zeros(t*D);
+    let mut ref_dk = zeros(t*KV);
+    let mut ref_dv = zeros(t*KV);
+    for h in 0..N_HEAD {
+        let kv = h / (N_HEAD/N_KV);
+        for i in 0..t {
+            let dout_row = &dout[i*D+h*HD..i*D+(h+1)*HD];
+            let lo = first_seen(layer,i);
+            let row = (h*BLOCK+i)*WINDOW;
+            let mut mean = 0.0f32;
+            for j in lo..=i {
+                mean += ref_att[row+(j-lo)] * dot(dout_row,&v[j*KV+kv*HD..j*KV+(kv+1)*HD]);
+            }
+            for j in lo..=i {
+                let prob = ref_att[row+(j-lo)];
+                let base = j*KV+kv*HD;
+                let ds_value = prob * (dot(dout_row,&v[base..base+HD]) - mean) * scale;
+                axpy(prob,dout_row,&mut ref_dv[base..base+HD]);
+                axpy(ds_value,&k[base..base+HD],&mut ref_dq[i*D+h*HD..i*D+(h+1)*HD]);
+                axpy(ds_value,&q[i*D+h*HD..i*D+(h+1)*HD],&mut ref_dk[base..base+HD]);
+            }
+        }
+    }
+    cuda_check_close("local attention dQ", &dq, &ref_dq, 8e-4)?;
+    cuda_check_close("local attention dK", &dk, &ref_dk, 8e-4)?;
+    cuda_check_close("local attention dV", &dv, &ref_dv, 8e-4)?;
+
+    if gpu::execution_failed() {
+        return Err("одна из CUDA операций отметила runtime failure".to_string());
+    }
+    println!("CUDA self-test: causal softmax/backward, RMSNorm/backward, RoPE, masked loss, SwiGLU/backward, local GQA attention/backward — OK");
+    Ok(())
+}
+
 fn main() {
     // If the tokenizer is missing or malformed, a new vocabulary must be built from real corpora.
     if Bpe::load().is_none() {
@@ -4217,7 +4504,7 @@ fn main() {
         }
     }
     init_tokenizer();
-    let mut model = Model::new();
+    let args: Vec<String> = std::env::args().skip(1).collect();
     let mode = if POCKET { "POCKET" } else { "FULL" };
     println!("Модель {}: {} параметров ({:.3} млн)", mode, TOTAL, TOTAL as f64 / 1_000_000.0);
     println!("Архитектура: {} слоёв × {} прохода с общими весами; D={}, F={}, vocab={}, контекст={}", N_LAYER, LOOP, D, F, VOCAB, CTX);
@@ -4239,7 +4526,16 @@ fn main() {
         eprintln!("ОШИБКА: native CUDA kernels обязательны, но не загружены. Обучение не запущено; проверь nvcc и VERTYSHKA_CUDA_KERNELS.");
         return;
     }
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "--cuda-self-test") {
+        match cuda_kernel_self_test() {
+            Ok(()) => return,
+            Err(e) => {
+                eprintln!("CUDA SELF-TEST FAILED: {}", e);
+                std::process::exit(3);
+            }
+        }
+    }
+    let mut model = Model::new();
     let require_checkpoint = args.iter().any(|a| a == "--require-checkpoint");
     let checkpoint_exists = std::path::Path::new(BRAIN).is_file();
     if model.load(BRAIN) {
