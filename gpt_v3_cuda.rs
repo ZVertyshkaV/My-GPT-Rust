@@ -2152,10 +2152,15 @@ fn load_sft_data(path: &str) -> Option<Data> {
         Ok(f) => f,
         Err(e) => { eprintln!("SFT файл {} не найден: {}", path, e); return None; }
     };
-    let mut tokens = Vec::<u16>::new();
-    let mut mask = Vec::<u8>::new();
+    let mut train_tokens = Vec::<u16>::new();
+    let mut train_mask = Vec::<u8>::new();
+    let mut val_tokens = Vec::<u16>::new();
+    let mut val_mask = Vec::<u8>::new();
     let mut accepted = 0usize;
+    let mut train_dialogs = 0usize;
+    let mut val_dialogs = 0usize;
     let mut skipped = 0usize;
+
     for (line_no, line) in io::BufReader::new(file).lines().enumerate() {
         let line = match line {
             Ok(s) => s,
@@ -2170,7 +2175,10 @@ fn load_sft_data(path: &str) -> Option<Data> {
             Some(JsonValue::Array(a)) => a,
             _ => { eprintln!("SFT: строка {} не содержит messages[]", line_no + 1); skipped += 1; continue; }
         };
-        let before = tokens.len();
+
+        // Сначала собираем один диалог отдельно: целый диалог попадёт только в train или validation.
+        let mut dialog_tokens = Vec::<u16>::new();
+        let mut dialog_mask = Vec::<u8>::new();
         for msg in messages {
             let obj = match msg { JsonValue::Object(o) => o, _ => continue };
             let role = match obj.get("role") { Some(JsonValue::String(s)) => s.as_str(), _ => continue };
@@ -2180,36 +2188,79 @@ fn load_sft_data(path: &str) -> Option<Data> {
                 "assistant" => "### assistant:\n", "user" => "### user:\n",
                 "system" => "### system:\n", "tool" => "### tool:\n", _ => "### developer:\n"
             };
-            append_encoded(&mut tokens, &mut mask, role_label, false);
-            append_encoded(&mut tokens, &mut mask, content, role == "assistant");
-            if role == "assistant" { tokens.push(3); mask.push(1); }
-            else { append_encoded(&mut tokens, &mut mask, "\n", false); }
+            append_encoded(&mut dialog_tokens, &mut dialog_mask, role_label, false);
+            append_encoded(&mut dialog_tokens, &mut dialog_mask, content, role == "assistant");
+            if role == "assistant" { dialog_tokens.push(3); dialog_mask.push(1); }
+            else { append_encoded(&mut dialog_tokens, &mut dialog_mask, "\n", false); }
         }
-        if tokens.len() > before { accepted += 1; }
-        if tokens.len() >= MAX_TRAIN_TOKENS { break; }
+
+        if dialog_tokens.is_empty() || !dialog_mask.iter().any(|&m| m != 0) {
+            skipped += 1;
+            continue;
+        }
+        accepted += 1;
+
+        // Every fifth valid dialogue is held out. At least the first dialogue stays in train.
+        if accepted % 5 == 0 {
+            val_tokens.extend_from_slice(&dialog_tokens);
+            val_mask.extend_from_slice(&dialog_mask);
+            val_dialogs += 1;
+        } else {
+            train_tokens.extend_from_slice(&dialog_tokens);
+            train_mask.extend_from_slice(&dialog_mask);
+            train_dialogs += 1;
+        }
+
+        if train_tokens.len().saturating_add(val_tokens.len()) >= MAX_TRAIN_TOKENS {
+            eprintln!("SFT: достигнут лимит {} токенов; дальнейшие строки не читаются", MAX_TRAIN_TOKENS);
+            break;
+        }
     }
-    if accepted == 0 || tokens.len() < 2 || mask.iter().all(|&m| m == 0) {
-        eprintln!("SFT: нет корректных диалогов с assistant content в {}", path);
+
+    if train_tokens.len() < 2 || train_mask.iter().all(|&m| m == 0) {
+        eprintln!("SFT: нет обучающих диалогов с assistant content в {}", path);
         return None;
     }
-    let base_tokens = tokens.clone();
-    let base_mask = mask.clone();
-    while tokens.len() <= BLOCK + 1 {
-        tokens.extend_from_slice(&base_tokens);
-        mask.extend_from_slice(&base_mask);
-        if tokens.len() > MAX_TRAIN_TOKENS { break; }
+
+    // Небольшой train/validation fragment повторяется только до минимального окна.
+    let base_train_tokens = train_tokens.clone();
+    let base_train_mask = train_mask.clone();
+    while train_tokens.len() <= BLOCK + 1 {
+        train_tokens.extend_from_slice(&base_train_tokens);
+        train_mask.extend_from_slice(&base_train_mask);
+        if train_tokens.len() > MAX_TRAIN_TOKENS { break; }
     }
-    let supervised = mask.iter().filter(|&&m| m != 0).count();
-    let sft_positions: Vec<usize> = mask.iter().enumerate()
+
+    let mut val = Vec::new();
+    let mut val_masks = Vec::new();
+    if !val_tokens.is_empty() && val_mask.iter().any(|&m| m != 0) {
+        let base_val_tokens = val_tokens.clone();
+        let base_val_mask = val_mask.clone();
+        while val_tokens.len() <= BLOCK + 1 {
+            val_tokens.extend_from_slice(&base_val_tokens);
+            val_mask.extend_from_slice(&base_val_mask);
+            if val_tokens.len() > MAX_TRAIN_TOKENS { break; }
+        }
+        val.push(("SFT assistant".to_string(), val_tokens));
+        val_masks.push(Some(val_mask));
+    } else {
+        eprintln!("SFT: validation отключена — для holdout нужно не менее пяти корректных диалогов.");
+    }
+
+    let supervised = train_mask.iter().filter(|&&m| m != 0).count();
+    let sft_positions: Vec<usize> = train_mask.iter().enumerate()
         .filter_map(|(i, &v)| if i > 0 && v != 0 { Some(i - 1) } else { None })
         .collect();
-    println!("SFT: диалогов {}, пропущено строк {}, токенов {}, assistant target tokens {}",
-        accepted, skipped, tokens.len(), supervised);
+    println!(
+        "SFT: train диалогов {}, validation диалогов {}, пропущено строк {}, train токенов {}, assistant target tokens {}",
+        train_dialogs, val_dialogs, skipped, train_tokens.len(), supervised
+    );
     Some(Data {
-        train: vec![tokens],
-        train_masks: vec![Some(mask)],
+        train: vec![train_tokens],
+        train_masks: vec![Some(train_mask)],
         sft_positions,
-        val: Vec::new(),
+        val,
+        val_masks,
         sft: true,
     })
 }
