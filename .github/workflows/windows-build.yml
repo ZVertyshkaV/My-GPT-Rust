@@ -36,19 +36,10 @@ jobs:
           .\gpt_tests_full.exe
           if ($LASTEXITCODE -ne 0) { throw 'FULL CPU tests failed.' }
 
-      - name: Build CUDA-enabled Rust engine and Windows GUI
+      - name: Compile desktop GUI
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          rustc --version
-
-          # CUDA/cuBLAS are loaded dynamically at runtime. Compilation does not
-          # need the CUDA Toolkit installed on the hosted runner.
-          rustc -O --edition 2021 -C target-cpu=x86-64 --cfg cuda .\gpt_v3_cuda.rs -o .\gpt_cuda.exe
-          if ($LASTEXITCODE -ne 0 -or -not (Test-Path .\gpt_cuda.exe)) {
-              throw 'Rust CUDA-enabled engine build failed.'
-          }
-
           $candidates = @(
               (Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'),
               (Join-Path $env:WINDIR 'Microsoft.NET\Framework\v4.0.30319\csc.exe')
@@ -73,35 +64,57 @@ jobs:
               throw 'Vertyshka_AI GUI build failed.'
           }
 
-      - name: Package portable folder
+      - name: Build and package POCKET and FULL CUDA engines
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $package = Join-Path $PWD 'dist\Vertyshka_AI-Windows-x64'
-          New-Item -ItemType Directory -Force -Path $package | Out-Null
-          $files = @(
-              'Vertyshka_AI.exe',
-              'gpt_cuda.exe',
-              'GPT_Desktop.cs',
-              'gpt_v3_cuda.rs',
-              'build_cuda.ps1',
-              'build_desktop.ps1',
-              'Start_Vertyshka_AI.ps1',
-              'vocab_v5.txt',
-              'tokens_v5.txt',
-              'README_DESKTOP_RU.txt'
-          )
-          foreach ($file in $files) {
-              if (-not (Test-Path -LiteralPath $file)) { throw "Required package file is missing: $file" }
-              Copy-Item -LiteralPath $file -Destination $package
-          }
-          Set-Content -LiteralPath (Join-Path $package 'vertyshka-build-mode.txt') -Value 'POCKET' -Encoding Ascii
-          Compress-Archive -Path (Join-Path $package '*') -DestinationPath (Join-Path $PWD 'dist\Vertyshka_AI-Windows-x64.zip') -Force
+          $dist = Join-Path $PWD 'dist'
+          New-Item -ItemType Directory -Force -Path $dist | Out-Null
 
-      - name: Upload Windows executables
+          foreach ($mode in @('POCKET', 'FULL')) {
+              $package = Join-Path $dist "Vertyshka_AI-Windows-x64-$mode"
+              New-Item -ItemType Directory -Force -Path $package | Out-Null
+
+              $rustArgs = @('-O', '--edition', '2021', '-C', 'target-cpu=x86-64', '--cfg', 'cuda')
+              if ($mode -eq 'FULL') { $rustArgs += @('--cfg', 'full') }
+              $enginePath = Join-Path $package 'gpt_cuda.exe'
+              & rustc @rustArgs .\gpt_v3_cuda.rs -o $enginePath
+              if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $enginePath)) {
+                  throw "$mode CUDA-enabled Rust engine build failed."
+              }
+
+              $files = @(
+                  'Vertyshka_AI.exe',
+                  'GPT_Desktop.cs',
+                  'gpt_v3_cuda.rs',
+                  'build_cuda.ps1',
+                  'build_desktop.ps1',
+                  'Start_Vertyshka_AI.ps1',
+                  'vocab_v5.txt',
+                  'tokens_v5.txt',
+                  'README_DESKTOP_RU.txt'
+              )
+              foreach ($file in $files) {
+                  if (-not (Test-Path -LiteralPath $file)) { throw "Required package file is missing: $file" }
+                  Copy-Item -LiteralPath $file -Destination $package
+              }
+
+              Set-Content -LiteralPath (Join-Path $package 'vertyshka-build-mode.txt') -Value $mode -Encoding Ascii
+              Compress-Archive -Path (Join-Path $package '*') -DestinationPath (Join-Path $dist "Vertyshka_AI-Windows-x64-$mode.zip") -Force
+          }
+
+      - name: Upload POCKET package
         uses: actions/upload-artifact@v4
         with:
-          name: Vertyshka_AI-Windows-x64
-          path: dist/Vertyshka_AI-Windows-x64.zip
+          name: Vertyshka_AI-Windows-x64-POCKET
+          path: dist/Vertyshka_AI-Windows-x64-POCKET.zip
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload FULL package
+        uses: actions/upload-artifact@v4
+        with:
+          name: Vertyshka_AI-Windows-x64-FULL
+          path: dist/Vertyshka_AI-Windows-x64-FULL.zip
           if-no-files-found: error
           retention-days: 30
