@@ -1,66 +1,64 @@
-GPT DESKTOP + CUDA/cuBLAS
-========================
+VERTYSHKA_AI 1.0.1 — WINDOWS / POWERSHELL
+==========================================
 
-Что это
--------
-Vertyshka_AI.exe — оконное приложение. В нём есть поле ввода, журнал вывода,
-кнопки обучения, переобучения, остановки, статистики, тестирования, сохранения,
-помощи и выхода. Обычный введённый текст отправляется в модель как запрос.
+Что собирается
+--------------
+Vertyshka_AI.exe — графическое Windows-приложение.
+gpt_cuda.exe — отдельный Rust/CUDA-движок, который запускается GUI.
+Это два exe-файла. Для работы рядом также нужны словари, файлы корпуса/checkpoint
+и установленные CUDA Runtime + cuBLAS DLL. Один самодостаточный exe пока не создаётся.
 
-Важные исправления команд
--------------------------
-- Ввод читается отдельным потоком, поэтому «стоп» и «выход» принимаются даже
-  во время обучения.
-- «стоп» останавливает обучение после текущего шага и сохраняет brain.txt.
-- «выход» останавливает обучение, сохраняет веса и завершает модель.
-- Добавлены /сохранить, помощь и короткие aliases.
-- Обычный текст теперь трактуется как запрос к генерации, а не как неизвестная команда.
-- Остальные команды, отправленные во время обучения, ставятся в очередь и
-  обрабатываются после окончания/остановки обучения.
-
-Как установить в уже существующую C:\GPT_GPU
----------------------------------------------
-1. Закрой старую консольную GPT.
-2. Распакуй архив GPT_CUDA_DESKTOP_BUNDLE.zip прямо в C:\GPT_GPU с заменой
-   файлов gpt_v3_cuda.rs и build_cuda.ps1, но не удаляй остальные файлы.
-3. Убедись, что рядом остаются vocab8k.txt и tokens8k.txt. Существующий brain.txt,
-   memory.txt и корпуса не удаляй.
-4. Открой PowerShell и выполни:
-
-   Set-Location C:\GPT_GPU
-   Set-ExecutionPolicy -Scope Process Bypass -Force
-   .\build_desktop.ps1
-
-Скрипт собирает gpt_cuda.exe, затем Vertyshka_AI.exe и запускает оконную программу.
-После первой сборки для обычного использования запускай C:\GPT_GPU\Vertyshka_AI.exe.
-
-Требования
+Подготовка
 ----------
-- Windows x64.
-- Rust stable MSVC (rustc в PATH).
-- NVIDIA CUDA Toolkit с cuBLAS, CUDA DLL должны быть доступны через CUDA_PATH/PATH.
-- vocab8k.txt и tokens8k.txt рядом с исходником.
-- Для сборки окна нужен классический .NET Framework C# compiler (csc.exe).
-  Если его нет, установи .NET Framework 4.8 Developer Pack или Visual Studio
-  Build Tools с компонентами .NET desktop build tools.
+1. Скачай или клонируй репозиторий.
+2. Установи Rust stable для MSVC x64 (нужен rustc в PATH).
+3. Установи NVIDIA-драйвер и CUDA Toolkit с Runtime и cuBLAS.
+4. Установи .NET Framework 4.8 Developer Pack либо Visual Studio Build Tools
+   с компонентом C# compiler / .NET desktop build tools.
+5. Проверь, что рядом с исходником есть vocab_v5.txt и tokens_v5.txt.
+6. Для обучения добавь UTF-8 файлы rus_corpus.txt и rust_corpus.txt.
+   Checkpoint модели хранится отдельно: brain_v6.bin (POCKET) или
+   brain_v6_full.bin (FULL). Эти файлы не входят в Git.
 
-Сохранность данных
------------------
-Архив не содержит brain.txt, memory.txt и корпусов. Скрипт не удаляет их.
-При закрытии окна приложение отправляет «выход», ждёт, пока обучение остановится
-и веса сохранятся, затем закрывает окно. Если принудительно завершить процесс
-через Диспетчер задач, последнее обновление может не сохраниться.
+Сборка и запуск — только PowerShell 7
+-------------------------------------
+Открой PowerShell 7 в корневой папке репозитория:
+
+    Set-ExecutionPolicy -Scope Process Bypass -Force
+
+Обычная сборка POCKET и запуск:
+
+    .\build_desktop.ps1
+
+Сборка FULL и запуск:
+
+    .\build_desktop.ps1 -Full
+
+Запуск уже собранного POCKET приложения; если exe отсутствует или был собран
+в другом режиме, скрипт автоматически пересоберёт нужный вариант:
+
+    .\Start_Vertyshka_AI.ps1
+
+Запуск FULL:
+
+    .\Start_Vertyshka_AI.ps1 -Full
+
+Принудительная пересборка перед запуском:
+
+    .\Start_Vertyshka_AI.ps1 -Rebuild
+
+Скрипты не вызывают cmd.exe и не используют BAT-файлы. Сборка компилирует
+Rust-движок в gpt_cuda.exe, затем C# GUI в Vertyshka_AI.exe.
+
+Что будет видно при ошибке
+--------------------------
+Если не найден rustc, CUDA Runtime/cuBLAS DLL или csc.exe, PowerShell-скрипт
+останавливается с понятным сообщением. nvidia-smi сам по себе не подтверждает,
+что установлен CUDA Toolkit с cuBLAS.
 
 Ограничение проверки
 --------------------
-Компиляция Windows EXE и запуск CUDA/cuBLAS требуют Windows x64, Rust MSVC и
-установленного CUDA Toolkit. Эта сборочная среда Linux не содержит Windows
-компилятора и NVIDIA CUDA runtime, поэтому итоговый Windows EXE здесь не запускался.
-
-
-Запуск из PowerShell 7:
-  .\Start_Vertyshka_AI.ps1
-Пересборка перед запуском:
-  .\Start_Vertyshka_AI.ps1 -Rebuild
-Сборка FULL:
-  .\build_desktop.ps1 -Full
+Исходники и PowerShell-скрипты обновлены в GitHub, но Windows EXE здесь не собран:
+для фактической компиляции и запуска нужны Windows x64, Rust MSVC, C# compiler
+и установленный CUDA Toolkit. После локальной сборки сначала проверь, что в логе
+движка указано имя NVIDIA GPU; CUDA-сборка не должна молча переключаться на CPU.
