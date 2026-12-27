@@ -1618,7 +1618,7 @@ impl Model {
                     if let Some(mask) = set.train_masks.get(src).and_then(|m| m.as_deref()) {
                         let supervised = &set.sft_positions;
                         if supervised.is_empty() { eprintln!("SFT: в датасете нет assistant target tokens"); return; }
-                        let anchor = supervised[(self.rng.next() as usize) % supervised.len()];
+                        let anchor = supervised[(self.rng.next() as usize) % supervised.len()] as usize;
                         let max_start = d.len() - BLOCK - 1;
                         let start = anchor.saturating_sub(BLOCK / 2).min(max_start);
                         fill_window_masked(w, d, Some(mask), start);
@@ -1956,7 +1956,7 @@ fn repeat_to_window(mut v: Vec<u16>) -> Vec<u16> {
 struct Data {
     train: Vec<Vec<u16>>,
     train_masks: Vec<Option<Vec<u8>>>, // Some(mask): 1 только на target-токенах assistant
-    sft_positions: Vec<usize>,
+    sft_positions: Vec<u32>,
     val: Vec<(String, Vec<u16>)>,
     val_masks: Vec<Option<Vec<u8>>>,
     sft: bool,
@@ -2158,6 +2158,15 @@ fn append_encoded(dst: &mut Vec<u16>, mask: &mut Vec<u8>, text: &str, supervised
 /// OpenAI-style JSONL: {"messages":[{"role":"user","content":"..."},{"role":"assistant","content":"..."}]}
 /// Токены ролей и user/system/developer остаются в контексте, но не входят в loss.
 fn load_sft_data(path: &str) -> Option<Data> {
+    match fs::metadata(path) {
+        Ok(meta) if meta.is_file() && meta.len() <= MAX_SOURCE_BYTES => {}
+        Ok(meta) if meta.len() > MAX_SOURCE_BYTES => {
+            eprintln!("SFT файл {} слишком большой: {} байт (лимит {} байт)", path, meta.len(), MAX_SOURCE_BYTES);
+            return None;
+        }
+        Ok(_) => { eprintln!("SFT путь {} не является обычным файлом", path); return None; }
+        Err(e) => { eprintln!("SFT файл {} недоступен: {}", path, e); return None; }
+    }
     let file = match File::open(path) {
         Ok(f) => f,
         Err(e) => { eprintln!("SFT файл {} не найден: {}", path, e); return None; }
@@ -2258,8 +2267,8 @@ fn load_sft_data(path: &str) -> Option<Data> {
     }
 
     let supervised = train_mask.iter().filter(|&&m| m != 0).count();
-    let sft_positions: Vec<usize> = train_mask.iter().enumerate()
-        .filter_map(|(i, &v)| if i > 0 && v != 0 { Some(i - 1) } else { None })
+    let sft_positions: Vec<u32> = train_mask.iter().enumerate()
+        .filter_map(|(i, &v)| if i > 0 && v != 0 { Some((i - 1) as u32) } else { None })
         .collect();
     println!(
         "SFT: train диалогов {}, validation диалогов {}, пропущено строк {}, train токенов {}, assistant target tokens {}",
