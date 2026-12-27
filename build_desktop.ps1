@@ -21,8 +21,8 @@ $candidates = @(
 )
 $csc = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
 if (-not $csc) {
-    $cmd = Get-Command csc.exe -ErrorAction SilentlyContinue
-    if ($cmd) { $csc = $cmd.Source }
+    $compilerCommand = Get-Command csc.exe -ErrorAction SilentlyContinue
+    if ($compilerCommand) { $csc = $compilerCommand.Source }
 }
 if (-not $csc) {
     $vsRoot = Join-Path $env:ProgramFiles 'Microsoft Visual Studio'
@@ -41,8 +41,11 @@ $guiExe = Join-Path $PSScriptRoot 'Vertyshka_AI.exe'
 if (-not (Test-Path $guiSource)) { throw "Не найден $guiSource" }
 & $csc /nologo /target:winexe /platform:x64 "/out:$guiExe" /reference:System.dll /reference:System.Core.dll /reference:System.Drawing.dll /reference:System.Windows.Forms.dll $guiSource
 if ($LASTEXITCODE -ne 0 -or -not (Test-Path $guiExe)) {
-    throw 'Не удалось собрать GPT_Desktop.exe. Проверь сообщение компилятора выше.'
+    throw 'Не удалось собрать Vertyshka_AI.exe. Проверь сообщение компилятора выше.'
 }
+
+$buildMode = if ($Full) { 'FULL' } else { 'POCKET' }
+Set-Content -LiteralPath (Join-Path $PSScriptRoot '.vertyshka-build-mode') -Value $buildMode -Encoding Ascii
 
 Write-Host ''
 Write-Host 'ГОТОВО!' -ForegroundColor Green
