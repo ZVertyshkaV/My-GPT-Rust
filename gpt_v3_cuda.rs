@@ -11,6 +11,8 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufWriter, Read, Seek, Write};
+use std::net::TcpListener;
+use std::time::Duration;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::cmp::Reverse;
 use std::sync::OnceLock;
@@ -1998,7 +2000,7 @@ fn fill_window_masked(w: &mut Work, d: &[u16], mask: Option<&[u8]>, start: usize
 
 
 #[derive(Debug)]
-enum JsonValue { Object(HashMap<String, JsonValue>), Array(Vec<JsonValue>), String(String), Other }
+enum JsonValue { Object(HashMap<String, JsonValue>), Array(Vec<JsonValue>), String(String), Other(String) }
 
 struct JsonParser<'a> { bytes: &'a [u8], at: usize, depth: usize }
 impl<'a> JsonParser<'a> {
@@ -2102,7 +2104,7 @@ impl<'a> JsonParser<'a> {
                     && !self.bytes[self.at].is_ascii_whitespace()
                     && !matches!(self.bytes[self.at], b',' | b']' | b'}') { self.at += 1; }
                 if self.at == start { return None; }
-                JsonValue::Other
+                JsonValue::Other(std::str::from_utf8(&self.bytes[start..self.at]).ok()?.to_string())
             }
         };
         self.depth -= 1;
@@ -2665,6 +2667,234 @@ mod tests {
     #[test] fn model() { assert!(t_model()); }
 }
 
+
+fn json_string<'a>(obj: &'a HashMap<String, JsonValue>, key: &str) -> Option<&'a str> {
+    match obj.get(key) { Some(JsonValue::String(s)) => Some(s.as_str()), _ => None }
+}
+fn json_usize(obj: &HashMap<String, JsonValue>, key: &str, default: usize) -> usize {
+    match obj.get(key) { Some(JsonValue::Other(s)) => s.parse::<usize>().unwrap_or(default), _ => default }
+}
+fn json_f32(obj: &HashMap<String, JsonValue>, key: &str, default: f32) -> f32 {
+    match obj.get(key) { Some(JsonValue::Other(s)) => s.parse::<f32>().unwrap_or(default), _ => default }
+}
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 16);
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""), '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"), '\r' => out.push_str("\\r"), '\t' => out.push_str("\\t"),
+            c if c < ' ' => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn workspace_root() -> io::Result<std::path::PathBuf> {
+    let path = std::env::current_dir()?.join("workspace");
+    fs::create_dir_all(&path)?;
+    fs::canonicalize(path)
+}
+fn workspace_name(args: &HashMap<String, JsonValue>) -> Result<String, String> {
+    let name = json_string(args, "name").ok_or_else(|| "required argument: name".to_string())?;
+    if name.is_empty() || name == "." || name == ".." || name.contains('/') || name.contains('\\')
+        || name.contains(':') || name.chars().any(|c| c.is_control()) {
+        return Err("name must be a simple filename inside the private workspace directory".to_string());
+    }
+    Ok(name.to_string())
+}
+fn execute_local_tool(name: &str, args: &HashMap<String, JsonValue>) -> Result<String, String> {
+    match name {
+        "get_system_info" => Ok(format!(
+            "OS={}, ARCH={}, WINDOWS={}, WORKSPACE=./workspace",
+            std::env::consts::OS, std::env::consts::ARCH, cfg!(windows)
+        )),
+        "list_workspace" => {
+            let root = workspace_root().map_err(|e| e.to_string())?;
+            let mut names = Vec::new();
+            for entry in fs::read_dir(root).map_err(|e| e.to_string())? {
+                let entry = entry.map_err(|e| e.to_string())?;
+                names.push(format!("{}{}", entry.file_name().to_string_lossy(),
+                    if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) { "/" } else { "" }));
+                if names.len() >= 500 { break; }
+            }
+            names.sort();
+            Ok(if names.is_empty() { "(workspace is empty)".to_string() } else { names.join("\n") })
+        }
+        "read_workspace_file" => {
+            let name = workspace_name(args)?;
+            let root = workspace_root().map_err(|e| e.to_string())?;
+            let path = root.join(name);
+            let canonical = fs::canonicalize(&path).map_err(|e| e.to_string())?;
+            if !canonical.starts_with(&root) { return Err("path escapes workspace".to_string()); }
+            let meta = fs::metadata(&canonical).map_err(|e| e.to_string())?;
+            if !meta.is_file() || meta.len() > 65536 { return Err("file must be a regular file no larger than 64 KiB".to_string()); }
+            fs::read_to_string(canonical).map_err(|e| format!("file is not UTF-8 text: {}", e))
+        }
+        "write_workspace_file" => {
+            let name = workspace_name(args)?;
+            let content = json_string(args, "content").ok_or_else(|| "required argument: content".to_string())?;
+            if content.len() > 65536 { return Err("content is limited to 64 KiB".to_string()); }
+            let root = workspace_root().map_err(|e| e.to_string())?;
+            let path = root.join(&name);
+            if path.exists() {
+                let canonical = fs::canonicalize(&path).map_err(|e| e.to_string())?;
+                if !canonical.starts_with(&root) { return Err("path escapes workspace".to_string()); }
+            }
+            fs::write(&path, content).map_err(|e| e.to_string())?;
+            Ok(format!("saved workspace/{}", name))
+        }
+        "open_in_notepad" => {
+            let name = workspace_name(args)?;
+            let root = workspace_root().map_err(|e| e.to_string())?;
+            let path = root.join(&name);
+            let canonical = fs::canonicalize(&path).map_err(|e| e.to_string())?;
+            if !canonical.starts_with(&root) || !canonical.is_file() { return Err("file is not a workspace file".to_string()); }
+            if cfg!(windows) {
+                std::process::Command::new("notepad.exe").arg(&canonical).spawn()
+                    .map_err(|e| e.to_string())?;
+                Ok(format!("opened workspace/{} in Notepad", name))
+            } else {
+                Err("open_in_notepad is available only on Windows".to_string())
+            }
+        }
+        _ => Err(format!("tool '{}' is not in the local allowlist", name)),
+    }
+}
+
+fn extract_tool_call(text: &str) -> Option<(String, HashMap<String, JsonValue>, String)> {
+    let raw = text.split_once("<tool_call>")?.1.split_once("</tool_call>")?.0.trim();
+    let root = match JsonParser::new(raw).value()? { JsonValue::Object(o) => o, _ => return None };
+    let name = json_string(&root, "name")?.to_string();
+    let args = match root.get("arguments") {
+        Some(JsonValue::Object(o)) => o.clone(),
+        _ => HashMap::new(),
+    };
+    Some((name, args, raw.to_string()))
+}
+
+fn api_chat(model: &mut Model, body: &str) -> Result<String, String> {
+    let root = match JsonParser::new(body).value() {
+        Some(JsonValue::Object(o)) => o,
+        _ => return Err("request body must be a JSON object".to_string()),
+    };
+    let messages = match root.get("messages") {
+        Some(JsonValue::Array(a)) => a,
+        _ => return Err("missing messages[]".to_string()),
+    };
+    let max_tokens = json_usize(&root, "max_tokens", 256).clamp(1, 1024);
+    let temperature = json_f32(&root, "temperature", 0.6).clamp(0.05, 2.0);
+    let mut prompt = String::from(
+        "### system:\nYou are Vertyshka_AI, a local Russian-language assistant. Be clear and truthful. \
+When local file or Windows desktop access is needed, you may call only these tools: \
+get_system_info{}; list_workspace{}; read_workspace_file{name}; \
+write_workspace_file{name,content}; open_in_notepad{name}. \
+Call a tool by emitting exactly <tool_call>{\"name\":\"tool_name\",\"arguments\":{...}}</tool_call>. \
+Never claim a tool ran unless a tool result is supplied. The workspace is a dedicated ./workspace folder. \
+No arbitrary shell, PowerShell, CMD, registry, network, or unrestricted filesystem access is available.\n"
+    );
+    for msg in messages {
+        let obj = match msg { JsonValue::Object(o) => o, _ => continue };
+        let role = match json_string(obj, "role") { Some(s) => s, None => continue };
+        let content = match json_string(obj, "content") { Some(s) => s, None => continue };
+        if !matches!(role, "system" | "developer" | "user" | "assistant" | "tool") { continue; }
+        prompt.push_str("### "); prompt.push_str(role); prompt.push_str(":\n");
+        prompt.push_str(content); prompt.push('\n');
+    }
+    prompt.push_str("### assistant:\n");
+    let prompt_tokens = encode(&prompt).len();
+    let first = decode(&model.generate(&encode(&prompt), max_tokens, temperature, 40));
+    let mut answer = first.clone();
+    let mut tool_used = String::new();
+    if let Some((name, args, raw)) = extract_tool_call(&first) {
+        let result = execute_local_tool(&name, &args).unwrap_or_else(|e| format!("TOOL ERROR: {}", e));
+        tool_used = name;
+        let follow = format!("{}<tool_call>{}</tool_call>\n### tool:\n{}\n### assistant:\n",
+            prompt, raw, result);
+        answer = decode(&model.generate(&encode(&follow), max_tokens, temperature, 40));
+    }
+    let completion_tokens = encode(&answer).len();
+    let created = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let id = format!("chatcmpl-vert-{}", created);
+    let tool_meta = if tool_used.is_empty() { String::from("null") }
+        else { format!("\"{}\"", json_escape(&tool_used)) };
+    Ok(format!(
+        "{{\"id\":\"{}\",\"object\":\"chat.completion\",\"created\":{},\"model\":\"Vertyshka_AI-1.0.1\",\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":\"{}\",\"tool_name\":{}}},\"finish_reason\":\"stop\"}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{}}}}}",
+        id, created, json_escape(&answer), tool_meta, prompt_tokens, completion_tokens, prompt_tokens + completion_tokens
+    ))
+}
+
+fn write_http(stream: &mut std::net::TcpStream, status: &str, body: &str) -> io::Result<()> {
+    write!(stream, "HTTP/1.1 {}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Content-Type, Authorization\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\n\r\n{}",
+        status, body.as_bytes().len(), body)?;
+    stream.flush()
+}
+
+fn api_server(model: &mut Model, port: u16) {
+    let listener = match TcpListener::bind(("127.0.0.1", port)) {
+        Ok(v) => v,
+        Err(e) => { eprintln!("API server bind error: {}", e); return; }
+    };
+    println!("OpenAI-compatible API: http://127.0.0.1:{}/v1/chat/completions", port);
+    println!("GET /health, GET /v1/models, POST /v1/chat/completions, POST /admin/shutdown");
+    println!("Windows tools are restricted to the local ./workspace folder; no arbitrary shell access.");
+    for incoming in listener.incoming() {
+        let mut stream = match incoming { Ok(s) => s, Err(e) => { eprintln!("API accept: {}", e); continue; } };
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(20)));
+        let mut request = Vec::<u8>::new();
+        let mut chunk = [0u8; 8192];
+        let mut expected = None;
+        loop {
+            let n = match stream.read(&mut chunk) { Ok(0) => break, Ok(n) => n, Err(_) => break };
+            request.extend_from_slice(&chunk[..n]);
+            if request.len() > 2 * 1024 * 1024 { break; }
+            if expected.is_none() {
+                if let Some(pos) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let head_end = pos + 4;
+                    let head = String::from_utf8_lossy(&request[..pos]);
+                    let len = head.lines().find_map(|line| {
+                        let (k, v) = line.split_once(':')?;
+                        if k.trim().eq_ignore_ascii_case("content-length") { v.trim().parse::<usize>().ok() } else { None }
+                    }).unwrap_or(0);
+                    expected = Some(head_end.saturating_add(len));
+                }
+            }
+            if expected.map_or(false, |len| request.len() >= len) { break; }
+        }
+        if request.len() > 2 * 1024 * 1024 {
+            let _ = write_http(&mut stream, "413 Payload Too Large", "{\"error\":\"request too large\"}");
+            continue;
+        }
+        let header_end = match request.windows(4).position(|w| w == b"\r\n\r\n") {
+            Some(p) => p,
+            None => { let _ = write_http(&mut stream, "400 Bad Request", "{\"error\":\"invalid HTTP request\"}"); continue; }
+        };
+        let headers = String::from_utf8_lossy(&request[..header_end]);
+        let request_line = headers.lines().next().unwrap_or("");
+        let mut request_parts = request_line.split_whitespace();
+        let method = request_parts.next().unwrap_or("");
+        let path = request_parts.next().unwrap_or("");
+        let body_start = header_end + 4;
+        let body = String::from_utf8_lossy(request.get(body_start..).unwrap_or(&[]));
+        let shutdown = method == "POST" && path == "/admin/shutdown";
+        let (status, response) = if method == "OPTIONS" {
+            ("200 OK", "{}".to_string())
+        } else if method == "GET" && path == "/health" {
+            ("200 OK", "{\"status\":\"ok\",\"model\":\"Vertyshka_AI-1.0.1\"}".to_string())
+        } else if method == "GET" && path == "/v1/models" {
+            ("200 OK", "{\"object\":\"list\",\"data\":[{\"id\":\"Vertyshka_AI-1.0.1\",\"object\":\"model\",\"owned_by\":\"local\"}]}".to_string())
+        } else if method == "POST" && path == "/v1/chat/completions" {
+            match api_chat(model, &body) { Ok(v) => ("200 OK", v), Err(e) => ("400 Bad Request", format!("{{\"error\":\"{}\"}}", json_escape(&e))) }
+        } else if shutdown {
+            ("200 OK", "{\"status\":\"shutting_down\"}".to_string())
+        } else {
+            ("404 Not Found", "{\"error\":\"route not found\"}".to_string())
+        };
+        let _ = write_http(&mut stream, status, &response);
+        if shutdown { println!("API server stopped by local shutdown request."); break; }
+    }
+}
+
 // === MAIN ===
 /// Не затирает чужие веса: brain.old, brain.old1, ...
 fn backup_brain() {
@@ -2684,6 +2914,7 @@ fn print_help() {
     println!("Команды:");
     println!("  обучи [шагов]             — raw next-token обучение (по умолчанию 50000)");
     println!("  sft [jsonl] [шагов]       — диалоговое SFT, loss только на assistant (по умолчанию sft.jsonl, 1000 шагов)");
+    println!("  api [порт]                — локальный OpenAI API на 127.0.0.1 (по умолчанию 8000; остановка POST /admin/shutdown)");
     println!("  обучи <файл> [шагов]      — обучение на указанном файле Rust");
     println!("  /переучи [шагов]          — продолжить обучение (по умолчанию 200)");
     println!("  чат <текст>               — диалоговый ответ с role-template для SFT-модели");
@@ -2772,6 +3003,10 @@ fn main() {
         let arg = arg.trim();
         let cmd_lower = cmd.to_lowercase();
         match cmd_lower.as_str() {
+            "api" | "/api" => {
+                let port = if arg.is_empty() { 8000 } else { arg.parse::<u16>().unwrap_or(8000) };
+                api_server(&mut model, port);
+            }
             "sft" | "/sft" => {
                 STOP_TRAINING.store(false, Ordering::Relaxed);
                 let mut parts = arg.split_whitespace();
