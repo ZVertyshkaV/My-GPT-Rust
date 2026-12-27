@@ -1,5 +1,6 @@
 using System;
 using System.Diagnostics;
+using System.Collections.Generic;
 using System.Drawing;
 using System.IO;
 using System.Text;
@@ -347,6 +348,64 @@ namespace GPTDesktop
             return host;
         }
 
+
+        private string FindCudaBin()
+        {
+            var pairs = new[]
+            {
+                new[] { "cudart64_13.dll", "cublas64_13.dll" },
+                new[] { "cudart64_12.dll", "cublas64_12.dll" },
+                new[] { "cudart64_110.dll", "cublas64_11.dll" },
+                new[] { "cudart64_102.dll", "cublas64_10.dll" },
+                new[] { "cudart64_101.dll", "cublas64_10.dll" }
+            };
+            var candidates = new List<string>();
+            string cudaPath = Environment.GetEnvironmentVariable("CUDA_PATH");
+            if (!String.IsNullOrEmpty(cudaPath))
+            {
+                candidates.Add(Path.Combine(cudaPath, "bin"));
+                candidates.Add(Path.Combine(cudaPath, "bin", "x64"));
+            }
+
+            string programFiles = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+            string cudaRoot = Path.Combine(programFiles, "NVIDIA GPU Computing Toolkit", "CUDA");
+            try
+            {
+                if (Directory.Exists(cudaRoot))
+                {
+                    var versions = Directory.GetDirectories(cudaRoot, "v*");
+                    Array.Sort(versions, StringComparer.OrdinalIgnoreCase);
+                    Array.Reverse(versions);
+                    foreach (string version in versions)
+                    {
+                        candidates.Add(Path.Combine(version, "bin"));
+                        candidates.Add(Path.Combine(version, "bin", "x64"));
+                    }
+                }
+            }
+            catch { }
+
+            string currentPath = Environment.GetEnvironmentVariable("PATH") ?? "";
+            foreach (string entry in currentPath.Split(Path.PathSeparator))
+            {
+                string clean = entry.Trim().Trim('"');
+                if (!String.IsNullOrEmpty(clean))
+                    candidates.Add(clean);
+            }
+
+            foreach (string candidate in candidates)
+            {
+                if (!Directory.Exists(candidate)) continue;
+                foreach (string[] pair in pairs)
+                {
+                    if (File.Exists(Path.Combine(candidate, pair[0])) &&
+                        File.Exists(Path.Combine(candidate, pair[1])))
+                        return candidate;
+                }
+            }
+            return null;
+        }
+
         private void StartEngine()
         {
             try
@@ -369,6 +428,16 @@ namespace GPTDesktop
 
             try
             {
+                string cudaBin = FindCudaBin();
+                if (String.IsNullOrEmpty(cudaBin))
+                {
+                    SetStatus("●  Не найден CUDA Runtime/cuBLAS", Red);
+                    AppendLog("Не найдены совместимые cudart64_*.dll и cublas64_*.dll. Установи CUDA Toolkit с компонентом cuBLAS или добавь его bin в CUDA_PATH/PATH.\r\n", Red);
+                    return;
+                }
+                string currentPath = Environment.GetEnvironmentVariable("PATH") ?? "";
+                Environment.SetEnvironmentVariable("PATH", cudaBin + Path.PathSeparator + currentPath);
+
                 SetStatus("●  Запускаю движок...", TextMuted);
                 var psi = new ProcessStartInfo();
                 psi.FileName = exe;
