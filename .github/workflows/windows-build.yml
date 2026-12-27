@@ -77,7 +77,7 @@ jobs:
               if (-not (Test-Path -LiteralPath $file)) { throw "Required package file is missing: $file" }
               Copy-Item -LiteralPath $file -Destination $package
           }
-          Set-Content -LiteralPath (Join-Path $package '.vertyshka-build-mode') -Value 'POCKET' -Encoding Ascii
+          Set-Content -LiteralPath (Join-Path $package 'vertyshka-build-mode.txt') -Value 'POCKET' -Encoding Ascii
           Compress-Archive -Path (Join-Path $package '*') -DestinationPath (Join-Path $PWD 'dist\Vertyshka_AI-Windows-x64.zip') -Force
 
       - name: Upload Windows executables
