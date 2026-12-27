@@ -638,6 +638,7 @@ mod gpu {
     type VkLocalAttentionForward = unsafe extern "C" fn(*const f32, *const f32, *const f32, *mut f32, *mut f32, i32, i32, i32, i32, i32, i32, f32) -> i32;
     type VkLocalAttentionBackward = unsafe extern "C" fn(*const f32, *const f32, *const f32, *const f32, *const f32, *mut f32, *mut f32, *mut f32, i32, i32, i32, i32, i32, i32, f32) -> i32;
 
+    #[derive(Clone, Copy)]
     struct Kernels {
         rmsnorm: VkRmsNorm,
         rmsnorm_back: VkRmsNormBack,
