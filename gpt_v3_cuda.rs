@@ -2773,6 +2773,28 @@ fn extract_tool_call(text: &str) -> Option<(String, HashMap<String, JsonValue>, 
     Some((name, args, raw.to_string()))
 }
 
+
+fn local_tools_system_prompt() -> &'static str {
+    "### system:\nYou are Vertyshka_AI, a local Russian-language assistant. Be clear and truthful. \
+When local file or Windows desktop access is needed, you may call only these tools: \
+get_system_info{}; list_workspace{}; read_workspace_file{name}; \
+write_workspace_file{name,content}; open_in_notepad{name}. \
+Call a tool by emitting exactly <tool_call>{\"name\":\"tool_name\",\"arguments\":{...}}</tool_call>. \
+Never claim a tool ran unless a tool result is supplied. The workspace is a dedicated ./workspace folder. \
+No arbitrary shell, PowerShell, CMD, registry, network, or unrestricted filesystem access is available.\n"
+}
+
+fn infer_with_local_tools(model: &mut Model, prompt: &str, max_tokens: usize, temperature: f32) -> (String, bool) {
+    let first = decode(&model.generate(&encode(prompt), max_tokens, temperature, 40));
+    if let Some((name, args, raw)) = extract_tool_call(&first) {
+        let result = execute_local_tool(&name, &args).unwrap_or_else(|e| format!("TOOL ERROR: {}", e));
+        let follow = format!("{}<tool_call>{}</tool_call>\n### tool:\n{}\n### assistant:\n", prompt, raw, result);
+        (decode(&model.generate(&encode(&follow), max_tokens, temperature, 40)), true)
+    } else {
+        (first, false)
+    }
+}
+
 fn api_chat(model: &mut Model, body: &str) -> Result<String, String> {
     let root = match JsonParser::new(body).value() {
         Some(JsonValue::Object(o)) => o,
@@ -2784,15 +2806,7 @@ fn api_chat(model: &mut Model, body: &str) -> Result<String, String> {
     };
     let max_tokens = json_usize(&root, "max_tokens", 256).clamp(1, 1024);
     let temperature = json_f32(&root, "temperature", 0.6).clamp(0.05, 2.0);
-    let mut prompt = String::from(
-        "### system:\nYou are Vertyshka_AI, a local Russian-language assistant. Be clear and truthful. \
-When local file or Windows desktop access is needed, you may call only these tools: \
-get_system_info{}; list_workspace{}; read_workspace_file{name}; \
-write_workspace_file{name,content}; open_in_notepad{name}. \
-Call a tool by emitting exactly <tool_call>{\"name\":\"tool_name\",\"arguments\":{...}}</tool_call>. \
-Never claim a tool ran unless a tool result is supplied. The workspace is a dedicated ./workspace folder. \
-No arbitrary shell, PowerShell, CMD, registry, network, or unrestricted filesystem access is available.\n"
-    );
+    let mut prompt = String::from(local_tools_system_prompt());
     for msg in messages {
         let obj = match msg { JsonValue::Object(o) => o, _ => continue };
         let role = match json_string(obj, "role") { Some(s) => s, None => continue };
@@ -2803,20 +2817,10 @@ No arbitrary shell, PowerShell, CMD, registry, network, or unrestricted filesyst
     }
     prompt.push_str("### assistant:\n");
     let prompt_tokens = encode(&prompt).len();
-    let first = decode(&model.generate(&encode(&prompt), max_tokens, temperature, 40));
-    let mut answer = first.clone();
-    let mut tool_used = String::new();
-    if let Some((name, args, raw)) = extract_tool_call(&first) {
-        let result = execute_local_tool(&name, &args).unwrap_or_else(|e| format!("TOOL ERROR: {}", e));
-        tool_used = name;
-        let follow = format!("{}<tool_call>{}</tool_call>\n### tool:\n{}\n### assistant:\n",
-            prompt, raw, result);
-        answer = decode(&model.generate(&encode(&follow), max_tokens, temperature, 40));
-    }
+    let (answer, _tool_was_used) = infer_with_local_tools(model, &prompt, max_tokens, temperature);
     let completion_tokens = encode(&answer).len();
     let created = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     let id = format!("chatcmpl-vert-{}", created);
-    let _tool_was_used = !tool_used.is_empty();
     Ok(format!(
         "{{\"id\":\"{}\",\"object\":\"chat.completion\",\"created\":{},\"model\":\"Vertyshka_AI-1.0.1\",\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":\"{}\"}},\"finish_reason\":\"stop\"}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{}}}}}",
         id, created, json_escape(&answer), prompt_tokens, completion_tokens, prompt_tokens + completion_tokens
@@ -3040,9 +3044,9 @@ fn main() {
             "чат" | "chat" => {
                 if arg.is_empty() { println!("Напиши текст после команды: чат <сообщение>"); continue; }
                 last_prompt = arg.to_string();
-                let prompt = format!("### user:\n{}\n### assistant:\n", arg);
-                let out = model.generate(&encode(&prompt), 200, 0.6, 40);
-                println!("{}", decode(&out));
+                let prompt = format!("{}### user:\n{}\n### assistant:\n", local_tools_system_prompt(), arg);
+                let (answer, _tool_used) = infer_with_local_tools(&mut model, &prompt, 200, 0.6);
+                println!("{}", answer);
             }
             "сгенерируй" | "generate" => {
                 if arg.is_empty() {
