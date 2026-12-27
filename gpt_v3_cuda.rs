@@ -956,7 +956,7 @@ struct Work {
     dq: Vec<f32>, dk: Vec<f32>, dv: Vec<f32>, dqr: Vec<f32>, dkr: Vec<f32>,
     dgate: Vec<f32>, dup: Vec<f32>, dact: Vec<f32>, dlogits: Vec<f32>,
     grad: Vec<f32>,
-    idx: Vec<usize>, tgt: Vec<usize>,
+    idx: Vec<usize>, tgt: Vec<usize>, mask: Vec<f32>,
     loss: f32,
 }
 
@@ -993,7 +993,7 @@ impl Work {
             dgate: big(train, BLOCK * F), dup: big(train, BLOCK * F), dact: big(train, BLOCK * F),
             dlogits: big(train, BLOCK * VOCAB),
             grad: big(train, TOTAL),
-            idx: Vec::with_capacity(BLOCK), tgt: Vec::with_capacity(BLOCK),
+            idx: Vec::with_capacity(BLOCK), tgt: Vec::with_capacity(BLOCK), mask: zeros(BLOCK),
             loss: 0.0,
         }
     }
@@ -1213,6 +1213,32 @@ fn cross_entropy(logits: &[f32], targets: &[usize], dl: &mut [f32], weight: f32)
     loss / t as f32
 }
 
+/// Cross-entropy с маской по target-токенам. Пользовательские/system позиции дают нулевой градиент.
+fn cross_entropy_masked(logits: &[f32], targets: &[usize], dl: &mut [f32], mask: &[f32], weight: f32) -> f32 {
+    let t = targets.len();
+    dl.fill(0.0);
+    let active: f32 = mask.iter().take(t).map(|&m| m.clamp(0.0, 1.0)).sum();
+    if active <= 0.0 { return 0.0; }
+    let mut loss = 0.0f32;
+    for i in 0..t {
+        let m = mask[i].clamp(0.0, 1.0);
+        if m == 0.0 { continue; }
+        let lg = &logits[i * VOCAB..(i + 1) * VOCAB];
+        let d = &mut dl[i * VOCAB..(i + 1) * VOCAB];
+        let y = targets[i];
+        if y >= VOCAB { continue; }
+        let mx = lg.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let mut sum = 0.0f32;
+        for (dv, &v) in d.iter_mut().zip(lg) { *dv = (v - mx).exp(); sum += *dv; }
+        if !(sum > 0.0) || !sum.is_finite() { return f32::INFINITY; }
+        loss += m * (sum.ln() - (lg[y] - mx));
+        let scale = weight * m / (sum * active);
+        d.iter_mut().for_each(|v| *v *= scale);
+        d[y] -= weight * m / active;
+    }
+    loss / active
+}
+
 // === BACKWARD ===
 /// Forward + полный backward; loss (только next) в w.loss, градиенты в w.grad
 fn backprop(p: &[f32], w: &mut Work) {
@@ -1229,12 +1255,12 @@ fn backprop(p: &[f32], w: &mut Work) {
         let m = t - 1;
         linear(mtp_w, &w.lnf[..m * D], &mut w.mtp_h[..m * D], D, D);
         linear(head, &w.mtp_h[..m * D], &mut w.mtp[..m * VOCAB], D, VOCAB);
-        cross_entropy(&w.mtp[..m * VOCAB], &w.tgt[1..t], &mut w.dlogits[..m * VOCAB], MTP_WEIGHT);
+        cross_entropy_masked(&w.mtp[..m * VOCAB], &w.tgt[1..t], &mut w.dlogits[..m * VOCAB], &w.mask[1..t], MTP_WEIGHT);
         w.dh[..m * D].fill(0.0);
         linear_back(head, &mut w.grad[HEAD..HEAD + VOCAB * D], &w.mtp_h[..m * D], &w.dlogits[..m * VOCAB], &mut w.dh[..m * D], D, VOCAB);
         linear_back(mtp_w, &mut w.grad[MTP..MTP + D * D], &w.lnf[..m * D], &w.dh[..m * D], &mut w.dy[..m * D], D, D);
     }
-    w.loss = cross_entropy(&w.logits[..t * VOCAB], &w.tgt, &mut w.dlogits[..t * VOCAB], 1.0);
+    w.loss = cross_entropy_masked(&w.logits[..t * VOCAB], &w.tgt, &mut w.dlogits[..t * VOCAB], &w.mask[..t], 1.0);
     linear_back(head, &mut w.grad[HEAD..HEAD + VOCAB * D], &w.lnf[..n], &w.dlogits[..t * VOCAB], &mut w.dy[..n], D, VOCAB);
     w.dx[..n].fill(0.0);
     rmsnorm_back(&p[LNF..LNF + D], &mut w.grad[LNF..LNF + D], &w.hat[..n], &w.rstd, &w.dy[..n], &mut w.dx[..n]);
@@ -1448,8 +1474,17 @@ impl Model {
                     };
                     turn += 1;
                     let d = &data[src];
-                    let start = (self.rng.next() % (d.len() - BLOCK) as u64) as usize;
-                    fill_window(w, d, start);
+                    if let Some(mask) = set.train_masks.get(src).and_then(|m| m.as_deref()) {
+                        let supervised: Vec<usize> = mask.iter().enumerate().filter_map(|(i, &v)| if i > 0 && v != 0 { Some(i - 1) } else { None }).collect();
+                        if supervised.is_empty() { eprintln!("SFT: в датасете нет assistant target tokens"); return; }
+                        let anchor = supervised[(self.rng.next() as usize) % supervised.len()];
+                        let max_start = d.len() - BLOCK - 1;
+                        let start = anchor.saturating_sub(BLOCK / 2).min(max_start);
+                        fill_window_masked(w, d, Some(mask), start);
+                    } else {
+                        let start = (self.rng.next() % (d.len() - BLOCK) as u64) as usize;
+                        fill_window(w, d, start);
+                    }
                 }
                 for (worker_id, w) in workers.iter_mut().enumerate() {
                     gpu::set_worker(worker_id);
@@ -1763,8 +1798,10 @@ fn repeat_to_window(mut v: Vec<u16>) -> Vec<u16> {
 }
 
 struct Data {
-    train: Vec<Vec<u16>>, // Rust, русский, (память)
-    val: Vec<(String, Vec<u16>)>, // имя домена сохраняется вместе с отложенным фрагментом
+    train: Vec<Vec<u16>>,
+    train_masks: Vec<Option<Vec<u8>>>, // Some(mask): 1 только на target-токенах assistant
+    val: Vec<(String, Vec<u16>)>,
+    sft: bool,
 }
 
 fn load_data(rust_file: Option<&str>) -> Option<Data> {
@@ -1813,15 +1850,23 @@ fn load_data(rust_file: Option<&str>) -> Option<Data> {
             }
         }
     }
-    Some(Data { train, val })
+    let train_masks = vec![None; train.len()];
+    Some(Data { train, train_masks, val, sft: false })
 }
 
 /// Окно: вход d[start..start+BLOCK], цель сдвинута на 1
 fn fill_window(w: &mut Work, d: &[u16], start: usize) {
-    w.idx.clear();
-    w.tgt.clear();
+    fill_window_masked(w, d, None, start);
+}
+
+fn fill_window_masked(w: &mut Work, d: &[u16], mask: Option<&[u8]>, start: usize) {
+    w.idx.clear(); w.tgt.clear();
     w.idx.extend(d[start..start + BLOCK].iter().map(|&x| x as usize));
     w.tgt.extend(d[start + 1..start + BLOCK + 1].iter().map(|&x| x as usize));
+    match mask {
+        Some(m) => for i in 0..BLOCK { w.mask[i] = if m[start + i + 1] != 0 { 1.0 } else { 0.0 }; },
+        None => w.mask[..BLOCK].fill(1.0),
+    }
 }
 
 fn remember(text: &str) {
@@ -2294,7 +2339,8 @@ fn backup_brain() {
 
 fn print_help() {
     println!("Команды:");
-    println!("  обучи [шагов]             — начать обучение (по умолчанию 50000)");
+    println!("  обучи [шагов]             — raw next-token обучение (по умолчанию 50000)");
+    println!("  sft [jsonl] [шагов]       — диалоговое SFT, loss только на assistant (по умолчанию sft.jsonl, 1000 шагов)");
     println!("  обучи <файл> [шагов]      — обучение на указанном файле Rust");
     println!("  /переучи [шагов]          — продолжить обучение (по умолчанию 200)");
     println!("  сгенерируй <текст>        — получить ответ");
@@ -2382,6 +2428,21 @@ fn main() {
         let arg = arg.trim();
         let cmd_lower = cmd.to_lowercase();
         match cmd_lower.as_str() {
+            "sft" | "/sft" => {
+                STOP_TRAINING.store(false, Ordering::Relaxed);
+                let mut parts = arg.split_whitespace();
+                let first = parts.next();
+                let (file, steps) = match first.and_then(|x| x.parse::<usize>().ok()) {
+                    Some(n) => ("sft.jsonl", Some(n)),
+                    None => (first.unwrap_or("sft.jsonl"), parts.next().and_then(|x| x.parse::<usize>().ok())),
+                };
+                if let Some(data) = load_sft_data(file) {
+                    let count = steps.unwrap_or(1000);
+                    println!("Диалоговое SFT запущено: assistant-only loss, файл {}, шагов {}", file, count);
+                    model.train(&data, count);
+                    changed = true;
+                }
+            }
             "обучи" | "обучить" | "train" | "/переучи" | "переучи" => {
                 // Новая сессия обучения сбрасывает флаг предыдущей остановки.
                 STOP_TRAINING.store(false, Ordering::Relaxed);
