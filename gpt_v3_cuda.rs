@@ -933,9 +933,15 @@ mod gpu {
         if heads == 0 || dim == 0 || x.len() % (heads * dim) != 0 { return false; }
         let tokens = x.len() / (heads * dim);
         if table.len() < tokens * dim / 2 { return false; }
+        // Flatten tuple pairs explicitly: Rust tuple layout is not a C ABI contract.
+        let mut flat_table = Vec::with_capacity(table.len() * 2);
+        for &(cos, sin) in table.iter() {
+            flat_table.push(cos);
+            flat_table.push(sin);
+        }
         let mut out = x.to_vec();
         let ok = with_kernels(|k| unsafe {
-            (k.rope)(out.as_mut_ptr(), table.as_ptr().cast(), tokens as i32,
+            (k.rope)(out.as_mut_ptr(), flat_table.as_ptr(), tokens as i32,
                 heads as i32, dim as i32, sign) == 0
         });
         if ok { x.copy_from_slice(&out); }
