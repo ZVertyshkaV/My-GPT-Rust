@@ -3496,7 +3496,6 @@ fn main() {
             None => { eprintln!("ОШИБКА: не удалось загрузить оба учебных корпуса."); return; }
         };
         model.train(&data, steps);
-        model.save_report();
         println!("COLAB_AUTOTRAIN_DONE: global step {} / {}", model.t, target);
         return;
     }
