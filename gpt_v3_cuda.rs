@@ -2918,6 +2918,24 @@ fn workspace_name(args: &HashMap<String, JsonValue>) -> Result<String, String> {
     }
     Ok(name.to_string())
 }
+fn workspace_file_has_single_link(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        return meta.number_of_links() <= 1;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        return meta.nlink() <= 1;
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = meta;
+        true
+    }
+}
+
 fn execute_local_tool(name: &str, args: &HashMap<String, JsonValue>) -> Result<String, String> {
     match name {
         "get_system_info" => Ok(format!(
@@ -2944,6 +2962,7 @@ fn execute_local_tool(name: &str, args: &HashMap<String, JsonValue>) -> Result<S
             if !canonical.starts_with(&root) { return Err("path escapes workspace".to_string()); }
             let meta = fs::metadata(&canonical).map_err(|e| e.to_string())?;
             if !meta.is_file() || meta.len() > 65536 { return Err("file must be a regular file no larger than 64 KiB".to_string()); }
+            if !workspace_file_has_single_link(&meta) { return Err("multiply-linked files are blocked by workspace isolation".to_string()); }
             fs::read_to_string(canonical).map_err(|e| format!("file is not UTF-8 text: {}", e))
         }
         "write_workspace_file" => {
@@ -2952,7 +2971,7 @@ fn execute_local_tool(name: &str, args: &HashMap<String, JsonValue>) -> Result<S
             if content.len() > 65536 { return Err("content is limited to 64 KiB".to_string()); }
             let root = workspace_root().map_err(|e| e.to_string())?;
             let path = root.join(&name);
-            match fs::symlink_metadata(&path) {
+            let existing = match fs::symlink_metadata(&path) {
                 Ok(meta) => {
                     if meta.file_type().is_symlink() {
                         return Err("symbolic links and reparse points are not writable through tools".to_string());
@@ -2960,11 +2979,28 @@ fn execute_local_tool(name: &str, args: &HashMap<String, JsonValue>) -> Result<S
                     let canonical = fs::canonicalize(&path).map_err(|e| e.to_string())?;
                     if !canonical.starts_with(&root) { return Err("path escapes workspace".to_string()); }
                     if !meta.is_file() { return Err("only regular workspace files can be overwritten".to_string()); }
+                    if !workspace_file_has_single_link(&meta) {
+                        return Err("multiply-linked files are blocked by workspace isolation".to_string());
+                    }
+                    true
                 }
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => false,
                 Err(e) => return Err(e.to_string()),
+            };
+            let nonce = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+            let temporary = root.join(format!(".vertyshka-{}-{}.tmp", std::process::id(), nonce));
+            let write_result = (|| -> io::Result<()> {
+                let mut file = OpenOptions::new().write(true).create_new(true).open(&temporary)?;
+                file.write_all(content.as_bytes())?;
+                file.sync_all()?;
+                if existing { fs::remove_file(&path)?; }
+                fs::rename(&temporary, &path)?;
+                Ok(())
+            })();
+            if let Err(e) = write_result {
+                let _ = fs::remove_file(&temporary);
+                return Err(e.to_string());
             }
-            fs::write(&path, content).map_err(|e| e.to_string())?;
             Ok(format!("saved workspace/{}", name))
         }
         "open_in_notepad" => {
@@ -2973,6 +3009,8 @@ fn execute_local_tool(name: &str, args: &HashMap<String, JsonValue>) -> Result<S
             let path = root.join(&name);
             let canonical = fs::canonicalize(&path).map_err(|e| e.to_string())?;
             if !canonical.starts_with(&root) || !canonical.is_file() { return Err("file is not a workspace file".to_string()); }
+            let meta = fs::metadata(&canonical).map_err(|e| e.to_string())?;
+            if !workspace_file_has_single_link(&meta) { return Err("multiply-linked files are blocked by workspace isolation".to_string()); }
             if cfg!(windows) {
                 std::process::Command::new("notepad.exe").arg(&canonical).spawn()
                     .map_err(|e| e.to_string())?;
