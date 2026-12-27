@@ -4271,6 +4271,10 @@ fn main() {
             None => { eprintln!("ОШИБКА: не удалось загрузить оба учебных корпуса."); return; }
         };
         model.train(&data, steps);
+        if gpu::execution_failed() {
+            eprintln!("COLAB_AUTOTRAIN_FAILED: CUDA runtime error; последний корректный checkpoint сохранён на global step {}.", model.t);
+            std::process::exit(2);
+        }
         println!("COLAB_AUTOTRAIN_DONE: global step {} / {}", model.t, target);
         return;
     }
