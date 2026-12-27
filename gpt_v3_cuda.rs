@@ -1870,6 +1870,196 @@ fn fill_window_masked(w: &mut Work, d: &[u16], mask: Option<&[u8]>, start: usize
     }
 }
 
+
+#[derive(Debug)]
+enum JsonValue { Object(HashMap<String, JsonValue>), Array(Vec<JsonValue>), String(String), Other }
+
+struct JsonParser<'a> { bytes: &'a [u8], at: usize, depth: usize }
+impl<'a> JsonParser<'a> {
+    fn new(s: &'a str) -> Self { Self { bytes: s.as_bytes(), at: 0, depth: 0 } }
+    fn ws(&mut self) { while self.at < self.bytes.len() && self.bytes[self.at].is_ascii_whitespace() { self.at += 1; } }
+    fn string(&mut self) -> Option<String> {
+        if self.bytes.get(self.at) != Some(&b'"') { return None; }
+        self.at += 1;
+        let mut out = String::new();
+        while self.at < self.bytes.len() {
+            let b = self.bytes[self.at]; self.at += 1;
+            match b {
+                b'"' => return Some(out),
+                b'\\' => {
+                    let e = *self.bytes.get(self.at)?; self.at += 1;
+                    match e {
+                        b'"' => out.push('"'), b'\\' => out.push('\\'), b'/' => out.push('/'),
+                        b'b' => out.push(char::from(8)), b'f' => out.push(char::from(12)),
+                        b'n' => out.push('\n'), b'r' => out.push('\r'), b't' => out.push('\t'),
+                        b'u' => {
+                            let hex = std::str::from_utf8(self.bytes.get(self.at..self.at + 4)?).ok()?;
+                            let first = u16::from_str_radix(hex, 16).ok()?;
+                            self.at += 4;
+                            let code = if (0xD800..=0xDBFF).contains(&first) {
+                                if self.bytes.get(self.at..self.at + 2)? != &b"\\u"[..] { return None; }
+                                self.at += 2;
+                                let hex = std::str::from_utf8(self.bytes.get(self.at..self.at + 4)?).ok()?;
+                                let second = u16::from_str_radix(hex, 16).ok()?;
+                                self.at += 4;
+                                if !(0xDC00..=0xDFFF).contains(&second) { return None; }
+                                0x10000 + (((first as u32 - 0xD800) << 10) | (second as u32 - 0xDC00))
+                            } else if (0xDC00..=0xDFFF).contains(&first) { return None; }
+                            else { first as u32 };
+                            out.push(char::from_u32(code)?);
+                        }
+                        _ => return None,
+                    }
+                }
+                0..=0x1f => return None,
+                0x20..=0x7f => out.push(b as char),
+                _ => {
+                    self.at -= 1;
+                    let rest = std::str::from_utf8(&self.bytes[self.at..]).ok()?;
+                    let ch = rest.chars().next()?;
+                    out.push(ch);
+                    self.at += ch.len_utf8();
+                }
+            }
+        }
+        None
+    }
+    fn value(&mut self) -> Option<JsonValue> {
+        self.ws();
+        self.depth += 1;
+        if self.depth > 64 { return None; }
+        let result = match *self.bytes.get(self.at)? {
+            b'"' => JsonValue::String(self.string()?),
+            b'{' => {
+                self.at += 1; self.ws();
+                let mut obj = HashMap::new();
+                if self.bytes.get(self.at) == Some(&b'}') { self.at += 1; JsonValue::Object(obj) }
+                else {
+                    loop {
+                        self.ws();
+                        let key = self.string()?;
+                        self.ws();
+                        if self.bytes.get(self.at) != Some(&b':') { return None; }
+                        self.at += 1;
+                        let value = self.value()?;
+                        obj.insert(key, value);
+                        self.ws();
+                        match self.bytes.get(self.at)? {
+                            b',' => self.at += 1,
+                            b'}' => { self.at += 1; break; },
+                            _ => return None,
+                        }
+                    }
+                    JsonValue::Object(obj)
+                }
+            }
+            b'[' => {
+                self.at += 1; self.ws();
+                let mut arr = Vec::new();
+                if self.bytes.get(self.at) == Some(&b']') { self.at += 1; JsonValue::Array(arr) }
+                else {
+                    loop {
+                        arr.push(self.value()?);
+                        self.ws();
+                        match self.bytes.get(self.at)? {
+                            b',' => self.at += 1,
+                            b']' => { self.at += 1; break; },
+                            _ => return None,
+                        }
+                    }
+                    JsonValue::Array(arr)
+                }
+            }
+            _ => {
+                let start = self.at;
+                while self.at < self.bytes.len()
+                    && !self.bytes[self.at].is_ascii_whitespace()
+                    && !matches!(self.bytes[self.at], b',' | b']' | b'}') { self.at += 1; }
+                if self.at == start { return None; }
+                JsonValue::Other
+            }
+        };
+        self.depth -= 1;
+        Some(result)
+    }
+}
+
+fn append_encoded(dst: &mut Vec<u16>, mask: &mut Vec<u8>, text: &str, supervised: bool) {
+    for id in encode(text) {
+        dst.push(id as u16);
+        mask.push(if supervised { 1 } else { 0 });
+    }
+}
+
+/// OpenAI-style JSONL: {"messages":[{"role":"user","content":"..."},{"role":"assistant","content":"..."}]}
+/// Токены ролей и user/system/developer остаются в контексте, но не входят в loss.
+fn load_sft_data(path: &str) -> Option<Data> {
+    let file = match File::open(path) {
+        Ok(f) => f,
+        Err(e) => { eprintln!("SFT файл {} не найден: {}", path, e); return None; }
+    };
+    let mut tokens = Vec::<u16>::new();
+    let mut mask = Vec::<u8>::new();
+    let mut accepted = 0usize;
+    let mut skipped = 0usize;
+    for (line_no, line) in io::BufReader::new(file).lines().enumerate() {
+        let line = match line {
+            Ok(s) => s,
+            Err(e) => { eprintln!("SFT: ошибка строки {}: {}", line_no + 1, e); skipped += 1; continue; }
+        };
+        if line.trim().is_empty() { continue; }
+        let root = match JsonParser::new(&line).value() {
+            Some(JsonValue::Object(o)) => o,
+            _ => { eprintln!("SFT: строка {} — некорректный JSON object", line_no + 1); skipped += 1; continue; }
+        };
+        let messages = match root.get("messages") {
+            Some(JsonValue::Array(a)) => a,
+            _ => { eprintln!("SFT: строка {} не содержит messages[]", line_no + 1); skipped += 1; continue; }
+        };
+        let before = tokens.len();
+        for msg in messages {
+            let obj = match msg { JsonValue::Object(o) => o, _ => continue };
+            let role = match obj.get("role") { Some(JsonValue::String(s)) => s.as_str(), _ => continue };
+            let content = match obj.get("content") { Some(JsonValue::String(s)) => s.as_str(), _ => continue };
+            if !matches!(role, "system" | "developer" | "user" | "assistant") { continue; }
+            let role_label = match role {
+                "assistant" => "### assistant:\n", "user" => "### user:\n",
+                "system" => "### system:\n", _ => "### developer:\n"
+            };
+            append_encoded(&mut tokens, &mut mask, role_label, false);
+            append_encoded(&mut tokens, &mut mask, content, role == "assistant");
+            if role == "assistant" { tokens.push(3); mask.push(1); }
+            else { append_encoded(&mut tokens, &mut mask, "\n", false); }
+        }
+        if tokens.len() > before { accepted += 1; }
+        if tokens.len() >= MAX_TRAIN_TOKENS { break; }
+    }
+    if accepted == 0 || tokens.len() < 2 || mask.iter().all(|&m| m == 0) {
+        eprintln!("SFT: нет корректных диалогов с assistant content в {}", path);
+        return None;
+    }
+    let base_tokens = tokens.clone();
+    let base_mask = mask.clone();
+    while tokens.len() <= BLOCK + 1 {
+        tokens.extend_from_slice(&base_tokens);
+        mask.extend_from_slice(&base_mask);
+        if tokens.len() > MAX_TRAIN_TOKENS { break; }
+    }
+    let supervised = mask.iter().filter(|&&m| m != 0).count();
+    let sft_positions: Vec<usize> = mask.iter().enumerate()
+        .filter_map(|(i, &v)| if i > 0 && v != 0 { Some(i - 1) } else { None })
+        .collect();
+    println!("SFT: диалогов {}, пропущено строк {}, токенов {}, assistant target tokens {}",
+        accepted, skipped, tokens.len(), supervised);
+    Some(Data {
+        train: vec![tokens],
+        train_masks: vec![Some(mask)],
+        sft_positions,
+        val: Vec::new(),
+        sft: true,
+    })
+}
+
 fn remember(text: &str) {
     let r = OpenOptions::new().create(true).append(true).open(MEMORY).and_then(|mut f| writeln!(f, "{}", text));
     match r {
