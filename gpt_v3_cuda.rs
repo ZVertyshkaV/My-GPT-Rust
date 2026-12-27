@@ -2053,6 +2053,12 @@ impl<'a> JsonParser<'a> {
         }
         None
     }
+    fn parse(mut self) -> Option<JsonValue> {
+        let value = self.value()?;
+        self.ws();
+        if self.at == self.bytes.len() { Some(value) } else { None }
+    }
+
     fn value(&mut self) -> Option<JsonValue> {
         self.ws();
         self.depth += 1;
@@ -2137,7 +2143,7 @@ fn load_sft_data(path: &str) -> Option<Data> {
             Err(e) => { eprintln!("SFT: ошибка строки {}: {}", line_no + 1, e); skipped += 1; continue; }
         };
         if line.trim().is_empty() { continue; }
-        let root = match JsonParser::new(&line).value() {
+        let root = match JsonParser::new(&line).parse() {
             Some(JsonValue::Object(o)) => o,
             _ => { eprintln!("SFT: строка {} — некорректный JSON object", line_no + 1); skipped += 1; continue; }
         };
@@ -2526,7 +2532,7 @@ fn t_masked_loss() -> bool {
 }
 
 fn t_sft_json_parser() -> bool {
-    let parsed = JsonParser::new(r#"{"messages":[{"role":"user","content":"Привет \"мир\""},{"role":"assistant","content":"Ответ \\ ok"}]}"#).value();
+    let parsed = JsonParser::new(r#"{"messages":[{"role":"user","content":"Привет \"мир\""},{"role":"assistant","content":"Ответ \\ ok"}]}"#).parse();
     match parsed {
         Some(JsonValue::Object(root)) => match root.get("messages") {
             Some(JsonValue::Array(items)) => items.len() == 2,
@@ -2823,7 +2829,7 @@ fn execute_local_tool(name: &str, args: &HashMap<String, JsonValue>) -> Result<S
 
 fn extract_tool_call(text: &str) -> Option<(String, HashMap<String, JsonValue>, String)> {
     let raw = text.split_once("<tool_call>")?.1.split_once("</tool_call>")?.0.trim();
-    let root = match JsonParser::new(raw).value()? { JsonValue::Object(o) => o, _ => return None };
+    let root = match JsonParser::new(raw).parse()? { JsonValue::Object(o) => o, _ => return None };
     let name = json_string(&root, "name")?.to_string();
     let args = match root.get("arguments") {
         Some(JsonValue::Object(o)) => o.clone(),
@@ -2855,7 +2861,7 @@ fn infer_with_local_tools(model: &mut Model, prompt: &str, max_tokens: usize, te
 }
 
 fn api_chat(model: &mut Model, body: &str) -> Result<String, String> {
-    let root = match JsonParser::new(body).value() {
+    let root = match JsonParser::new(body).parse() {
         Some(JsonValue::Object(o)) => o,
         _ => return Err("request body must be a JSON object".to_string()),
     };
