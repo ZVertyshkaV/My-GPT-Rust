@@ -531,6 +531,16 @@ mod gpu {
     pub fn invalidate_weights() {}
     pub fn gemm_count() -> u64 { 0 }
     pub fn gemm_seconds() -> f32 { 0.0 }
+    pub fn kernel_seconds() -> f32 { 0.0 }
+    pub fn kernels_available() -> bool { false }
+    pub fn rmsnorm(_: &[f32], _: &[f32], _: &mut [f32], _: &mut [f32], _: &mut [f32]) -> bool { false }
+    pub fn rmsnorm_back(_: &[f32], _: &mut [f32], _: &[f32], _: &[f32], _: &[f32], _: &mut [f32]) -> bool { false }
+    pub fn rope(_: &mut [f32], _: &[(f32, f32)], _: usize, _: usize, _: f32) -> bool { false }
+    pub fn cross_entropy_masked(_: &[f32], _: &[usize], _: &mut [f32], _: &[f32], _: f32) -> Option<f32> { None }
+    pub fn swiglu_forward(_: &[f32], _: &[f32], _: &mut [f32], _: f32) -> bool { false }
+    pub fn swiglu_backward(_: &[f32], _: &[f32], _: &[f32], _: &mut [f32], _: &mut [f32], _: f32) -> bool { false }
+    pub fn local_attention_forward(_: &[f32], _: &[f32], _: &[f32], _: &mut [f32], _: &mut [f32], _: usize, _: f32) -> bool { false }
+    pub fn local_attention_backward(_: &[f32], _: &[f32], _: &[f32], _: &[f32], _: &[f32], _: &mut [f32], _: &mut [f32], _: &mut [f32], _: usize, _: f32) -> bool { false }
     pub fn mm(_: Op, _: &[f32], _: &[f32], _: &mut [f32], _: usize, _: usize, _: usize) -> bool { false }
     pub fn linear_back(_: &[f32], _: &mut [f32], _: &[f32], _: &[f32], _: &mut [f32], _: usize, _: usize) -> bool { false }
 }
@@ -619,9 +629,45 @@ mod gpu {
     #[derive(Clone, Copy)]
     pub enum Op { Abt, Ab, Atb }
 
+    type VkRmsNorm = unsafe extern "C" fn(*const f32, *const f32, *mut f32, *mut f32, *mut f32, i32, i32, f32) -> i32;
+    type VkRmsNormBack = unsafe extern "C" fn(*const f32, *const f32, *const f32, *const f32, *const f32, *mut f32, *mut f32, i32, i32) -> i32;
+    type VkRope = unsafe extern "C" fn(*mut f32, *const f32, i32, i32, i32, f32) -> i32;
+    type VkCrossEntropy = unsafe extern "C" fn(*const f32, *const i32, *const f32, *mut f32, *mut f32, i32, i32, f32, f32) -> i32;
+    type VkSwiGluForward = unsafe extern "C" fn(*const f32, *const f32, *mut f32, usize, f32) -> i32;
+    type VkSwiGluBackward = unsafe extern "C" fn(*const f32, *const f32, *const f32, *mut f32, *mut f32, usize, f32) -> i32;
+    type VkLocalAttentionForward = unsafe extern "C" fn(*const f32, *const f32, *const f32, *mut f32, *mut f32, i32, i32, i32, i32, i32, i32, f32) -> i32;
+    type VkLocalAttentionBackward = unsafe extern "C" fn(*const f32, *const f32, *const f32, *const f32, *const f32, *mut f32, *mut f32, *mut f32, i32, i32, i32, i32, i32, i32, f32) -> i32;
+
+    struct Kernels {
+        rmsnorm: VkRmsNorm,
+        rmsnorm_back: VkRmsNormBack,
+        rope: VkRope,
+        cross_entropy: VkCrossEntropy,
+        swiglu_forward: VkSwiGluForward,
+        swiglu_backward: VkSwiGluBackward,
+        local_attention_forward: VkLocalAttentionForward,
+        local_attention_backward: VkLocalAttentionBackward,
+    }
+    impl Kernels {
+        unsafe fn load(module: H) -> Result<Self, String> {
+            Ok(Self {
+                rmsnorm: symbol(module, b"vk_rmsnorm\0")?,
+                rmsnorm_back: symbol(module, b"vk_rmsnorm_back\0")?,
+                rope: symbol(module, b"vk_rope\0")?,
+                cross_entropy: symbol(module, b"vk_cross_entropy\0")?,
+                swiglu_forward: symbol(module, b"vk_swiglu_forward\0")?,
+                swiglu_backward: symbol(module, b"vk_swiglu_backward\0")?,
+                local_attention_forward: symbol(module, b"vk_local_attention_forward\0")?,
+                local_attention_backward: symbol(module, b"vk_local_attention_backward\0")?,
+            })
+        }
+    }
+
     struct Gpu {
         _runtime_module: H,
         _cublas_module: H,
+        _kernel_module: H,
+        kernels: Option<Kernels>,
         cuda_free: CudaFree,
         cuda_memcpy_async: CudaMemcpyAsync,
         cuda_set_device: CudaSetDevice,
@@ -657,6 +703,7 @@ mod gpu {
     static GPU: OnceLock<Option<Vec<Mutex<Gpu>>>> = OnceLock::new();
     static GEMM_COUNT: AtomicU64 = AtomicU64::new(0);
     static GEMM_NANOS: AtomicU64 = AtomicU64::new(0);
+    static KERNEL_NANOS: AtomicU64 = AtomicU64::new(0);
     thread_local! { static WORKER: Cell<usize> = const { Cell::new(0) }; }
 
     fn status(code: i32, what: &str) -> Result<(), String> {
@@ -730,6 +777,26 @@ mod gpu {
                 .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
                 .unwrap_or(false);
 
+        // Load native kernels for math that was previously implemented as CPU scalar loops.
+        let kernel_path = std::env::var("VERTYSHKA_CUDA_KERNELS")
+            .unwrap_or_else(|_| "libvert_cuda_kernels.so".to_string());
+        let loaded_kernels = library(&kernel_path);
+        let (kernel_module, kernels) = if loaded_kernels.is_null() {
+            (null_mut(), None)
+        } else {
+            match Kernels::load(loaded_kernels) {
+                Ok(k) => (loaded_kernels, Some(k)),
+                Err(e) => {
+                    eprintln!("Не загрузил native CUDA kernels из {}: {}", kernel_path, e);
+                    free_library(loaded_kernels);
+                    (null_mut(), None)
+                }
+            }
+        };
+        if kernels.is_none() {
+            eprintln!("Внимание: native CUDA kernels не загружены; часть вычислений останется на CPU.");
+        }
+
         let mut count = 0i32;
         status(cuda_get_device_count(&mut count), "cudaGetDeviceCount")?;
         if count <= 0 { return Err("CUDA не обнаружила NVIDIA GPU".to_string()); }
@@ -774,6 +841,7 @@ mod gpu {
             };
             workers.push(Mutex::new(Gpu {
                 _runtime_module: runtime_module, _cublas_module: cublas_module,
+                _kernel_module: kernel_module, kernels,
                 cuda_free, cuda_memcpy_async, cuda_set_device,
                 cuda_stream_synchronize, cuda_stream_destroy, cublas_destroy, cublas_sgemm,
                 cublas_gemm_ex, tensor_cores_enabled,
@@ -781,11 +849,10 @@ mod gpu {
                 host_weights_ptr: 0, host_weights_len: 0, weights_valid: false,
                 out: vec![0.0; MAX],
                 out2: vec![0.0; MAX],
-                name: if tensor_cores_enabled {
-                    format!("NVIDIA CUDA/cuBLAS {} ({} устройств; Tensor Cores FAST_16F; FP32 storage/accumulation)", version, count)
-                } else {
-                    format!("NVIDIA CUDA/cuBLAS {} ({} устройств; FP32 SGEMM fallback)", version, count)
-                },
+                name: format!("NVIDIA CUDA/cuBLAS {} ({} устройств; {}; native CUDA kernels {})",
+                    version, count,
+                    if tensor_cores_enabled { "Tensor Cores FAST_16F; FP32 storage/accumulation" } else { "FP32 SGEMM fallback" },
+                    if kernels.is_some() { "ON" } else { "OFF (CPU fallback)" }),
             }));
         }
         Ok(workers)
@@ -804,6 +871,136 @@ mod gpu {
                 }
             }
         }).as_ref().map(|v| v.as_slice())
+    }
+
+    fn with_kernels<F>(call: F) -> bool
+    where F: FnOnce(&Kernels) -> bool {
+        let Some(workers) = get() else { return false; };
+        let Some(lock) = workers.first() else { return false; };
+        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(kernels) = guard.kernels.as_ref() else { return false; };
+        let started = std::time::Instant::now();
+        let ok = call(kernels);
+        if ok {
+            KERNEL_NANOS.fetch_add(started.elapsed().as_nanos().min(u64::MAX as u128) as u64, Ordering::Relaxed);
+        }
+        ok
+    }
+
+    pub fn kernels_available() -> bool {
+        get().and_then(|workers| workers.first())
+            .map(|lock| lock.lock().unwrap_or_else(|e| e.into_inner()).kernels.is_some())
+            .unwrap_or(false)
+    }
+
+    pub fn kernel_seconds() -> f32 {
+        KERNEL_NANOS.load(Ordering::Relaxed) as f32 * 1e-9
+    }
+
+    pub fn rmsnorm(gamma: &[f32], x: &[f32], hat: &mut [f32], rstd: &mut [f32], y: &mut [f32]) -> bool {
+        let dim = gamma.len();
+        if dim == 0 || x.len() % dim != 0 { return false; }
+        let rows = x.len() / dim;
+        if hat.len() < x.len() || y.len() < x.len() || rstd.len() < rows { return false; }
+        with_kernels(|k| unsafe {
+            (k.rmsnorm)(x.as_ptr(), gamma.as_ptr(), hat.as_mut_ptr(), rstd.as_mut_ptr(),
+                y.as_mut_ptr(), rows as i32, dim as i32, super::NORM_EPS) == 0
+        })
+    }
+
+    pub fn rmsnorm_back(gamma: &[f32], grad: &mut [f32], hat: &[f32], rstd: &[f32],
+        dy: &[f32], dx: &mut [f32]) -> bool {
+        let dim = gamma.len();
+        if dim == 0 || dy.len() % dim != 0 { return false; }
+        let rows = dy.len() / dim;
+        if grad.len() < dim || hat.len() < dy.len() || rstd.len() < rows || dx.len() < dy.len() { return false; }
+        let mut grad_out = vec![0.0f32; dim];
+        let ok = with_kernels(|k| unsafe {
+            (k.rmsnorm_back)(gamma.as_ptr(), grad.as_ptr(), hat.as_ptr(), rstd.as_ptr(),
+                dy.as_ptr(), dx.as_mut_ptr(), grad_out.as_mut_ptr(), rows as i32, dim as i32) == 0
+        });
+        if ok { grad[..dim].copy_from_slice(&grad_out); }
+        ok
+    }
+
+    pub fn rope(x: &mut [f32], table: &[(f32, f32)], heads: usize, dim: usize, sign: f32) -> bool {
+        if heads == 0 || dim == 0 || x.len() % (heads * dim) != 0 { return false; }
+        let tokens = x.len() / (heads * dim);
+        if table.len() < tokens * dim / 2 { return false; }
+        with_kernels(|k| unsafe {
+            (k.rope)(x.as_mut_ptr(), table.as_ptr().cast(), tokens as i32,
+                heads as i32, dim as i32, sign) == 0
+        })
+    }
+
+    pub fn cross_entropy_masked(logits: &[f32], targets: &[usize], dl: &mut [f32],
+        mask: &[f32], weight: f32) -> Option<f32> {
+        let rows = targets.len();
+        let vocab = super::VOCAB;
+        if rows == 0 || logits.len() < rows * vocab || dl.len() < rows * vocab || mask.len() < rows {
+            return None;
+        }
+        let mut target_i32 = Vec::with_capacity(rows);
+        let mut masks = Vec::with_capacity(rows);
+        for i in 0..rows {
+            let y = targets[i];
+            let m = mask[i].clamp(0.0, 1.0);
+            target_i32.push(if y < vocab { y as i32 } else { 0 });
+            masks.push(if y < vocab { m } else { 0.0 });
+        }
+        let active: f32 = masks.iter().sum();
+        if active <= 0.0 {
+            dl[..rows*vocab].fill(0.0);
+            return Some(0.0);
+        }
+        let mut row_loss = vec![0.0f32; rows];
+        let ok = with_kernels(|k| unsafe {
+            (k.cross_entropy)(logits.as_ptr(), target_i32.as_ptr(), masks.as_ptr(),
+                dl.as_mut_ptr(), row_loss.as_mut_ptr(), rows as i32, vocab as i32,
+                active, weight) == 0
+        });
+        if !ok || row_loss.iter().any(|v| !v.is_finite()) { return None; }
+        let loss: f32 = row_loss.iter().sum();
+        if !loss.is_finite() { None } else { Some(loss / active) }
+    }
+
+    pub fn swiglu_forward(gate: &[f32], up: &[f32], act: &mut [f32], clamp: f32) -> bool {
+        let n = gate.len().min(up.len()).min(act.len());
+        with_kernels(|k| unsafe {
+            (k.swiglu_forward)(gate.as_ptr(), up.as_ptr(), act.as_mut_ptr(), n, clamp) == 0
+        })
+    }
+
+    pub fn swiglu_backward(dact: &[f32], gate: &[f32], up: &[f32],
+        dgate: &mut [f32], dup: &mut [f32], clamp: f32) -> bool {
+        let n = dact.len().min(gate.len()).min(up.len()).min(dgate.len()).min(dup.len());
+        with_kernels(|k| unsafe {
+            (k.swiglu_backward)(dact.as_ptr(), gate.as_ptr(), up.as_ptr(),
+                dgate.as_mut_ptr(), dup.as_mut_ptr(), n, clamp) == 0
+        })
+    }
+
+    pub fn local_attention_forward(q: &[f32], k: &[f32], v: &[f32], att: &mut [f32],
+        ao: &mut [f32], t: usize, scale: f32) -> bool {
+        if t == 0 || t > super::BLOCK { return false; }
+        with_kernels(|kernels| unsafe {
+            (kernels.local_attention_forward)(q.as_ptr(), k.as_ptr(), v.as_ptr(),
+                att.as_mut_ptr(), ao.as_mut_ptr(), t as i32, super::N_HEAD as i32,
+                super::N_KV as i32, super::HD as i32, super::BLOCK as i32,
+                super::WINDOW as i32, scale) == 0
+        })
+    }
+
+    pub fn local_attention_backward(q: &[f32], k: &[f32], v: &[f32], att: &[f32],
+        dout: &[f32], dq: &mut [f32], dk: &mut [f32], dv: &mut [f32],
+        t: usize, scale: f32) -> bool {
+        if t == 0 || t > super::BLOCK { return false; }
+        with_kernels(|kernels| unsafe {
+            (kernels.local_attention_backward)(q.as_ptr(), k.as_ptr(), v.as_ptr(),
+                att.as_ptr(), dout.as_ptr(), dq.as_mut_ptr(), dk.as_mut_ptr(), dv.as_mut_ptr(),
+                t as i32, super::N_HEAD as i32, super::N_KV as i32, super::HD as i32,
+                super::BLOCK as i32, super::WINDOW as i32, scale) == 0
+        })
     }
 
     pub fn set_worker(index: usize) {
@@ -1071,7 +1268,8 @@ mod gpu {
                 let _ = (self.cuda_free)(self.b);
                 let _ = (self.cuda_free)(self.c);
                 let _ = (self.cuda_free)(self.weights);
-                // Modules are shared by all worker contexts and live for process lifetime.
+                if !self._kernel_module.is_null() { free_library(self._kernel_module); }
+                // CUDA runtime/cuBLAS modules live for process lifetime.
             }
         }
     }
@@ -1109,6 +1307,7 @@ fn linear_back(w: &[f32], gw: &mut [f32], x: &[f32], dy: &[f32], dx: &mut [f32],
 /// RMSNorm по строкам длины gamma.len(): hat = x / rms(x), y = hat * gamma
 fn rmsnorm(gamma: &[f32], x: &[f32], hat: &mut [f32], rstd: &mut [f32], y: &mut [f32]) {
     let dim = gamma.len();
+    if gpu::rmsnorm(gamma, x, hat, rstd, y) { return; }
     for (t, xr) in x.chunks_exact(dim).enumerate() {
         rstd[t] = 1.0 / (dot(xr, xr) / dim as f32 + NORM_EPS).sqrt();
         for d in 0..dim {
@@ -1122,6 +1321,7 @@ fn rmsnorm(gamma: &[f32], x: &[f32], hat: &mut [f32], rstd: &mut [f32], y: &mut 
 /// dx += rstd * (dh - hat * mean(dh * hat)), dh = dy * gamma
 fn rmsnorm_back(gamma: &[f32], grad: &mut [f32], hat: &[f32], rstd: &[f32], dy: &[f32], dx: &mut [f32]) {
     let dim = gamma.len();
+    if gpu::rmsnorm_back(gamma, grad, hat, rstd, dy, dx) { return; }
     let mut buf = [0.0f32; D];
     for (t, (dyr, hr)) in dy.chunks_exact(dim).zip(hat.chunks_exact(dim)).enumerate() {
         let dh = &mut buf[..dim];
@@ -1167,6 +1367,7 @@ fn rope(x: &mut [f32], table: &[(f32, f32)], sign: f32) {
 
 /// Поворачивает все головы во всех позициях (строка = heads * HD)
 fn rope_all(x: &mut [f32], table: &[(f32, f32)], heads: usize, sign: f32) {
+    if gpu::rope(x, table, heads, HD, sign) { return; }
     for (pos, row) in x.chunks_exact_mut(heads * HD).enumerate() {
         let tb = &table[pos * HD / 2..(pos + 1) * HD / 2];
         for head in row.chunks_exact_mut(HD) {
@@ -1259,6 +1460,7 @@ impl Work {
 fn attention_forward(q: &[f32], k: &[f32], v: &[f32], att: &mut [f32], ao: &mut [f32],
     t: usize, layer: usize, scale: f32) {
     ao.fill(0.0);
+    if is_local(layer) && gpu::local_attention_forward(q, k, v, att, ao, t, scale) { return; }
     let pair_heads = N_HEAD / N_KV;
     let pair_tokens = pair_heads * t;
     let mut q_pair = zeros(pair_tokens * HD);
@@ -1354,6 +1556,7 @@ fn attention_forward(q: &[f32], k: &[f32], v: &[f32], att: &mut [f32], ao: &mut 
 /// dV and dK are summed inside GEMM; dQ remains separate for each Q head.
 fn attention_backward(q: &[f32], k: &[f32], v: &[f32], att: &[f32], dout: &[f32],
     dq: &mut [f32], dk: &mut [f32], dv: &mut [f32], t: usize, layer: usize, scale: f32) {
+    if is_local(layer) && gpu::local_attention_backward(q, k, v, att, dout, dq, dk, dv, t, scale) { return; }
     let pair_heads = N_HEAD / N_KV;
     let pair_tokens = pair_heads * t;
     let mut q_pair = zeros(pair_tokens * HD);
@@ -1545,9 +1748,11 @@ fn forward(p: &[f32], w: &mut Work) {
             c.gate[i * F..(i + 1) * F].copy_from_slice(&row[..F]);
             c.up[i * F..(i + 1) * F].copy_from_slice(&row[F..]);
         }
-        for i in 0..t * F {
-            let g = c.gate[i].clamp(-CLAMP, CLAMP);
-            c.act[i] = g * sigmoid(g) * c.up[i].clamp(-CLAMP, CLAMP);
+        if !gpu::swiglu_forward(&c.gate[..t * F], &c.up[..t * F], &mut c.act[..t * F], CLAMP) {
+            for i in 0..t * F {
+                let g = c.gate[i].clamp(-CLAMP, CLAMP);
+                c.act[i] = g * sigmoid(g) * c.up[i].clamp(-CLAMP, CLAMP);
+            }
         }
         linear(&p[o.down..o.down + D * F], &c.act[..t * F], &mut w.tmp[..n], F, D);
         axpy(1.0, &w.tmp[..n], &mut w.x[..n]);
@@ -1577,6 +1782,7 @@ fn cross_entropy(logits: &[f32], targets: &[usize], dl: &mut [f32], weight: f32)
 /// Cross-entropy с маской по target-токенам. Пользовательские/system позиции дают нулевой градиент.
 fn cross_entropy_masked(logits: &[f32], targets: &[usize], dl: &mut [f32], mask: &[f32], weight: f32) -> f32 {
     let t = targets.len();
+    if let Some(loss) = gpu::cross_entropy_masked(logits, targets, dl, mask, weight) { return loss; }
     dl.fill(0.0);
     let active: f32 = mask.iter().take(t).map(|&m| m.clamp(0.0, 1.0)).sum();
     if active <= 0.0 { return 0.0; }
@@ -1637,13 +1843,16 @@ fn backprop(p: &[f32], w: &mut Work) {
         // SwiGLU
         w.dact[..t * F].fill(0.0);
         linear_back(&p[o.down..o.down + D * F], &mut g[o.down..o.down + D * F], &c.act[..t * F], &w.dx[..n], &mut w.dact[..t * F], F, D);
-        for i in 0..t * F {
-            let raw = c.gate[i];
-            let x = raw.clamp(-CLAMP, CLAMP);
-            let u = c.up[i].clamp(-CLAMP, CLAMP);
-            let s = sigmoid(x);
-            w.dup[i] = if c.up[i].abs() < CLAMP { w.dact[i] * x * s } else { 0.0 };
-            w.dgate[i] = if raw.abs() < CLAMP { w.dact[i] * u * s * (1.0 + x * (1.0 - s)) } else { 0.0 };
+        if !gpu::swiglu_backward(&w.dact[..t * F], &c.gate[..t * F], &c.up[..t * F],
+            &mut w.dgate[..t * F], &mut w.dup[..t * F], CLAMP) {
+            for i in 0..t * F {
+                let raw = c.gate[i];
+                let x = raw.clamp(-CLAMP, CLAMP);
+                let u = c.up[i].clamp(-CLAMP, CLAMP);
+                let s = sigmoid(x);
+                w.dup[i] = if c.up[i].abs() < CLAMP { w.dact[i] * x * s } else { 0.0 };
+                w.dgate[i] = if raw.abs() < CLAMP { w.dact[i] * u * s * (1.0 + x * (1.0 - s)) } else { 0.0 };
+            }
         }
         w.dy[..n].fill(0.0);
         // Pack dGate/dUp and backpropagate both adjacent matrices in one fused call.
@@ -2041,6 +2250,7 @@ impl Model {
             let mut backprop_seconds = 0.0f32;
             let gemm_seconds_before = gpu::gemm_seconds();
             let gemm_count_before = gpu::gemm_count();
+            let kernel_seconds_before = gpu::kernel_seconds();
             // Gradient accumulation: веса не обновляются между micro-окнами;
             // один Work повторно используется, поэтому пик RAM почти не растёт.
             for _micro in 0..ACCUM_STEPS {
@@ -2102,10 +2312,11 @@ impl Model {
             let tokens_per_second = (BATCH * ACCUM_STEPS * BLOCK) as f32 / step_seconds;
             let gemm_seconds = (gpu::gemm_seconds() - gemm_seconds_before).max(0.0);
             let gemm_calls = gpu::gemm_count().saturating_sub(gemm_count_before);
-            let backprop_cpu_estimate = (backprop_seconds - gemm_seconds).max(0.0);
-            eprintln!("step {}/{} (global {}) loss {:.4} grad_norm {:.3e}  {:.1} с/шаг  {:.0} токенов/с  backprop {:.2} с (GPU GEMM+sync {:.2} с; CPU/прочее ~{:.2} с; {} GEMM)  Adam+decay {:.2} с  CPU threads={}",
+            let kernel_seconds = (gpu::kernel_seconds() - kernel_seconds_before).max(0.0);
+            let backprop_cpu_estimate = (backprop_seconds - gemm_seconds - kernel_seconds).max(0.0);
+            eprintln!("step {}/{} (global {}) loss {:.4} grad_norm {:.3e}  {:.1} с/шаг  {:.0} токенов/с  backprop {:.2} с (GEMM+sync {:.2} с; CUDA kernels {:.2} с; CPU/прочее ~{:.2} с; {} GEMM)  Adam+decay {:.2} с  CPU threads={}",
                 step, steps, self.t, loss, grad_norm, step_seconds, tokens_per_second,
-                backprop_seconds, gemm_seconds, backprop_cpu_estimate, gemm_calls,
+                backprop_seconds, gemm_seconds, kernel_seconds, backprop_cpu_estimate, gemm_calls,
                 optimizer_seconds, optimizer_threads(TOTAL));
             if step % CHECKPOINT_EVERY == 0 {
                 self.save_report();
@@ -3908,6 +4119,11 @@ fn main() {
             return;
         }
         None => println!("CUDA не собрана: работаю на CPU"),
+    }
+    if std::env::var("VERTYSHKA_REQUIRE_CUDA_KERNELS").map(|v| v == "1" || v.eq_ignore_ascii_case("true")).unwrap_or(false)
+        && !gpu::kernels_available() {
+        eprintln!("ОШИБКА: native CUDA kernels обязательны, но не загружены. Обучение не запущено; проверь nvcc и VERTYSHKA_CUDA_KERNELS.");
+        return;
     }
     let args: Vec<String> = std::env::args().skip(1).collect();
     let require_checkpoint = args.iter().any(|a| a == "--require-checkpoint");
