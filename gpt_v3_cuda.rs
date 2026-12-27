@@ -2719,13 +2719,17 @@ fn t_sft_validation_split() -> bool {
 
 fn t_sft_json_parser() -> bool {
     let parsed = JsonParser::new(r#"{"messages":[{"role":"user","content":"Привет \"мир\""},{"role":"assistant","content":"Ответ \\ ok"}]}"#).parse();
-    match parsed {
+    let valid = match parsed {
         Some(JsonValue::Object(root)) => match root.get("messages") {
             Some(JsonValue::Array(items)) => items.len() == 2,
             _ => false,
         },
         _ => false,
-    }
+    };
+    let leading_zero_rejected = JsonParser::new(r#"{"x":01}"#).parse().is_none();
+    let non_json_nan_rejected = JsonParser::new(r#"{"x":NaN}"#).parse().is_none();
+    let trailing_garbage_rejected = JsonParser::new(r#"{} trailing"#).parse().is_none();
+    valid && leading_zero_rejected && non_json_nan_rejected && trailing_garbage_rejected
 }
 
 fn t_workspace_path_guard() -> bool {
