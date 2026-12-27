@@ -1941,6 +1941,7 @@ struct Data {
     train_masks: Vec<Option<Vec<u8>>>, // Some(mask): 1 только на target-токенах assistant
     sft_positions: Vec<usize>,
     val: Vec<(String, Vec<u16>)>,
+    val_masks: Vec<Option<Vec<u8>>>,
     sft: bool,
 }
 
@@ -1991,7 +1992,8 @@ fn load_data(rust_file: Option<&str>) -> Option<Data> {
         }
     }
     let train_masks = vec![None; train.len()];
-    Some(Data { train, train_masks, sft_positions: Vec::new(), val, sft: false })
+    let val_masks = vec![None; val.len()];
+    Some(Data { train, train_masks, sft_positions: Vec::new(), val, val_masks, sft: false })
 }
 
 /// Окно: вход d[start..start+BLOCK], цель сдвинута на 1
