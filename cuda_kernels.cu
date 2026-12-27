@@ -210,7 +210,8 @@ __global__ void local_attention_forward_kernel(const float* q, const float* k,
     int tid = threadIdx.x;
     int pair_heads = heads / kv_heads;
     int kv = h / pair_heads;
-    int lo = max(0, i - window + 1);
+    int lo_candidate = i - window + 1;
+    int lo = lo_candidate > 0 ? lo_candidate : 0;
     int valid = i - lo + 1;
     __shared__ float scores[32];
     __shared__ float probs[32];
@@ -262,7 +263,8 @@ __global__ void local_attention_ds_dq_kernel(const float* k, const float* v,
     int tid = threadIdx.x;
     int pair_heads = heads / kv_heads;
     int kv = h / pair_heads;
-    int lo = max(0, i-window+1);
+    int lo_candidate = i-window+1;
+    int lo = lo_candidate > 0 ? lo_candidate : 0;
     int valid = i-lo+1;
     __shared__ float dots[32];
     __shared__ float probs[32];
@@ -319,11 +321,13 @@ __global__ void local_attention_dkv_kernel(const float* q, const float* dout,
     int j=(int)(row/kv_heads);
     int pair_heads=heads/kv_heads;
     float sumk=0.0f, sumv=0.0f;
-    int i_end=min(t-1,j+window-1);
+    int i_limit=j+window-1;
+    int i_end=(t-1 < i_limit) ? (t-1) : i_limit;
     for(int pair=0;pair<pair_heads;++pair) {
         int h=kv*pair_heads+pair;
         for(int i=j;i<=i_end;++i) {
-            int lo=max(0,i-window+1);
+            int lo_candidate=i-window+1;
+            int lo=(lo_candidate>0)?lo_candidate:0;
             int slot=j-lo;
             size_t pidx=((size_t)h*block+i)*window+slot;
             size_t xidx=((size_t)i*heads+h)*dim+d;
