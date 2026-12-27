@@ -3052,6 +3052,26 @@ fn api_server(model: &mut Model, port: u16) {
 
 // === MAIN ===
 /// Не затирает чужие веса: brain.old, brain.old1, ...
+fn backup_sft_base() -> io::Result<String> {
+    let base = BRAIN.strip_suffix(".bin").unwrap_or(BRAIN);
+    for i in 0..100 {
+        let path = format!("{}.pre_sft_{}.bin", base, i);
+        if std::path::Path::new(&path).exists() { continue; }
+        fs::copy(BRAIN, &path)?;
+        return Ok(path);
+    }
+    Err(io::Error::new(io::ErrorKind::AlreadyExists, "100 SFT backup slots are already occupied"))
+}
+
+fn latest_sft_backup() -> Option<String> {
+    let base = BRAIN.strip_suffix(".bin").unwrap_or(BRAIN);
+    for i in (0..100).rev() {
+        let path = format!("{}.pre_sft_{}.bin", base, i);
+        if std::path::Path::new(&path).is_file() { return Some(path); }
+    }
+    None
+}
+
 fn backup_brain() {
     for i in 0..100 {
         let name = if i == 0 { "brain.old".to_string() } else { format!("brain.old{}", i) };
@@ -3069,6 +3089,7 @@ fn print_help() {
     println!("Команды:");
     println!("  обучи [шагов]             — raw next-token обучение (по умолчанию 50000)");
     println!("  sft [jsonl] [шагов]       — диалоговое SFT, loss только на assistant (по умолчанию sft.jsonl, 1000 шагов)");
+    println!("  /откат-sft                — восстановить последний checkpoint до SFT");
     println!("  api [порт]                — локальный OpenAI API на 127.0.0.1 (по умолчанию 8000; остановка POST /admin/shutdown)");
     println!("  обучи <файл> [шагов]      — обучение на указанном файле Rust");
     println!("  /переучи [шагов]          — продолжить обучение (по умолчанию 200)");
@@ -3161,6 +3182,20 @@ fn main() {
         let arg = arg.trim();
         let cmd_lower = cmd.to_lowercase();
         match cmd_lower.as_str() {
+            "/откат-sft" | "откат-sft" => {
+                match latest_sft_backup() {
+                    Some(path) => {
+                        if model.load(&path) {
+                            model.save_report();
+                            changed = false;
+                            println!("SFT отменён. Восстановлены веса из {}", path);
+                        } else {
+                            println!("Не удалось загрузить SFT backup {}", path);
+                        }
+                    }
+                    None => println!("SFT backup не найден."),
+                }
+            }
             "api" | "/api" => {
                 STOP_API.store(false, Ordering::Relaxed);
                 let port = if arg.is_empty() { 8000 } else { arg.parse::<u16>().unwrap_or(8000) };
@@ -3179,8 +3214,16 @@ fn main() {
                     None => (first.unwrap_or("sft.jsonl"), parts.next().and_then(|x| x.parse::<usize>().ok())),
                 };
                 if let Some(data) = load_sft_data(file) {
+                    let backup = match backup_sft_base() {
+                        Ok(path) => path,
+                        Err(e) => {
+                            println!("SFT отменено: не удалось сохранить исходный checkpoint {}: {}", BRAIN, e);
+                            continue;
+                        }
+                    };
                     let count = steps.unwrap_or(1000);
-                    println!("Диалоговое SFT запущено: assistant-only loss, файл {}, шагов {}", file, count);
+                    println!("Исходные веса сохранены: {}. Запускаю assistant-only SFT: файл {}, шагов {}",
+                        backup, file, count);
                     model.train(&data, count);
                     changed = true;
                 }
