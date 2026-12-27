@@ -2343,6 +2343,29 @@ fn t_attention() -> bool {
         && dv.iter().any(|x| x.abs() > 0.0)
 }
 
+fn t_masked_loss() -> bool {
+    let logits = vec![0.0f32; 2 * VOCAB];
+    let targets = [17usize, 23usize];
+    let mut grad = vec![0.0f32; 2 * VOCAB];
+    let loss = cross_entropy_masked(&logits, &targets, &mut grad, &[0.0, 1.0], 1.0);
+    let user_zero = grad[..VOCAB].iter().all(|&x| x == 0.0);
+    let assistant_sum = grad[VOCAB..].iter().sum::<f32>().abs() < 1e-5;
+    let assistant_target = grad[VOCAB + targets[1]] < -0.9;
+    user_zero && assistant_sum && assistant_target
+        && (loss - (VOCAB as f32).ln()).abs() < 1e-4
+}
+
+fn t_sft_json_parser() -> bool {
+    let parsed = JsonParser::new(r#"{"messages":[{"role":"user","content":"Привет \"мир\""},{"role":"assistant","content":"Ответ \\ ok"}]}"#).value();
+    match parsed {
+        Some(JsonValue::Object(root)) => match root.get("messages") {
+            Some(JsonValue::Array(items)) => items.len() == 2,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
 fn t_parameter_count() -> bool {
     if POCKET {
         TOTAL == 49_163_136
@@ -2400,11 +2423,12 @@ fn t_model() -> bool {
 }
 
 fn self_test() -> bool {
-    let tests: [(&str, fn() -> bool); 9] = [
+    let tests: [(&str, fn() -> bool); 11] = [
         ("tokenizer", t_tokenizer), ("generation tokens", t_generation_tokens),
         ("parameter count", t_parameter_count), ("morph", t_morph),
         ("rmsnorm", t_rmsnorm), ("rope", t_rope), ("softmax", t_softmax),
-        ("adam", t_adam), ("attention forward+backward", t_attention),
+        ("adam", t_adam), ("assistant loss mask", t_masked_loss), ("SFT JSONL parser", t_sft_json_parser),
+        ("attention forward+backward", t_attention),
     ];
     let mut all = true;
     for (name, f) in tests {
@@ -2426,6 +2450,8 @@ mod tests {
     #[test] fn rotation() { assert!(t_rope()); }
     #[test] fn soft() { assert!(t_softmax()); }
     #[test] fn adam_step() { assert!(t_adam()); }
+    #[test] fn assistant_loss_mask() { assert!(t_masked_loss()); }
+    #[test] fn sft_jsonl_parser() { assert!(t_sft_json_parser()); }
     #[test] fn attention() { assert!(t_attention()); }
     #[cfg(cuda)]
     #[test]
