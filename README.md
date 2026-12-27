@@ -119,7 +119,7 @@ SFT не заменяет pretraining: сначала нужны хорошие 
 
 В репозитории есть `sft.example.jsonl` с шестью короткими примерами формата, в том числе `<tool_call>` и `tool`-ответы. Скопируй его в `sft.jsonl` для проверки пайплайна, но не используй как полноценный датасет качества: для заметного эффекта нужны сотни или тысячи разнообразных качественных диалогов.
 
-PowerShell для создания стартового файла: `Copy-Item .\\sft.example.jsonl .\\sft.jsonl`. Перед запуском SFT сначала выполни raw pretraining (`обучи 1000` или больше) и убедись, что checkpoint сохранился; SFT на случайных весах запрещён.
+PowerShell для создания стартового файла: `Copy-Item .\sft.example.jsonl .\sft.jsonl`. Перед запуском SFT сначала выполни raw pretraining (`обучи 1000` или больше) и убедись, что checkpoint сохранился; SFT на случайных весах запрещён.
 
 ## Локальный OpenAI-compatible API и Windows tools
 
@@ -212,7 +212,7 @@ Get-Item .\rus_corpus.txt, .\rust_corpus.txt
 .\Start_Vertyshka_AI.ps1 -Full
 ```
 
-Сборка создаёт основной `Vertyshka_AI.exe`: Rust/CUDA-движок встраивается в него как ресурс и при запуске извлекается в `%LOCALAPPDATA%\\Vertyshka_AI\\engines\\<sha256>`. Отдельный `gpt_cuda.exe` остаётся только временным артефактом сборки и удаляется после встраивания. Рядом с GUI всё ещё нужны словари, корпуса/чекпоинт и установленные CUDA Runtime/cuBLAS DLL. GitHub Actions формирует отдельные POCKET и FULL архивы с одним основным EXE.
+Сборка создаёт основной `Vertyshka_AI.exe`: Rust/CUDA-движок встраивается в него как ресурс и при запуске извлекается в `%LOCALAPPDATA%\Vertyshka_AI\engines\<sha256>`. Отдельный `gpt_cuda.exe` остаётся только временным артефактом сборки и удаляется после встраивания. Рядом с GUI всё ещё нужны словари, корпуса/чекпоинт и установленные CUDA Runtime/cuBLAS DLL. GitHub Actions формирует отдельные POCKET и FULL архивы с одним основным EXE.
 
 ## Сборка и тесты
 
