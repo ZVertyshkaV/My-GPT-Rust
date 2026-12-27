@@ -1,11 +1,33 @@
-# Colab для Vertyshka_AI (Rust)
+# Vertyshka_AI: запуск обучения одной кнопкой в Google Colab
 
-1. Открой `Vertyshka_AI_Colab.ipynb` в Google Colab.
-2. В Colab → Secrets добавь `GITHUB_TOKEN` с минимальным правом **Contents: Read-only** для приватного `ZVertyshkaV/My-GPT-Rust`; разреши доступ ноутбуку.
-3. Включи GPU в Runtime → Change runtime type → T4 GPU (если доступен).
-4. Запускай ячейки сверху вниз. Ноутбук синхронизирует `main`, подключает Drive и проверяет окружение.
+## Подготовка один раз
 
-## Важное ограничение
-Текущий README проекта указывает Windows 10/11 x64, MSVC и CUDA Runtime/cuBLAS DLL. Google Colab работает на Linux. Поэтому этот первый ноутбук **не запускает обучение** и намеренно не вызывает `train.py`: README отдельно предупреждает, что `train.py` — другая PyTorch-модель с несовместимыми весами. Следующая инженерная задача — портировать/проверить Rust CUDA backend на Linux, затем добавить сборку, тесты, запуск обучения и сохранение Rust checkpoint в Drive.
+1. Открой [Vertyshka_AI_Colab.ipynb в Google Colab](https://colab.research.google.com/github/ZVertyshkaV/My-GPT-Rust/blob/linux/Vertyshka_AI_Colab.ipynb).
+2. В меню Colab выбери **Среда выполнения → Сменить тип среды выполнения → GPU** (T4, если доступна).
+3. Положи в Google Drive, в папку `MyDrive/Vertyshka_AI/`, два UTF-8 файла: `rus_corpus.txt` и `rust_corpus.txt`.
+4. Выполни одну ячейку ноутбука. Разреши доступ к Google Drive, когда Colab спросит. Появятся кнопки **СТАРТ ОБУЧЕНИЯ** и **ОСТАНОВИТЬ И СОХРАНИТЬ**.
 
-Корпуса положи в `MyDrive/Vertyshka_AI/` под именами `rus_corpus.txt` и `rust_corpus.txt`. Не загружай checkpoint или корпуса в GitHub.
+Репозиторий `ZVertyshkaV/My-GPT-Rust` публичный, поэтому GitHub Secret `GITHUB_TOKEN` не требуется.
+
+## Что делает кнопка
+
+- Получает именно ветку `linux` и компилирует `gpt_v3_cuda.rs` как FULL Rust/CUDA (`rustc --cfg cuda --cfg full`). Скрипт не запускает `train.py`: это отдельная несовместимая PyTorch-модель.
+- Проверяет NVIDIA GPU, CUDA Runtime и cuBLAS; при их отсутствии останавливается с диагностикой, а не переходит незаметно на CPU.
+- Проверяет оба корпуса и словарь MorphBPE.
+- Продолжает из `brain_v6_full.bin`, если checkpoint и соответствующий словарь найдены и прошли внутреннюю проверку.
+- Обучает до общего `global step 50000`; состояние модели и Adam сохраняется каждые 25 шагов прямо в Google Drive.
+- Красная кнопка создаёт stop-сигнал. Rust завершает текущий шаг и записывает checkpoint.
+
+Файлы результатов: `MyDrive/Vertyshka_AI/brain_v6_full.bin` и `MyDrive/Vertyshka_AI/training.log`.
+
+## Возобновление
+
+После отключения или окончания лимита Colab заново открой тот же ноутбук, выполни ячейку, разреши Drive (если потребуется) и нажми **СТАРТ ОБУЧЕНИЯ**. Ноутбук загружает checkpoint и продолжает до 50 000 шагов, а не начинает с нуля. Colab не позволяет ноутбуку самостоятельно воскресить уже отключённый runtime: для продолжения после переподключения требуется повторное нажатие кнопки.
+
+Если в Drive уже есть `brain_v6_full.bin`, но нет исходной пары `tokens_v5.txt` и `vocab_v5.txt`, ноутбук остановится, чтобы не подменить несовместимый токенизатор. Скопируй именно ту пару файлов, с которой был создан checkpoint.
+
+## Текущие ограничения
+
+- Реальная длительная тренировка на Colab GPU и качество получившейся модели не подтверждены этим репозиторием автоматически. Компиляция Linux CUDA backend проверяется GitHub Actions; фактическая инициализация CUDA/cuBLAS требует Colab runtime с NVIDIA GPU.
+- Скорость зависит от предоставленного Colab GPU и ограничений сессии.
+- Чекпоинты содержат веса и состояние оптимизатора; они большие. Не помещай их и корпуса в Git.
