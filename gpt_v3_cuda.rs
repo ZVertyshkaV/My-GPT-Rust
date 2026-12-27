@@ -2686,7 +2686,8 @@ fn print_help() {
     println!("  sft [jsonl] [шагов]       — диалоговое SFT, loss только на assistant (по умолчанию sft.jsonl, 1000 шагов)");
     println!("  обучи <файл> [шагов]      — обучение на указанном файле Rust");
     println!("  /переучи [шагов]          — продолжить обучение (по умолчанию 200)");
-    println!("  сгенерируй <текст>        — получить ответ");
+    println!("  чат <текст>               — диалоговый ответ с role-template для SFT-модели");
+    println!("  сгенерируй <текст>        — raw completion без chat-template");
     println!("  запомни <текст>           — добавить пример в memory.txt");
     println!("  не так <ответ>            — добавить исправление последнего запроса");
     println!("  тест | тест русский       — выполнить тесты");
@@ -2801,6 +2802,13 @@ fn main() {
                     model.train(&data, steps.unwrap_or(default));
                     changed = true;
                 }
+            }
+            "чат" | "chat" => {
+                if arg.is_empty() { println!("Напиши текст после команды: чат <сообщение>"); continue; }
+                last_prompt = arg.to_string();
+                let prompt = format!("### user:\\n{}\\n### assistant:\\n", arg);
+                let out = model.generate(&encode(&prompt), 200, 0.6, 40);
+                println!("{}", decode(&out));
             }
             "сгенерируй" | "generate" => {
                 if arg.is_empty() {
