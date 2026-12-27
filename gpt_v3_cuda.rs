@@ -2690,7 +2690,19 @@ fn t_workspace_path_guard() -> bool {
     let backslash = workspace_name(&args).is_err();
     args.insert("name".to_string(), JsonValue::String("C:outside.txt".to_string()));
     let drive = workspace_name(&args).is_err();
-    valid && parent && backslash && drive
+
+    let nonce = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let root = std::env::temp_dir().join(format!("vertyshka-hardlink-test-{}-{}", std::process::id(), nonce));
+    if fs::create_dir_all(&root).is_err() { return false; }
+    let original = root.join("original.txt");
+    let linked = root.join("linked.txt");
+    let hardlink = fs::write(&original, b"private").and_then(|_| fs::hard_link(&original, &linked));
+    let hardlink_blocked = match hardlink {
+        Ok(()) => fs::metadata(&linked).map(|meta| !workspace_file_has_single_link(&meta)).unwrap_or(false),
+        Err(_) => false,
+    };
+    let _ = fs::remove_dir_all(&root);
+    valid && parent && backslash && drive && hardlink_blocked
 }
 
 fn t_parameter_count() -> bool {
