@@ -178,6 +178,59 @@ __global__ void cross_entropy_kernel(const float* logits, const int* targets,
     if (tid == 0) row_loss[row] = m * (mx + logf(sum) - src[target]);
 }
 
+__global__ void causal_softmax_kernel(float* scores, int rows, int seq, float scale) {
+    int row = blockIdx.x;
+    int tid = threadIdx.x;
+    if (row >= rows) return;
+    int valid = row % seq + 1;
+    size_t base = (size_t)row * seq;
+    __shared__ float scratch[THREADS];
+    float mx = -3.402823466e+38F;
+    for (int j = tid; j < valid; j += blockDim.x)
+        mx = fmaxf(mx, scores[base+j] * scale);
+    scratch[tid] = mx;
+    __syncthreads();
+    for (int stride = blockDim.x/2; stride > 0; stride >>= 1) {
+        if (tid < stride) scratch[tid] = fmaxf(scratch[tid], scratch[tid+stride]);
+        __syncthreads();
+    }
+    mx = scratch[0];
+    float sum = 0.0f;
+    for (int j = tid; j < valid; j += blockDim.x)
+        sum += expf(scores[base+j] * scale - mx);
+    scratch[tid] = sum;
+    __syncthreads();
+    for (int stride = blockDim.x/2; stride > 0; stride >>= 1) {
+        if (tid < stride) scratch[tid] += scratch[tid+stride];
+        __syncthreads();
+    }
+    sum = scratch[0];
+    for (int j = tid; j < valid; j += blockDim.x)
+        scores[base+j] = expf(scores[base+j] * scale - mx) / sum;
+}
+
+__global__ void attention_softmax_backward_kernel(const float* prob,
+    const float* dscore, float* ds, int rows, int seq, float scale) {
+    int row = blockIdx.x;
+    int tid = threadIdx.x;
+    if (row >= rows) return;
+    int valid = row % seq + 1;
+    size_t base = (size_t)row * seq;
+    __shared__ float scratch[THREADS];
+    float sum = 0.0f;
+    for (int j = tid; j < valid; j += blockDim.x)
+        sum += prob[base+j] * dscore[base+j];
+    scratch[tid] = sum;
+    __syncthreads();
+    for (int stride = blockDim.x/2; stride > 0; stride >>= 1) {
+        if (tid < stride) scratch[tid] += scratch[tid+stride];
+        __syncthreads();
+    }
+    float mean = scratch[0];
+    for (int j = tid; j < valid; j += blockDim.x)
+        ds[base+j] = prob[base+j] * (dscore[base+j] - mean) * scale;
+}
+
 __global__ void swiglu_forward_kernel(const float* gate, const float* up,
     float* act, size_t n, float clamp_value) {
     size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -393,6 +446,29 @@ extern "C" int vk_cross_entropy(const float* logits,const int* targets,
     e=(int)cudaMemcpyAsync(ib,targets,(size_t)rows*sizeof(int),cudaMemcpyHostToDevice,stream);if(e)return e;
     cross_entropy_kernel<<<rows,THREADS,0,stream>>>(fb[0],ib,fb[1],fb[2],fb[3],rows,vocab,active,weight);
     if((e=d2h(dl,2,n))||(e=d2h(row_loss,3,rows)))return e;
+    return finish();
+}
+
+extern "C" int vk_causal_softmax(float* scores,int rows,int seq,float scale) {
+    std::lock_guard<std::mutex> lock(gate);
+    if(rows<=0||seq<=0)return (int)cudaErrorInvalidValue;
+    int e=ensure_stream();if(e)return e;
+    size_t n=(size_t)rows*seq;
+    if((e=h2d(0,scores,n)))return e;
+    causal_softmax_kernel<<<rows,THREADS,0,stream>>>(fb[0],rows,seq,scale);
+    if((e=d2h(scores,0,n)))return e;
+    return finish();
+}
+
+extern "C" int vk_attention_softmax_backward(const float* prob,const float* dscore,
+    float* ds,int rows,int seq,float scale) {
+    std::lock_guard<std::mutex> lock(gate);
+    if(rows<=0||seq<=0)return (int)cudaErrorInvalidValue;
+    int e=ensure_stream();if(e)return e;
+    size_t n=(size_t)rows*seq;
+    if((e=h2d(0,prob,n))||(e=h2d(1,dscore,n))||(e=h2d(2,ds,n)))return e;
+    attention_softmax_backward_kernel<<<rows,THREADS,0,stream>>>(fb[0],fb[1],fb[2],rows,seq,scale);
+    if((e=d2h(ds,2,n)))return e;
     return finish();
 }
 
