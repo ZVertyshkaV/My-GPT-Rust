@@ -2991,6 +2991,7 @@ fn api_server(model: &mut Model, port: u16) {
             }
             Err(e) => { eprintln!("API accept: {}", e); continue; }
         };
+        let _ = stream.set_nonblocking(false);
         let _ = stream.set_read_timeout(Some(Duration::from_secs(20)));
         let mut request = Vec::<u8>::new();
         let mut chunk = [0u8; 8192];
