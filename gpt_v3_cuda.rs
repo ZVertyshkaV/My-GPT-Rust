@@ -2948,8 +2948,23 @@ fn api_server(model: &mut Model, port: u16) {
     println!("OpenAI-compatible API: http://127.0.0.1:{}/v1/chat/completions", port);
     println!("GET /health, GET /v1/models, POST /v1/chat/completions, POST /admin/shutdown");
     println!("Windows tools are restricted to the local ./workspace folder; no arbitrary shell access.");
-    for incoming in listener.incoming() {
-        let mut stream = match incoming { Ok(s) => s, Err(e) => { eprintln!("API accept: {}", e); continue; } };
+    if let Err(e) = listener.set_nonblocking(true) {
+        eprintln!("API nonblocking mode error: {}", e);
+        return;
+    }
+    loop {
+        let mut stream = match listener.accept() {
+            Ok((s, _)) => s,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                if STOP_TRAINING.load(Ordering::Relaxed) {
+                    println!("API server stopped by local exit command.");
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+                continue;
+            }
+            Err(e) => { eprintln!("API accept: {}", e); continue; }
+        };
         let _ = stream.set_read_timeout(Some(Duration::from_secs(20)));
         let mut request = Vec::<u8>::new();
         let mut chunk = [0u8; 8192];
@@ -3118,6 +3133,7 @@ fn main() {
         let cmd_lower = cmd.to_lowercase();
         match cmd_lower.as_str() {
             "api" | "/api" => {
+                STOP_TRAINING.store(false, Ordering::Relaxed);
                 let port = if arg.is_empty() { 8000 } else { arg.parse::<u16>().unwrap_or(8000) };
                 api_server(&mut model, port);
             }
