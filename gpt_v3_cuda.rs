@@ -2898,6 +2898,7 @@ fn infer_with_local_tools(model: &mut Model, prompt: &str, max_tokens: usize, te
 }
 
 fn api_chat(model: &mut Model, body: &str) -> Result<String, String> {
+    if model.t == 0 { return Err("Модель не обучена: сначала выполни raw pretraining, затем SFT.".to_string()); }
     let root = match JsonParser::new(body).parse() {
         Some(JsonValue::Object(o)) => o,
         _ => return Err("request body must be a JSON object".to_string()),
@@ -2993,7 +2994,11 @@ fn api_server(model: &mut Model, port: u16) {
         } else if method == "GET" && path == "/v1/models" {
             ("200 OK", "{\"object\":\"list\",\"data\":[{\"id\":\"Vertyshka_AI-1.0.1\",\"object\":\"model\",\"owned_by\":\"local\"}]}".to_string())
         } else if method == "POST" && path == "/v1/chat/completions" {
-            match api_chat(model, &body) { Ok(v) => ("200 OK", v), Err(e) => ("400 Bad Request", format!("{{\"error\":\"{}\"}}", json_escape(&e))) }
+            if model.t == 0 {
+                ("503 Service Unavailable", "{\"error\":\"model checkpoint has no training steps; run raw pretraining before chat SFT\"}".to_string())
+            } else {
+                match api_chat(model, &body) { Ok(v) => ("200 OK", v), Err(e) => ("400 Bad Request", format!("{{\"error\":\"{}\"}}", json_escape(&e))) }
+            }
         } else if shutdown {
             ("200 OK", "{\"status\":\"shutting_down\"}".to_string())
         } else {
@@ -3117,6 +3122,10 @@ fn main() {
                 api_server(&mut model, port);
             }
             "sft" | "/sft" => {
+                if model.t == 0 {
+                    println!("SFT отменено: сначала обучи базовую модель командой «обучи 1000» и сохрани checkpoint.");
+                    continue;
+                }
                 STOP_TRAINING.store(false, Ordering::Relaxed);
                 let mut parts = arg.split_whitespace();
                 let first = parts.next();
@@ -3148,6 +3157,7 @@ fn main() {
                 }
             }
             "чат" | "chat" => {
+                if model.t == 0 { println!("Модель ещё не обучена. Сначала выполни «обучи 1000»."); continue; }
                 if arg.is_empty() { println!("Напиши текст после команды: чат <сообщение>"); continue; }
                 last_prompt = arg.to_string();
                 let prompt = format!("{}### user:\n{}\n### assistant:\n", local_tools_system_prompt(), arg);
@@ -3155,6 +3165,7 @@ fn main() {
                 println!("{}", answer);
             }
             "сгенерируй" | "generate" => {
+                if model.t == 0 { println!("Модель ещё не обучена. Сначала выполни «обучи 1000»."); continue; }
                 if arg.is_empty() {
                     println!("Напиши текст после команды: сгенерируй <текст>");
                     continue;
