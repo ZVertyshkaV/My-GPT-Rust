@@ -2804,7 +2804,10 @@ fn api_chat(model: &mut Model, body: &str) -> Result<String, String> {
         Some(JsonValue::Array(a)) => a,
         _ => return Err("missing messages[]".to_string()),
     };
-    let max_tokens = json_usize(&root, "max_tokens", 256).clamp(1, 1024);
+    let max_tokens = json_usize(&root, "max_completion_tokens", json_usize(&root, "max_tokens", 256)).clamp(1, 1024);
+    if matches!(root.get("stream"), Some(JsonValue::Other(v)) if v == "true") {
+        return Err("streaming/SSE is not supported by this local server".to_string());
+    }
     let temperature = json_f32(&root, "temperature", 0.6).clamp(0.05, 2.0);
     let mut prompt = String::from(local_tools_system_prompt());
     for msg in messages {
@@ -2820,7 +2823,8 @@ fn api_chat(model: &mut Model, body: &str) -> Result<String, String> {
     let (answer, _tool_was_used) = infer_with_local_tools(model, &prompt, max_tokens, temperature);
     let completion_tokens = encode(&answer).len();
     let created = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-    let id = format!("chatcmpl-vert-{}", created);
+    let nonce = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let id = format!("chatcmpl-vert-{}", nonce);
     Ok(format!(
         "{{\"id\":\"{}\",\"object\":\"chat.completion\",\"created\":{},\"model\":\"Vertyshka_AI-1.0.1\",\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":\"{}\"}},\"finish_reason\":\"stop\"}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{}}}}}",
         id, created, json_escape(&answer), prompt_tokens, completion_tokens, prompt_tokens + completion_tokens
