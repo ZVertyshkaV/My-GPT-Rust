@@ -143,6 +143,7 @@ namespace GPTDesktop
 
             AddSection(actions, "ОБУЧЕНИЕ");
             AddAction(actions, "▶  Обучить · 500 шагов", delegate { SendCommand("обучи 500"); }, Accent);
+            AddAction(actions, "Диалоговое SFT · 1000", delegate { SendCommand("sft"); }, PanelAlt);
             AddAction(actions, "↻  Продолжить · 200", delegate { SendCommand("/переучи 200"); }, PanelAlt);
             AddAction(actions, "■  Остановить обучение", delegate { SendCommand("стоп"); }, PanelAlt);
 
@@ -500,7 +501,7 @@ namespace GPTDesktop
                 lower.StartsWith("/переучи") || lower.StartsWith("переучи") ||
                 lower.StartsWith("сгенерируй") || lower.StartsWith("generate") ||
                 lower.StartsWith("запомни ") || lower.StartsWith("не так ") ||
-                lower == "тест" || lower.StartsWith("тест ") ||
+                lower == "тест" || lower.StartsWith("тест ") || lower == "sft" || lower.StartsWith("sft ") || lower == "/sft" || lower.StartsWith("/sft ") ||
                 lower.StartsWith("экспорт") || lower == "статистика" ||
                 lower == "/статистика" || lower == "сохранить" ||
                 lower == "/сохранить" || lower == "save" ||
