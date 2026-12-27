@@ -2750,7 +2750,7 @@ fn t_workspace_path_guard() -> bool {
     let linked = root.join("linked.txt");
     let hardlink = fs::write(&original, b"private").and_then(|_| fs::hard_link(&original, &linked));
     let hardlink_blocked = match hardlink {
-        Ok(()) => fs::metadata(&linked).map(|meta| !workspace_file_has_single_link(&linked)).unwrap_or(false),
+        Ok(()) => !workspace_file_has_single_link(&linked),
         Err(_) => false,
     };
 
@@ -3091,7 +3091,7 @@ fn execute_local_tool(name: &str, args: &HashMap<String, JsonValue>) -> Result<S
             let file = File::open(&canonical).map_err(|e| e.to_string())?;
             let meta = file.metadata().map_err(|e| e.to_string())?;
             if !meta.is_file() || meta.len() > 65536 { return Err("file must be a regular file no larger than 64 KiB".to_string()); }
-            if !workspace_file_has_single_link(&meta) { return Err("multiply-linked files are blocked by workspace isolation".to_string()); }
+            if !workspace_file_has_single_link(&canonical) { return Err("multiply-linked files are blocked by workspace isolation".to_string()); }
             let mut content = String::new();
             file.take(65537).read_to_string(&mut content).map_err(|e| format!("file is not UTF-8 text: {}", e))?;
             if content.len() > 65536 { return Err("file grew beyond the 64 KiB read limit".to_string()); }
@@ -3111,7 +3111,7 @@ fn execute_local_tool(name: &str, args: &HashMap<String, JsonValue>) -> Result<S
                     let canonical = fs::canonicalize(&path).map_err(|e| e.to_string())?;
                     if !canonical.starts_with(&root) { return Err("path escapes workspace".to_string()); }
                     if !meta.is_file() { return Err("only regular workspace files can be overwritten".to_string()); }
-                    if !workspace_file_has_single_link(&meta) {
+                    if !workspace_file_has_single_link(&path) {
                         return Err("multiply-linked files are blocked by workspace isolation".to_string());
                     }
                     true
@@ -3141,8 +3141,7 @@ fn execute_local_tool(name: &str, args: &HashMap<String, JsonValue>) -> Result<S
             let path = root.join(&name);
             let canonical = fs::canonicalize(&path).map_err(|e| e.to_string())?;
             if !canonical.starts_with(&root) || !canonical.is_file() { return Err("file is not a workspace file".to_string()); }
-            let meta = fs::metadata(&canonical).map_err(|e| e.to_string())?;
-            if !workspace_file_has_single_link(&meta) { return Err("multiply-linked files are blocked by workspace isolation".to_string()); }
+            if !workspace_file_has_single_link(&canonical) { return Err("multiply-linked files are blocked by workspace isolation".to_string()); }
             if cfg!(windows) {
                 std::process::Command::new("notepad.exe").arg(&canonical).spawn()
                     .map_err(|e| e.to_string())?;
