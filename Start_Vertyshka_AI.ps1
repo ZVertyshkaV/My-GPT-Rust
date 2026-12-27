@@ -34,18 +34,19 @@ if (Test-Path -LiteralPath $cudaRoot) {
             $cudaBins.Add((Join-Path $_.FullName 'bin\x64'))
         }
 }
+$cudaFoundBin = $null
 foreach ($candidate in ($cudaBins | Select-Object -Unique)) {
     foreach ($pair in $cudaPairs) {
         if ((Test-Path -LiteralPath (Join-Path $candidate $pair.Runtime)) -and
             (Test-Path -LiteralPath (Join-Path $candidate $pair.Blas))) {
-            $env:PATH = "$candidate;$env:PATH"
+            $cudaFoundBin = $candidate
             break
         }
     }
-    if ($cudaPairs | Where-Object {
-        (Test-Path -LiteralPath (Join-Path $candidate $_.Runtime)) -and
-        (Test-Path -LiteralPath (Join-Path $candidate $_.Blas))
-    } | Select-Object -First 1) { break }
+    if ($cudaFoundBin) { break }
+}
+if ($cudaFoundBin) {
+    $env:PATH = "$cudaFoundBin;$env:PATH"
 }
 $cudaReady = $false
 foreach ($candidate in ($env:PATH -split ';')) {
