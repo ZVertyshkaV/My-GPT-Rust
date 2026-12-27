@@ -52,6 +52,7 @@ const NORM_EPS: f32 = 1e-5;
 const MAX_STEPS: usize = 50000;
 // Позволяет остановить обучение командой «стоп» или «выход» из другого потока ввода.
 static STOP_TRAINING: AtomicBool = AtomicBool::new(false);
+static STOP_API: AtomicBool = AtomicBool::new(false);
 const BRAIN: &str = if POCKET { "brain_v6.bin" } else { "brain_v6_full.bin" };
 const MEMORY: &str = "memory.txt";
 const MERGES_FILE: &str = "vocab_v5.txt";
@@ -2956,7 +2957,7 @@ fn api_server(model: &mut Model, port: u16) {
         let mut stream = match listener.accept() {
             Ok((s, _)) => s,
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                if STOP_TRAINING.load(Ordering::Relaxed) {
+                if STOP_API.load(Ordering::Relaxed) {
                     println!("API server stopped by local exit command.");
                     break;
                 }
@@ -3111,6 +3112,9 @@ fn main() {
                     if lower == "стоп" || lower == "stop" || lower == "выход" || lower == "exit" || lower == "/exit" || lower == "/quit" {
                         STOP_TRAINING.store(true, Ordering::Relaxed);
                     }
+                    if lower == "выход" || lower == "exit" || lower == "/exit" || lower == "/quit" {
+                        STOP_API.store(true, Ordering::Relaxed);
+                    }
                     if tx.send(command).is_err() { break; }
                 }
                 Err(_) => break,
@@ -3133,7 +3137,7 @@ fn main() {
         let cmd_lower = cmd.to_lowercase();
         match cmd_lower.as_str() {
             "api" | "/api" => {
-                STOP_TRAINING.store(false, Ordering::Relaxed);
+                STOP_API.store(false, Ordering::Relaxed);
                 let port = if arg.is_empty() { 8000 } else { arg.parse::<u16>().unwrap_or(8000) };
                 api_server(&mut model, port);
             }
