@@ -2983,6 +2983,28 @@ fn workspace_name(args: &HashMap<String, JsonValue>) -> Result<String, String> {
     Ok(name.to_string())
 }
 #[cfg(windows)]
+#[cfg(windows)]
+#[link(name = "kernel32")]
+extern "system" {
+    fn MoveFileExW(existing: *const u16, new_name: *const u16, flags: u32) -> i32;
+}
+
+fn replace_workspace_file(temporary: &std::path::Path, target: &std::path::Path) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        let from: Vec<u16> = temporary.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+        let to: Vec<u16> = target.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+        // MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH. Both paths are inside workspace.
+        let ok = unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0x1 | 0x8) };
+        if ok == 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
+    }
+    #[cfg(not(windows))]
+    {
+        fs::rename(temporary, target)
+    }
+}
+
 fn workspace_file_has_single_link(meta: &fs::Metadata) -> bool {
     use std::os::windows::fs::MetadataExt;
     meta.number_of_links() <= 1
@@ -3061,8 +3083,8 @@ fn execute_local_tool(name: &str, args: &HashMap<String, JsonValue>) -> Result<S
                 let mut file = OpenOptions::new().write(true).create_new(true).open(&temporary)?;
                 file.write_all(content.as_bytes())?;
                 file.sync_all()?;
-                if existing { fs::remove_file(&path)?; }
-                fs::rename(&temporary, &path)?;
+                let _ = existing; // The replacement helper safely replaces a regular file or creates a new one.
+                replace_workspace_file(&temporary, &path)?;
                 Ok(())
             })();
             if let Err(e) = write_result {
