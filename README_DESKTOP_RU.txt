@@ -61,7 +61,11 @@ Toolkit с cuBLAS, доступный через CUDA_PATH или PATH.
 
 SFT и чат
 ---------
-Создай sft.jsonl: одна строка на диалог, например:
+Скопируй пример и расширь его своими качественными диалогами:
+
+    Copy-Item .\\sft.example.jsonl .\\sft.jsonl
+
+Создай/проверь формат sft.jsonl: одна строка на диалог, например:
 
     {"messages":[{"role":"user","content":"Что такое Rust?"},{"role":"assistant","content":"Rust — системный язык программирования."}]}
 
