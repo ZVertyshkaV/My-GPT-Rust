@@ -17,6 +17,17 @@ jobs:
         run: rustc -O --edition 2021 gpt_v3_cuda.rs -o gpt
       - name: Compile Linux CUDA backend (dynamic loader; no GPU required)
         run: rustc -O --edition 2021 --cfg cuda --cfg full gpt_v3_cuda.rs -o gpt_cuda
+      - name: Validate Colab notebook JSON and Python syntax
+        run: |
+          python - <<'PY'
+          import ast, json
+          from pathlib import Path
+          notebook = json.loads(Path("Vertyshka_AI_Colab.ipynb").read_text(encoding="utf-8"))
+          cells = [c for c in notebook["cells"] if c.get("cell_type") == "code"]
+          for index, cell in enumerate(cells, 1):
+              ast.parse("".join(cell.get("source", [])), filename=f"notebook-cell-{index}.py")
+          print(f"Validated {len(cells)} Python code cell(s)")
+          PY
       - name: Run unit tests
         run: |
           rustc -O --edition 2021 --test gpt_v3_cuda.rs -o gpt_tests
