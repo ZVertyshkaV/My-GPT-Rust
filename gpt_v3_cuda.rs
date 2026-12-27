@@ -2806,7 +2806,7 @@ fn main() {
             "чат" | "chat" => {
                 if arg.is_empty() { println!("Напиши текст после команды: чат <сообщение>"); continue; }
                 last_prompt = arg.to_string();
-                let prompt = format!("### user:\\n{}\\n### assistant:\\n", arg);
+                let prompt = format!("### user:\n{}\n### assistant:\n", arg);
                 let out = model.generate(&encode(&prompt), 200, 0.6, 40);
                 println!("{}", decode(&out));
             }
