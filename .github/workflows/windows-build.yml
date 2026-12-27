@@ -56,8 +56,8 @@ jobs:
               }
 
               $candidates = @(
-                  (Join-Path $env:WINDIR 'Microsoft.NET\\Framework64\\v4.0.30319\\csc.exe'),
-                  (Join-Path $env:WINDIR 'Microsoft.NET\\Framework\\v4.0.30319\\csc.exe')
+                  (Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'),
+                  (Join-Path $env:WINDIR 'Microsoft.NET\Framework\v4.0.30319\csc.exe')
               )
               $csc = $candidates | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
               if (-not $csc) {
@@ -75,7 +75,7 @@ jobs:
               if (-not $csc) { throw 'C# compiler csc.exe was not found on windows-latest.' }
 
               $guiPath = Join-Path $package 'Vertyshka_AI.exe'
-              & $csc /nologo /target:winexe /platform:x64 "/out:$guiPath" "/resource:$enginePath,VertyshkaEngine" /reference:System.dll /reference:System.Core.dll /reference:System.Drawing.dll /reference:System.Windows.Forms.dll .\\GPT_Desktop.cs
+              & $csc /nologo /target:winexe /platform:x64 "/out:$guiPath" "/resource:$enginePath,VertyshkaEngine" /reference:System.dll /reference:System.Core.dll /reference:System.Drawing.dll /reference:System.Windows.Forms.dll .\GPT_Desktop.cs
               if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $guiPath)) {
                   throw "$mode Vertyshka_AI.exe build with embedded engine failed."
               }
