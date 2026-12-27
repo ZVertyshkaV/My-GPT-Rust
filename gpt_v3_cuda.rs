@@ -2960,10 +2960,14 @@ fn execute_local_tool(name: &str, args: &HashMap<String, JsonValue>) -> Result<S
             let path = root.join(name);
             let canonical = fs::canonicalize(&path).map_err(|e| e.to_string())?;
             if !canonical.starts_with(&root) { return Err("path escapes workspace".to_string()); }
-            let meta = fs::metadata(&canonical).map_err(|e| e.to_string())?;
+            let file = File::open(&canonical).map_err(|e| e.to_string())?;
+            let meta = file.metadata().map_err(|e| e.to_string())?;
             if !meta.is_file() || meta.len() > 65536 { return Err("file must be a regular file no larger than 64 KiB".to_string()); }
             if !workspace_file_has_single_link(&meta) { return Err("multiply-linked files are blocked by workspace isolation".to_string()); }
-            fs::read_to_string(canonical).map_err(|e| format!("file is not UTF-8 text: {}", e))
+            let mut content = String::new();
+            file.take(65537).read_to_string(&mut content).map_err(|e| format!("file is not UTF-8 text: {}", e))?;
+            if content.len() > 65536 { return Err("file grew beyond the 64 KiB read limit".to_string()); }
+            Ok(content)
         }
         "write_workspace_file" => {
             let name = workspace_name(args)?;
