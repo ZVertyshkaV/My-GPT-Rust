@@ -32,3 +32,6 @@ memory.txt
 brain.old*
 
 .vertyshka-build-mode
+
+sft.jsonl
+workspace/
