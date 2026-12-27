@@ -4324,6 +4324,38 @@ fn cuda_kernel_self_test() -> Result<(), String> {
     cuda_check_close("RMSNorm dGamma", &grad, &ref_grad, 5e-5)?;
     cuda_check_close("RMSNorm dX", &dx, &ref_dx, 5e-5)?;
 
+    // Fused linear backward must use the persistent VRAM weight cache for both dW and dX.
+    let (inp, out_dim, batch) = (96usize, 256usize, 128usize);
+    let weight_len = inp * out_dim;
+    let mut model_weights = zeros(TOTAL);
+    for i in 0..weight_len {
+        model_weights[i] = ((i * 19 % 101) as f32 * 0.0007) - 0.035;
+    }
+    if !gpu::sync_weights(&model_weights) {
+        return Err("не удалось загрузить тестовые веса в VRAM".to_string());
+    }
+    let test_w = &model_weights[..weight_len];
+    let x_lin: Vec<f32> = (0..batch*inp).map(|i| ((i*7%83) as f32*0.013).sin()).collect();
+    let dy_lin: Vec<f32> = (0..batch*out_dim).map(|i| ((i*11%97) as f32*0.009).cos()).collect();
+    let mut gw_lin = zeros(weight_len);
+    let mut dx_lin = zeros(batch*inp);
+    let mut ref_gw_lin = zeros(weight_len);
+    let mut ref_dx_lin = zeros(batch*inp);
+    for row in 0..batch {
+        for j in 0..out_dim {
+            let g = dy_lin[row*out_dim+j];
+            for d in 0..inp {
+                ref_gw_lin[j*inp+d] += g * x_lin[row*inp+d];
+                ref_dx_lin[row*inp+d] += g * test_w[j*inp+d];
+            }
+        }
+    }
+    if !gpu::linear_back(test_w, &mut gw_lin, &x_lin, &dy_lin, &mut dx_lin, inp, out_dim) {
+        return Err("CUDA fused linear backward не запустился через VRAM cache".to_string());
+    }
+    cuda_check_close("fused linear dW", &gw_lin, &ref_gw_lin, 2e-3)?;
+    cuda_check_close("fused linear dX", &dx_lin, &ref_dx_lin, 2e-3)?;
+
     // RoPE, including the interleaved cosine/sine table ABI.
     let (rope_tokens, rope_heads) = (7usize, 3usize);
     let rope_tab = rope_table(rope_tokens);
