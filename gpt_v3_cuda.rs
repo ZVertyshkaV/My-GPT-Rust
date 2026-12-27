@@ -2638,6 +2638,37 @@ fn t_sft_loader_role_mask() -> bool {
     user_masked_out && assistant_masked_in && tool_masked_out
 }
 
+fn t_sft_validation_split() -> bool {
+    let nonce = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let path = std::env::temp_dir().join(format!("vertyshka-sft-split-{}-{}.jsonl", std::process::id(), nonce));
+    let mut lines = Vec::new();
+    for i in 0..5 {
+        lines.push(format!(
+            r#"{{"messages":[{{"role":"user","content":"SFTSPLITUSER{}"}},{{"role":"assistant","content":"SFTSPLITANSWER{}"}}]}}"#,
+            i, i
+        ));
+    }
+    if fs::write(&path, lines.join("\n")).is_err() { return false; }
+    let loaded = load_sft_data(path.to_string_lossy().as_ref());
+    let _ = fs::remove_file(&path);
+    let Some(data) = loaded else { return false; };
+    if data.val.len() != 1 || data.val_masks.len() != 1 || data.val_masks[0].is_none() { return false; }
+    let train_tokens = &data.train[0];
+    let val_tokens = &data.val[0].1;
+    let train_has = |text: &str| -> bool {
+        let ids: Vec<u16> = encode(text).into_iter().map(|id| id as u16).collect();
+        !ids.is_empty() && train_tokens.windows(ids.len()).any(|w| w == ids.as_slice())
+    };
+    let val_has = |text: &str| -> bool {
+        let ids: Vec<u16> = encode(text).into_iter().map(|id| id as u16).collect();
+        !ids.is_empty() && val_tokens.windows(ids.len()).any(|w| w == ids.as_slice())
+    };
+    !train_has("SFTSPLITANSWER4")
+        && train_has("SFTSPLITANSWER0")
+        && val_has("SFTSPLITANSWER4")
+        && val_has("SFTSPLITUSER4")
+}
+
 fn t_sft_json_parser() -> bool {
     let parsed = JsonParser::new(r#"{"messages":[{"role":"user","content":"Привет \"мир\""},{"role":"assistant","content":"Ответ \\ ok"}]}"#).parse();
     match parsed {
@@ -2719,12 +2750,13 @@ fn t_model() -> bool {
 }
 
 fn self_test() -> bool {
-    let tests: [(&str, fn() -> bool); 14] = [
+    let tests: [(&str, fn() -> bool); 15] = [
         ("tokenizer", t_tokenizer), ("generation tokens", t_generation_tokens),
         ("parameter count", t_parameter_count), ("morph", t_morph),
         ("rmsnorm", t_rmsnorm), ("rope", t_rope), ("softmax", t_softmax),
         ("adam", t_adam), ("assistant loss mask", t_masked_loss), ("SFT JSONL parser", t_sft_json_parser),
         ("SFT role mask loader", t_sft_loader_role_mask),
+        ("SFT train/validation split", t_sft_validation_split),
         ("workspace path guard", t_workspace_path_guard),
         ("KV cache equivalence", t_kv_cache_equivalence),
         ("attention forward+backward", t_attention),
@@ -2752,6 +2784,7 @@ mod tests {
     #[test] fn assistant_loss_mask() { assert!(t_masked_loss()); }
     #[test] fn sft_jsonl_parser() { assert!(t_sft_json_parser()); }
     #[test] fn sft_loader_role_mask() { assert!(t_sft_loader_role_mask()); }
+    #[test] fn sft_validation_split() { assert!(t_sft_validation_split()); }
     #[test] fn workspace_path_guard() { assert!(t_workspace_path_guard()); }
     #[test] fn kv_cache_equivalence() { assert!(t_kv_cache_equivalence()); }
     #[test] fn attention() { assert!(t_attention()); }
