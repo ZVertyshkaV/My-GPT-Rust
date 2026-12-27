@@ -18,6 +18,24 @@ jobs:
       - name: Install stable Rust
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Compile and run POCKET CPU tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          rustc -O --edition 2021 --test .\gpt_v3_cuda.rs -o .\gpt_tests_pocket.exe
+          if ($LASTEXITCODE -ne 0) { throw 'POCKET test compilation failed.' }
+          .\gpt_tests_pocket.exe
+          if ($LASTEXITCODE -ne 0) { throw 'POCKET CPU tests failed.' }
+
+      - name: Compile and run FULL CPU tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          rustc -O --edition 2021 --cfg full --test .\gpt_v3_cuda.rs -o .\gpt_tests_full.exe
+          if ($LASTEXITCODE -ne 0) { throw 'FULL test compilation failed.' }
+          .\gpt_tests_full.exe
+          if ($LASTEXITCODE -ne 0) { throw 'FULL CPU tests failed.' }
+
       - name: Build CUDA-enabled Rust engine and Windows GUI
         shell: pwsh
         run: |
