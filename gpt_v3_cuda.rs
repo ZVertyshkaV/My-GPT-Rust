@@ -2982,22 +2982,22 @@ fn workspace_name(args: &HashMap<String, JsonValue>) -> Result<String, String> {
     }
     Ok(name.to_string())
 }
+#[cfg(windows)]
 fn workspace_file_has_single_link(meta: &fs::Metadata) -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        return meta.number_of_links() <= 1;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        return meta.nlink() <= 1;
-    }
-    #[cfg(not(any(windows, unix)))]
-    {
-        let _ = meta;
-        true
-    }
+    use std::os::windows::fs::MetadataExt;
+    meta.number_of_links() <= 1
+}
+
+#[cfg(unix)]
+fn workspace_file_has_single_link(meta: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    meta.nlink() <= 1
+}
+
+#[cfg(not(any(windows, unix)))]
+fn workspace_file_has_single_link(meta: &fs::Metadata) -> bool {
+    let _ = meta;
+    true
 }
 
 fn execute_local_tool(name: &str, args: &HashMap<String, JsonValue>) -> Result<String, String> {
