@@ -106,14 +106,14 @@ CUDA-сборка должна завершиться ошибкой, если N
 
 ## Диалоговое обучение SFT
 
-Rust-движок принимает JSONL-файл `sft.jsonl`: одна строка — один объект с массивом `messages`. Поддерживаются строковые `content` и роли `system`, `developer`, `user`, `assistant`.
+Rust-движок принимает JSONL-файл `sft.jsonl`: одна строка — один объект с массивом `messages`. Поддерживаются строковые `content` и роли `system`, `developer`, `user`, `assistant`, `tool`.
 
 Пример:
 ```json
 {"messages":[{"role":"system","content":"Ты отвечаешь по-русски."},{"role":"user","content":"Что такое Rust?"},{"role":"assistant","content":"Rust — системный язык программирования."}]}
 ```
 
-Команда `sft [jsonl] [шагов]` запускает отдельный SFT-проход на текущем Rust checkpoint. Например, `sft sft.jsonl 1000`. Assistant-content и завершающий EOS получают mask=1; роли, user/system/developer content получают mask=0. Cross-entropy и MTP loss нормализуются по активным assistant target-токенам. User/system текст остаётся в контексте attention, но его target-позиции не входят в loss. Для генерации через шаблон ролей используй `чат <сообщение>`; обычная `сгенерируй` оставлена для raw completion.
+Команда `sft [jsonl] [шагов]` запускает отдельный SFT-проход на текущем Rust checkpoint. Например, `sft sft.jsonl 1000`. Assistant-content и завершающий EOS получают mask=1; маркеры ролей, user/system/developer/tool content получают mask=0. Cross-entropy и MTP loss нормализуются по активным assistant target-токенам. User/system текст остаётся в контексте attention, но его target-позиции не входят в loss. Для генерации через шаблон ролей используй `чат <сообщение>`; обычная `сгенерируй` оставлена для raw completion.
 
 SFT не заменяет pretraining: сначала нужны хорошие русские/кодовые веса, затем качественные пары диалогов. Небольшой или шумный JSONL не превращает случайные веса в сильного ассистента. Сначала проверь формат и выполни короткий пробный проход. Файл `sft.jsonl` исключён из Git.
 
