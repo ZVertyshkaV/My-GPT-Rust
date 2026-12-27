@@ -1465,7 +1465,7 @@ impl Model {
             for _micro in 0..ACCUM_STEPS {
                 for w in workers.iter_mut() {
                     let slot = turn % MEMORY_EVERY;
-                    let src = if data.len() > 2 && slot == MEMORY_EVERY - 1 {
+                    let src = if set.sft { 0 } else if data.len() > 2 && slot == MEMORY_EVERY - 1 {
                         2
                     } else if slot >= MEMORY_EVERY * 3 / 4 {
                         0
@@ -1475,7 +1475,7 @@ impl Model {
                     turn += 1;
                     let d = &data[src];
                     if let Some(mask) = set.train_masks.get(src).and_then(|m| m.as_deref()) {
-                        let supervised: Vec<usize> = mask.iter().enumerate().filter_map(|(i, &v)| if i > 0 && v != 0 { Some(i - 1) } else { None }).collect();
+                        let supervised = &set.sft_positions;
                         if supervised.is_empty() { eprintln!("SFT: в датасете нет assistant target tokens"); return; }
                         let anchor = supervised[(self.rng.next() as usize) % supervised.len()];
                         let max_start = d.len() - BLOCK - 1;
@@ -1800,6 +1800,7 @@ fn repeat_to_window(mut v: Vec<u16>) -> Vec<u16> {
 struct Data {
     train: Vec<Vec<u16>>,
     train_masks: Vec<Option<Vec<u8>>>, // Some(mask): 1 только на target-токенах assistant
+    sft_positions: Vec<usize>,
     val: Vec<(String, Vec<u16>)>,
     sft: bool,
 }
@@ -1851,7 +1852,7 @@ fn load_data(rust_file: Option<&str>) -> Option<Data> {
         }
     }
     let train_masks = vec![None; train.len()];
-    Some(Data { train, train_masks, val, sft: false })
+    Some(Data { train, train_masks, sft_positions: Vec::new(), val, sft: false })
 }
 
 /// Окно: вход d[start..start+BLOCK], цель сдвинута на 1
