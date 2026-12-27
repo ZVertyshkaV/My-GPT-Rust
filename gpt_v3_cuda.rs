@@ -2495,6 +2495,19 @@ fn t_sft_json_parser() -> bool {
     }
 }
 
+fn t_workspace_path_guard() -> bool {
+    let mut args = HashMap::new();
+    args.insert("name".to_string(), JsonValue::String("notes.txt".to_string()));
+    let valid = workspace_name(&args).is_ok();
+    args.insert("name".to_string(), JsonValue::String("../outside.txt".to_string()));
+    let parent = workspace_name(&args).is_err();
+    args.insert("name".to_string(), JsonValue::String("sub\\outside.txt".to_string()));
+    let backslash = workspace_name(&args).is_err();
+    args.insert("name".to_string(), JsonValue::String("C:outside.txt".to_string()));
+    let drive = workspace_name(&args).is_err();
+    valid && parent && backslash && drive
+}
+
 fn t_parameter_count() -> bool {
     if POCKET {
         TOTAL == 49_163_136
@@ -2552,11 +2565,12 @@ fn t_model() -> bool {
 }
 
 fn self_test() -> bool {
-    let tests: [(&str, fn() -> bool); 11] = [
+    let tests: [(&str, fn() -> bool); 12] = [
         ("tokenizer", t_tokenizer), ("generation tokens", t_generation_tokens),
         ("parameter count", t_parameter_count), ("morph", t_morph),
         ("rmsnorm", t_rmsnorm), ("rope", t_rope), ("softmax", t_softmax),
         ("adam", t_adam), ("assistant loss mask", t_masked_loss), ("SFT JSONL parser", t_sft_json_parser),
+        ("workspace path guard", t_workspace_path_guard),
         ("attention forward+backward", t_attention),
     ];
     let mut all = true;
@@ -2581,6 +2595,7 @@ mod tests {
     #[test] fn adam_step() { assert!(t_adam()); }
     #[test] fn assistant_loss_mask() { assert!(t_masked_loss()); }
     #[test] fn sft_jsonl_parser() { assert!(t_sft_json_parser()); }
+    #[test] fn workspace_path_guard() { assert!(t_workspace_path_guard()); }
     #[test] fn attention() { assert!(t_attention()); }
     #[cfg(cuda)]
     #[test]
