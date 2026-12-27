@@ -1541,9 +1541,13 @@ impl Model {
             let mask = masks.get(index).and_then(|m| m.as_deref());
             let max_start = d.len() - BLOCK - 1;
             let mut sum = 0.0f32;
+            let mut used_windows = 0usize;
             for k in 0..8 {
                 let start = k * max_start / 7;
                 fill_window_masked(w, d, mask, start);
+                if mask.is_some() && !w.mask[..BLOCK].iter().any(|&m| m > 0.0) {
+                    continue;
+                }
                 forward(&self.p, w);
                 let loss = cross_entropy_masked(
                     &w.logits[..BLOCK * VOCAB],
@@ -1557,8 +1561,13 @@ impl Model {
                     return None;
                 }
                 sum += loss;
+                used_windows += 1;
             }
-            let domain_loss = sum / 8.0;
+            if used_windows == 0 {
+                eprintln!("validation {} пропущена: окна не содержат assistant target tokens", name);
+                continue;
+            }
+            let domain_loss = sum / used_windows as f32;
             eprintln!("проверка на незнакомом тексте ({}): loss {:.4}", name, domain_loss);
             total += domain_loss;
             domains += 1;
@@ -1649,7 +1658,8 @@ impl Model {
             let tokens_per_second = (BATCH * ACCUM_STEPS * BLOCK) as f32 / step_seconds;
             eprintln!("step {}/{} (global {}) loss {:.4} grad_norm {:.3e}  {:.1} с/шаг  {:.0} токенов/с  GPU GEMM={}",
                 step, steps, self.t, loss, grad_norm, step_seconds, tokens_per_second, gpu::gemm_count());
-            if if set.sft { step % 200 == 0 } else { self.t % 200 == 0 } {
+            let validation_due = if set.sft { step % 200 == 0 } else { self.t % 200 == 0 };
+            if validation_due {
                 let val_loss = if set.val.is_empty() { None } else { self.validate(&mut workers[0], &set.val, &set.val_masks) };
                 if let Some(current) = val_loss {
                     if best_val.map_or(true, |best| current < best - EARLY_STOP_MIN_DELTA) {
