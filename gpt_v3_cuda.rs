@@ -1305,9 +1305,23 @@ fn forward(p: &[f32], w: &mut Work) {
         let l = pass % N_LAYER;
         let o = layout(l);
         rmsnorm(&p[o.norm1..o.norm1 + D], &w.x[..n], &mut c.hat1, &mut c.rstd1, &mut c.n1);
-        linear(&p[o.wq..o.wq + D * D], &c.n1[..n], &mut c.qr[..n], D, D);
-        linear(&p[o.wk..o.wk + KV * D], &c.n1[..n], &mut c.kr[..t * KV], D, KV);
-        linear(&p[o.wv..o.wv + KV * D], &c.n1[..n], &mut c.v[..t * KV], D, KV);
+        // Q/K/V weights are adjacent in memory. Fuse them into one larger GEMM
+        // to avoid three independent host<->device round trips and stream syncs.
+        // The unified final layer stores K=V once, so compute it once and copy it.
+        let qkv_out = if is_unified(l) { D + KV } else { D + 2 * KV };
+        linear(&p[o.wq..o.wq + qkv_out * D], &c.n1[..n],
+            &mut c.gate[..t * qkv_out], D, qkv_out);
+        for i in 0..t {
+            let row = &c.gate[i * qkv_out..(i + 1) * qkv_out];
+            c.qr[i * D..(i + 1) * D].copy_from_slice(&row[..D]);
+            let key = &row[D..D + KV];
+            c.kr[i * KV..(i + 1) * KV].copy_from_slice(key);
+            if is_unified(l) {
+                c.v[i * KV..(i + 1) * KV].copy_from_slice(key);
+            } else {
+                c.v[i * KV..(i + 1) * KV].copy_from_slice(&row[D + KV..D + 2 * KV]);
+            }
+        }
         // QK-Norm по каждой голове, затем RoPE
         rmsnorm(&p[o.qn..o.qn + HD], &c.qr[..n], &mut c.qhat, &mut c.qstd, &mut c.q);
         rmsnorm(&p[o.kn..o.kn + HD], &c.kr[..t * KV], &mut c.khat, &mut c.kstd, &mut c.k);
@@ -1332,8 +1346,14 @@ fn forward(p: &[f32], w: &mut Work) {
 
         // Clamped SwiGLU
         rmsnorm(&p[o.norm2..o.norm2 + D], &w.x[..n], &mut c.hat2, &mut c.rstd2, &mut c.n2);
-        linear(&p[o.gate..o.gate + F * D], &c.n2[..n], &mut c.gate[..t * F], D, F);
-        linear(&p[o.up..o.up + F * D], &c.n2[..n], &mut c.up[..t * F], D, F);
+        // gate and up projections are adjacent; fuse into one 2F-wide GEMM.
+        linear(&p[o.gate..o.gate + 2 * F * D], &c.n2[..n],
+            &mut w.logits[..t * 2 * F], D, 2 * F);
+        for i in 0..t {
+            let row = &w.logits[i * 2 * F..(i + 1) * 2 * F];
+            c.gate[i * F..(i + 1) * F].copy_from_slice(&row[..F]);
+            c.up[i * F..(i + 1) * F].copy_from_slice(&row[F..]);
+        }
         for i in 0..t * F {
             let g = c.gate[i].clamp(-CLAMP, CLAMP);
             c.act[i] = g * sigmoid(g) * c.up[i].clamp(-CLAMP, CLAMP);
@@ -1435,8 +1455,14 @@ fn backprop(p: &[f32], w: &mut Work) {
             w.dgate[i] = if raw.abs() < CLAMP { w.dact[i] * u * s * (1.0 + x * (1.0 - s)) } else { 0.0 };
         }
         w.dy[..n].fill(0.0);
-        linear_back(&p[o.gate..o.gate + F * D], &mut g[o.gate..o.gate + F * D], &c.n2[..n], &w.dgate[..t * F], &mut w.dy[..n], D, F);
-        linear_back(&p[o.up..o.up + F * D], &mut g[o.up..o.up + F * D], &c.n2[..n], &w.dup[..t * F], &mut w.dy[..n], D, F);
+        // Pack dGate/dUp and backpropagate both adjacent matrices in one fused call.
+        for i in 0..t {
+            let row = &mut w.logits[i * 2 * F..(i + 1) * 2 * F];
+            row[..F].copy_from_slice(&w.dgate[i * F..(i + 1) * F]);
+            row[F..].copy_from_slice(&w.dup[i * F..(i + 1) * F]);
+        }
+        linear_back(&p[o.gate..o.gate + 2 * F * D], &mut g[o.gate..o.gate + 2 * F * D],
+            &c.n2[..n], &w.logits[..t * 2 * F], &mut w.dy[..n], D, 2 * F);
         rmsnorm_back(&p[o.norm2..o.norm2 + D], &mut g[o.norm2..o.norm2 + D], &c.hat2[..n], &c.rstd2, &w.dy[..n], &mut w.dx[..n]);
 
         // градиент по выходу attention: от residual stream и от следующего слоя
@@ -1466,10 +1492,23 @@ fn backprop(p: &[f32], w: &mut Work) {
         w.dkr[..t * KV].fill(0.0);
         rmsnorm_back(&p[o.qn..o.qn + HD], &mut g[o.qn..o.qn + HD], &c.qhat[..n], &c.qstd, &w.dq[..n], &mut w.dqr[..n]);
         rmsnorm_back(&p[o.kn..o.kn + HD], &mut g[o.kn..o.kn + HD], &c.khat[..t * KV], &c.kstd, &w.dk[..t * KV], &mut w.dkr[..t * KV]);
-        linear_back(&p[o.wq..o.wq + D * D], &mut g[o.wq..o.wq + D * D], &c.n1[..n], &w.dqr[..n], &mut w.dy[..n], D, D);
-        // при Unified K=V оба градиента складываются в одну матрицу
-        linear_back(&p[o.wk..o.wk + KV * D], &mut g[o.wk..o.wk + KV * D], &c.n1[..n], &w.dkr[..t * KV], &mut w.dy[..n], D, KV);
-        linear_back(&p[o.wv..o.wv + KV * D], &mut g[o.wv..o.wv + KV * D], &c.n1[..n], &w.dv[..t * KV], &mut w.dy[..n], D, KV);
+        // Fuse Q/K/V gradients. In the unified layer K and V share one matrix,
+        // so their input gradients are summed before the single weight-gradient GEMM.
+        let qkv_out = if is_unified(l) { D + KV } else { D + 2 * KV };
+        for i in 0..t {
+            let row = &mut w.logits[i * qkv_out..(i + 1) * qkv_out];
+            row[..D].copy_from_slice(&w.dqr[i * D..(i + 1) * D]);
+            if is_unified(l) {
+                for j in 0..KV {
+                    row[D + j] = w.dkr[i * KV + j] + w.dv[i * KV + j];
+                }
+            } else {
+                row[D..D + KV].copy_from_slice(&w.dkr[i * KV..(i + 1) * KV]);
+                row[D + KV..D + 2 * KV].copy_from_slice(&w.dv[i * KV..(i + 1) * KV]);
+            }
+        }
+        linear_back(&p[o.wq..o.wq + qkv_out * D], &mut g[o.wq..o.wq + qkv_out * D],
+            &c.n1[..n], &w.logits[..t * qkv_out], &mut w.dy[..n], D, qkv_out);
         rmsnorm_back(&p[o.norm1..o.norm1 + D], &mut g[o.norm1..o.norm1 + D], &c.hat1[..n], &c.rstd1, &w.dy[..n], &mut w.dx[..n]);
     }
     for (i, &id) in w.idx.iter().enumerate() {
