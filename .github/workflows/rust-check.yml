@@ -26,7 +26,9 @@ jobs:
           cells = [c for c in notebook["cells"] if c.get("cell_type") == "code"]
           for index, cell in enumerate(cells, 1):
               ast.parse("".join(cell.get("source", [])), filename=f"notebook-cell-{index}.py")
-          print(f"Validated {len(cells)} Python code cell(s)")
+          ast.parse(Path("prepare_data.py").read_text(encoding="utf-8"), filename="prepare_data.py")
+          print(f"Validated {len(cells)} notebook Python code cell(s) and prepare_data.py")
+          python prepare_data.py --help >/dev/null
           PY
       - name: Run unit tests
         run: |
