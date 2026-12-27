@@ -463,6 +463,47 @@ fn axpy(a: f32, x: &[f32], y: &mut [f32]) {
     }
 }
 
+// CPU-side optimizer helpers. Large parameter vectors are split across the
+// CPU cores available to the process; small tensors stay single-threaded.
+const OPTIMIZER_PARALLEL_THRESHOLD: usize = 262_144;
+const OPTIMIZER_MAX_THREADS: usize = 8;
+
+fn optimizer_threads(len: usize) -> usize {
+    if len < OPTIMIZER_PARALLEL_THRESHOLD { return 1; }
+    let available = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+    let useful = (len + OPTIMIZER_PARALLEL_THRESHOLD - 1) / OPTIMIZER_PARALLEL_THRESHOLD;
+    available.min(OPTIMIZER_MAX_THREADS).min(useful).max(1)
+}
+
+fn optimizer_axpy(a: f32, x: &[f32], y: &mut [f32]) {
+    let len = x.len().min(y.len());
+    let workers = optimizer_threads(len);
+    if workers <= 1 {
+        axpy(a, &x[..len], &mut y[..len]);
+        return;
+    }
+    let chunk = (len + workers - 1) / workers;
+    std::thread::scope(|scope| {
+        for (yc, xc) in y[..len].chunks_mut(chunk).zip(x[..len].chunks(chunk)) {
+            scope.spawn(move || {
+                for (dst, src) in yc.iter_mut().zip(xc) { *dst += a * *src; }
+            });
+        }
+    });
+}
+
+fn optimizer_all_finite(values: &[f32]) -> bool {
+    let workers = optimizer_threads(values.len());
+    if workers <= 1 { return values.iter().all(|x| x.is_finite()); }
+    let chunk = (values.len() + workers - 1) / workers;
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = values.chunks(chunk)
+            .map(|part| scope.spawn(move || part.iter().all(|x| x.is_finite())))
+            .collect();
+        handles.into_iter().all(|h| h.join().expect("finite-check worker panicked"))
+    })
+}
+
 /// softmax на месте; максимум вычитается для стабильности
 fn softmax(a: &mut [f32]) {
     let mx = a.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
@@ -1384,30 +1425,85 @@ fn backprop(p: &[f32], w: &mut Work) {
 /// Adam с clipping по глобальной норме. Возвращает исходную норму градиента (до clipping).
 /// Bias correction считается через f64/exp_m1: без u64 -> i32 переполнения в powi(t).
 fn adam(p: &mut [f32], g: &[f32], m: &mut [f32], v: &mut [f32], t: u64, lr: f32) -> f64 {
-    let norm = g.iter().map(|x| (*x as f64) * (*x as f64)).sum::<f64>().sqrt();
+    let workers = optimizer_threads(g.len());
+    let norm_sq = if workers <= 1 {
+        g.iter().map(|x| (*x as f64) * (*x as f64)).sum::<f64>()
+    } else {
+        let chunk = (g.len() + workers - 1) / workers;
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = g.chunks(chunk).map(|part| {
+                scope.spawn(move || part.iter().map(|x| (*x as f64) * (*x as f64)).sum::<f64>())
+            }).collect();
+            handles.into_iter().map(|h| h.join().expect("Adam norm worker panicked")).sum::<f64>()
+        })
+    };
+    let norm = norm_sq.sqrt();
     let clip = if norm > 1.0 { 1.0 / norm } else { 1.0 };
     let step = (t.max(1)) as f64;
     let bc1 = (-(step * (BETA1 as f64).ln()).exp_m1()) as f32;
     let bc2 = (-(step * (BETA2 as f64).ln()).exp_m1()) as f32;
-    for i in 0..p.len() {
-        let gi = (g[i] as f64 * clip) as f32;
-        m[i] = BETA1 * m[i] + (1.0 - BETA1) * gi;
-        v[i] = BETA2 * v[i] + (1.0 - BETA2) * gi * gi;
-        p[i] -= lr * (m[i] / bc1) / ((v[i] / bc2).sqrt() + EPS);
+    if workers <= 1 {
+        for i in 0..p.len() {
+            let gi = (g[i] as f64 * clip) as f32;
+            m[i] = BETA1 * m[i] + (1.0 - BETA1) * gi;
+            v[i] = BETA2 * v[i] + (1.0 - BETA2) * gi * gi;
+            p[i] -= lr * (m[i] / bc1) / ((v[i] / bc2).sqrt() + EPS);
+        }
+    } else {
+        let chunk = (p.len() + workers - 1) / workers;
+        std::thread::scope(|scope| {
+            for (((pc, mc), vc), gc) in p.chunks_mut(chunk)
+                .zip(m.chunks_mut(chunk))
+                .zip(v.chunks_mut(chunk))
+                .zip(g.chunks(chunk)) {
+                scope.spawn(move || {
+                    for i in 0..pc.len() {
+                        let gi = (gc[i] as f64 * clip) as f32;
+                        mc[i] = BETA1 * mc[i] + (1.0 - BETA1) * gi;
+                        vc[i] = BETA2 * vc[i] + (1.0 - BETA2) * gi * gi;
+                        pc[i] -= lr * (mc[i] / bc1) / ((vc[i] / bc2).sqrt() + EPS);
+                    }
+                });
+            }
+        });
     }
     norm
 }
 
 /// Weight decay только для матриц: векторы норм не трогаются
 fn decay(p: &mut [f32], k: f32) {
-    let mut scale = |a: usize, b: usize| p[a..b].iter_mut().for_each(|x| *x *= k);
-    scale(EMB, layout(0).norm1);
+    let mut ranges = Vec::with_capacity(2 + N_LAYER * 2);
+    ranges.push((EMB, layout(0).norm1));
     for l in 0..N_LAYER {
         let o = layout(l);
-        scale(o.wq, o.norm2);
-        scale(o.gate, o.end);
+        ranges.push((o.wq, o.norm2));
+        ranges.push((o.gate, o.end));
     }
-    scale(HEAD, TOTAL);
+    ranges.push((HEAD, TOTAL));
+
+    let workers = optimizer_threads(p.len());
+    if workers <= 1 {
+        for (a, b) in ranges { p[a..b].iter_mut().for_each(|x| *x *= k); }
+        return;
+    }
+
+    let chunk = (p.len() + workers - 1) / workers;
+    std::thread::scope(|scope| {
+        for (chunk_id, part) in p.chunks_mut(chunk).enumerate() {
+            let base = chunk_id * chunk;
+            let ranges_ref = &ranges;
+            scope.spawn(move || {
+                let end = base + part.len();
+                for &(a, b) in ranges_ref {
+                    let lo = a.max(base);
+                    let hi = b.min(end);
+                    if lo < hi {
+                        part[lo - base..hi - base].iter_mut().for_each(|x| *x *= k);
+                    }
+                }
+            });
+        }
+    });
 }
 
 struct Model {
@@ -1683,11 +1779,11 @@ impl Model {
                 for (worker_id, w) in workers.iter_mut().enumerate() {
                     gpu::set_worker(worker_id);
                     backprop(&self.p, w);
-                    axpy(1.0 / (BATCH * ACCUM_STEPS) as f32, &w.grad, &mut total);
+                    optimizer_axpy(1.0 / (BATCH * ACCUM_STEPS) as f32, &w.grad, &mut total);
                     loss += w.loss / (BATCH * ACCUM_STEPS) as f32;
                 }
             }
-            if !loss.is_finite() || total.iter().any(|x| !x.is_finite()) {
+            if !loss.is_finite() || !optimizer_all_finite(&total) {
                 eprintln!("\nloss взорвался, уменьши LR (веса после этого шага не менялись)");
                 break;
             }
@@ -1703,14 +1799,16 @@ impl Model {
                 let cosine = 0.1 + 0.45 * (1.0 + (std::f32::consts::PI * progress).cos());
                 LR * (self.t as f32 / WARMUP).min(1.0) * cosine
             };
+            let optimizer_started = Instant::now();
             let grad_norm = adam(&mut self.p, &total, &mut self.m, &mut self.v, self.t, lr);
             decay(&mut self.p, 1.0 - lr * WEIGHT_DECAY);
+            let optimizer_seconds = optimizer_started.elapsed().as_secs_f32();
             gpu::invalidate_weights();
             self.loss = loss;
             let step_seconds = clock.elapsed().as_secs_f32().max(1e-6);
             let tokens_per_second = (BATCH * ACCUM_STEPS * BLOCK) as f32 / step_seconds;
-            eprintln!("step {}/{} (global {}) loss {:.4} grad_norm {:.3e}  {:.1} с/шаг  {:.0} токенов/с  GPU GEMM={}",
-                step, steps, self.t, loss, grad_norm, step_seconds, tokens_per_second, gpu::gemm_count());
+            eprintln!("step {}/{} (global {}) loss {:.4} grad_norm {:.3e}  {:.1} с/шаг  {:.0} токенов/с  Adam+decay {:.2} с  CPU threads={}  GPU GEMM={}",
+                step, steps, self.t, loss, grad_norm, step_seconds, tokens_per_second, optimizer_seconds, optimizer_threads(TOTAL), gpu::gemm_count());
             if step % CHECKPOINT_EVERY == 0 {
                 self.save_report();
                 eprintln!("checkpoint: {} (global step {})", BRAIN, self.t);
@@ -2898,6 +2996,23 @@ fn t_adam() -> bool {
     p[0] < 1.0 && p[0].is_finite() && first.is_finite()
         && p2[0].is_finite() && huge.is_finite()
 }
+
+fn t_adam_parallel() -> bool {
+    const N: usize = 1_100_000;
+    let mut p = vec![1.0f32; N];
+    let g = vec![0.5f32; N];
+    let mut m = vec![0.0f32; N];
+    let mut v = vec![0.0f32; N];
+    let norm = adam(&mut p, &g, &mut m, &mut v, 1, 0.1);
+    let expected_norm = (N as f64 * 0.25).sqrt();
+    norm.is_finite()
+        && (norm - expected_norm).abs() < 1e-9
+        && p[0].is_finite()
+        && (p[0] - p[N - 1]).abs() < 1e-6
+        && (m[0] - m[N - 1]).abs() < 1e-6
+        && (v[0] - v[N - 1]).abs() < 1e-6
+        && p[0] < 1.0
+}
 #[cfg(test)]
 fn t_model() -> bool {
     let m = Model::new();
@@ -2912,11 +3027,11 @@ fn t_model() -> bool {
 }
 
 fn self_test() -> bool {
-    let tests: [(&str, fn() -> bool); 15] = [
+    let tests: [(&str, fn() -> bool); 16] = [
         ("tokenizer", t_tokenizer), ("generation tokens", t_generation_tokens),
         ("parameter count", t_parameter_count), ("morph", t_morph),
         ("rmsnorm", t_rmsnorm), ("rope", t_rope), ("softmax", t_softmax),
-        ("adam", t_adam), ("assistant loss mask", t_masked_loss), ("SFT JSONL parser", t_sft_json_parser),
+        ("adam", t_adam), ("parallel Adam (large vector)", t_adam_parallel), ("assistant loss mask", t_masked_loss), ("SFT JSONL parser", t_sft_json_parser),
         ("SFT role mask loader", t_sft_loader_role_mask),
         ("SFT train/validation split", t_sft_validation_split),
         ("workspace path guard", t_workspace_path_guard),
@@ -2943,6 +3058,7 @@ mod tests {
     #[test] fn rotation() { assert!(t_rope()); }
     #[test] fn soft() { assert!(t_softmax()); }
     #[test] fn adam_step() { assert!(t_adam()); }
+    #[test] fn adam_parallel_large_vector() { assert!(t_adam_parallel()); }
     #[test] fn assistant_loss_mask() { assert!(t_masked_loss()); }
     #[test] fn sft_jsonl_parser() { assert!(t_sft_json_parser()); }
     #[test] fn sft_loader_role_mask() { assert!(t_sft_loader_role_mask()); }
@@ -3484,7 +3600,7 @@ fn main() {
     println!("Архитектура: {} слоёв × {} прохода с общими весами; D={}, F={}, vocab={}, контекст={}", N_LAYER, LOOP, D, F, VOCAB, CTX);
     println!("Важно: LOOP повторно использует те же веса и не умножает число параметров.");
     println!("Контекст 2048; FULL хранит локальные attention-строки компактно (32 позиции).");
-    println!("Обучение: micro-batch={} × accumulation={} окон, effective={} токенов/optimizer step; LR={}, warmup={}, cosine-план={} шагов; Adam/decay на CPU", BATCH, ACCUM_STEPS, BATCH * ACCUM_STEPS * BLOCK, LR, WARMUP, PLAN_STEPS);
+    println!("Обучение: micro-batch={} × accumulation={} окон, effective={} токенов/optimizer step; LR={}, warmup={}, cosine-план={} шагов; CPU optimizer threads={}", BATCH, ACCUM_STEPS, BATCH * ACCUM_STEPS * BLOCK, LR, WARMUP, PLAN_STEPS, optimizer_threads(TOTAL));
     println!("Early stopping: patience={} validation-проверок, min_delta={}; memory sampling: 1/{}", EARLY_STOP_PATIENCE, EARLY_STOP_MIN_DELTA, MEMORY_EVERY);
     println!("BPE: словарь {} (спец 6 + байты 256 + merges {})", VOCAB, bpe().merges.len());
     match gpu::name() {
