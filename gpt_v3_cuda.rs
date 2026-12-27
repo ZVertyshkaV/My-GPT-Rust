@@ -3117,12 +3117,13 @@ fn api_chat(model: &mut Model, body: &str) -> Result<String, String> {
     let prompt_tokens = encode(&prompt).len();
     let (answer, _tool_was_used) = infer_with_local_tools(model, &prompt, max_tokens, temperature);
     let completion_tokens = encode(&answer).len();
+    let finish_reason = if completion_tokens >= max_tokens { "length" } else { "stop" };
     let created = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     let nonce = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
     let id = format!("chatcmpl-vert-{}", nonce);
     Ok(format!(
-        "{{\"id\":\"{}\",\"object\":\"chat.completion\",\"created\":{},\"model\":\"Vertyshka_AI-1.0.1\",\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":\"{}\"}},\"finish_reason\":\"stop\"}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{}}}}}",
-        id, created, json_escape(&answer), prompt_tokens, completion_tokens, prompt_tokens + completion_tokens
+        "{{\"id\":\"{}\",\"object\":\"chat.completion\",\"created\":{},\"model\":\"Vertyshka_AI-1.0.1\",\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":\"{}\"}},\"finish_reason\":\"{}\"}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{}}}}}",
+        id, created, json_escape(&answer), finish_reason, prompt_tokens, completion_tokens, prompt_tokens + completion_tokens
     ))
 }
 
