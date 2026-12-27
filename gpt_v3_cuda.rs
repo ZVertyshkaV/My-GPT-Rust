@@ -2753,8 +2753,18 @@ fn t_workspace_path_guard() -> bool {
         Ok(()) => fs::metadata(&linked).map(|meta| !workspace_file_has_single_link(&meta)).unwrap_or(false),
         Err(_) => false,
     };
+
+    let target = root.join("atomic.txt");
+    let temporary = root.join("atomic.tmp");
+    let replace_result = fs::write(&target, b"old")
+        .and_then(|_| fs::write(&temporary, b"new"))
+        .and_then(|_| replace_workspace_file(&temporary, &target));
+    let atomic_replace = replace_result.is_ok()
+        && fs::read(&target).map(|v| v == b"new").unwrap_or(false)
+        && !temporary.exists();
+
     let _ = fs::remove_dir_all(&root);
-    valid && parent && backslash && drive && hardlink_blocked
+    valid && parent && backslash && drive && hardlink_blocked && atomic_replace
 }
 
 fn t_parameter_count() -> bool {
