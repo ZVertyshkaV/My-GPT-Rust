@@ -2156,10 +2156,10 @@ fn load_sft_data(path: &str) -> Option<Data> {
             let obj = match msg { JsonValue::Object(o) => o, _ => continue };
             let role = match obj.get("role") { Some(JsonValue::String(s)) => s.as_str(), _ => continue };
             let content = match obj.get("content") { Some(JsonValue::String(s)) => s.as_str(), _ => continue };
-            if !matches!(role, "system" | "developer" | "user" | "assistant") { continue; }
+            if !matches!(role, "system" | "developer" | "user" | "assistant" | "tool") { continue; }
             let role_label = match role {
                 "assistant" => "### assistant:\n", "user" => "### user:\n",
-                "system" => "### system:\n", _ => "### developer:\n"
+                "system" => "### system:\n", "tool" => "### tool:\n", _ => "### developer:\n"
             };
             append_encoded(&mut tokens, &mut mask, role_label, false);
             append_encoded(&mut tokens, &mut mask, content, role == "assistant");
