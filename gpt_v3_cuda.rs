@@ -530,6 +530,7 @@ mod gpu {
     pub fn sync_weights(_: &[f32]) -> bool { false }
     pub fn invalidate_weights() {}
     pub fn gemm_count() -> u64 { 0 }
+    pub fn gemm_seconds() -> f32 { 0.0 }
     pub fn mm(_: Op, _: &[f32], _: &[f32], _: &mut [f32], _: usize, _: usize, _: usize) -> bool { false }
 }
 
@@ -556,6 +557,13 @@ mod gpu {
     type CublasDestroy = unsafe extern "C" fn(H) -> i32;
     type CublasSgemm = unsafe extern "C" fn(H, i32, i32, i32, i32, i32,
         *const f32, *const f32, i32, *const f32, i32, *const f32, *mut f32, i32) -> i32;
+    type CublasGemmEx = unsafe extern "C" fn(
+        H, i32, i32, i32, i32, i32,
+        *const f32, *const c_void, i32, i32,
+        *const c_void, i32, i32,
+        *const f32, *mut c_void, i32, i32,
+        i32, i32
+    ) -> i32;
 
     #[cfg(windows)]
     #[link(name = "kernel32")]
@@ -620,6 +628,8 @@ mod gpu {
         cuda_stream_destroy: CudaStreamDestroy,
         cublas_destroy: CublasDestroy,
         cublas_sgemm: CublasSgemm,
+        cublas_gemm_ex: Option<CublasGemmEx>,
+        tensor_cores_enabled: bool,
         handle: H,
         stream: H,
         a: H,
@@ -639,8 +649,12 @@ mod gpu {
     const CUDA_MEMCPY_DEVICE_TO_HOST: i32 = 2;
     const CUBLAS_OP_N: i32 = 0;
     const CUBLAS_OP_T: i32 = 1;
+    const CUDA_R_32F: i32 = 0;
+    const CUBLAS_COMPUTE_32F_FAST_16F: i32 = 74;
+    const CUBLAS_GEMM_DEFAULT: i32 = -1;
     static GPU: OnceLock<Option<Vec<Mutex<Gpu>>>> = OnceLock::new();
     static GEMM_COUNT: AtomicU64 = AtomicU64::new(0);
+    static GEMM_NANOS: AtomicU64 = AtomicU64::new(0);
     thread_local! { static WORKER: Cell<usize> = const { Cell::new(0) }; }
 
     fn status(code: i32, what: &str) -> Result<(), String> {
@@ -705,6 +719,14 @@ mod gpu {
         let cublas_set_stream = symbol::<CublasSetStream>(cublas_module, b"cublasSetStream_v2\0")?;
         let cublas_destroy = symbol::<CublasDestroy>(cublas_module, b"cublasDestroy_v2\0")?;
         let cublas_sgemm = symbol::<CublasSgemm>(cublas_module, b"cublasSgemm_v2\0")?;
+        // cuBLAS 11+ exposes GemmEx. Inputs/weights/outputs stay FP32 in memory;
+        // FAST_16F lets T4 Tensor Cores use FP16 multiply with FP32 accumulation.
+        // Fall back to the exact FP32 SGEMM path if the symbol/mode is unavailable.
+        let cublas_gemm_ex = symbol::<CublasGemmEx>(cublas_module, b"cublasGemmEx\0").ok();
+        let tensor_cores_enabled = cublas_gemm_ex.is_some()
+            && !std::env::var("VERTYSHKA_FP32_ONLY")
+                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                .unwrap_or(false);
 
         let mut count = 0i32;
         status(cuda_get_device_count(&mut count), "cudaGetDeviceCount")?;
@@ -752,10 +774,15 @@ mod gpu {
                 _runtime_module: runtime_module, _cublas_module: cublas_module,
                 cuda_free, cuda_memcpy_async, cuda_set_device,
                 cuda_stream_synchronize, cuda_stream_destroy, cublas_destroy, cublas_sgemm,
+                cublas_gemm_ex, tensor_cores_enabled,
                 handle, stream, a, b, c, weights,
                 host_weights_ptr: 0, host_weights_len: 0, weights_valid: false,
                 out: vec![0.0; MAX],
-                name: format!("NVIDIA CUDA/cuBLAS {} ({} устройств; общий контекст; веса на GPU)", version, count),
+                name: if tensor_cores_enabled {
+                    format!("NVIDIA CUDA/cuBLAS {} ({} устройств; Tensor Cores FAST_16F; FP32 storage/accumulation)", version, count)
+                } else {
+                    format!("NVIDIA CUDA/cuBLAS {} ({} устройств; FP32 SGEMM fallback)", version, count)
+                },
             }));
         }
         Ok(workers)
@@ -793,6 +820,10 @@ mod gpu {
 
     pub fn gemm_count() -> u64 {
         GEMM_COUNT.load(Ordering::Relaxed)
+    }
+
+    pub fn gemm_seconds() -> f32 {
+        GEMM_NANOS.load(Ordering::Relaxed) as f64 as f32 / 1_000_000_000.0
     }
 
     /// Копирует весь checkpoint на устройство один раз после обновления Adam.
@@ -873,6 +904,7 @@ mod gpu {
                 Some(unsafe { (g.weights as *mut u8).add(offset) as H })
             } else { None }
         } else { None };
+        let gemm_started = std::time::Instant::now();
         let result = unsafe {
             (|| -> Result<(), String> {
                 status((g.cuda_memcpy_async)(g.a, a.as_ptr().cast(), a_need * 4, CUDA_MEMCPY_HOST_TO_DEVICE, g.stream), "cudaMemcpyAsync A H2D")?;
@@ -880,8 +912,31 @@ mod gpu {
                     status((g.cuda_memcpy_async)(g.b, b.as_ptr().cast(), b_need * 4, CUDA_MEMCPY_HOST_TO_DEVICE, g.stream), "cudaMemcpyAsync B H2D")?;
                 }
                 let b_device = cached_b.unwrap_or(g.b);
-                status((g.cublas_sgemm)(g.handle, ta, tb, bm as i32, bn as i32, bk as i32,
-                    &alpha, b_device.cast(), lda as i32, bp.cast(), ldb as i32, &beta, g.c.cast(), ldc as i32), "cublasSgemm")?;
+                let mut gemm_ok = false;
+                if g.tensor_cores_enabled {
+                    if let Some(gemm_ex) = g.cublas_gemm_ex {
+                        let code = (gemm_ex)(
+                            g.handle, ta, tb, bm as i32, bn as i32, bk as i32,
+                            &alpha, b_device.cast(), CUDA_R_32F, lda as i32,
+                            bp.cast(), CUDA_R_32F, ldb as i32,
+                            &beta, g.c.cast(), CUDA_R_32F, ldc as i32,
+                            CUBLAS_COMPUTE_32F_FAST_16F, CUBLAS_GEMM_DEFAULT,
+                        );
+                        if code == 0 {
+                            gemm_ok = true;
+                        } else {
+                            g.tensor_cores_enabled = false;
+                            eprintln!("cuBLAS Tensor Core GemmEx вернул код {}; переключаюсь на точный FP32 SGEMM", code);
+                        }
+                    } else {
+                        g.tensor_cores_enabled = false;
+                    }
+                }
+                if !gemm_ok {
+                    status((g.cublas_sgemm)(g.handle, ta, tb, bm as i32, bn as i32, bk as i32,
+                        &alpha, b_device.cast(), lda as i32, bp.cast(), ldb as i32, &beta, g.c.cast(), ldc as i32),
+                        "cublasSgemm fallback")?;
+                }
                 status((g.cuda_memcpy_async)(g.out.as_mut_ptr().cast(), g.c, out_len * 4, CUDA_MEMCPY_DEVICE_TO_HOST, g.stream), "cudaMemcpyAsync C D2H")?;
                 status((g.cuda_stream_synchronize)(g.stream), "cudaStreamSynchronize")?;
                 Ok(())
@@ -893,6 +948,7 @@ mod gpu {
         }
         for (dst, &value) in out.iter_mut().zip(g.out[..out_len].iter()) { *dst += value; }
         GEMM_COUNT.fetch_add(1, Ordering::Relaxed);
+        GEMM_NANOS.fetch_add(gemm_started.elapsed().as_nanos().min(u64::MAX as u128) as u64, Ordering::Relaxed);
         true
     }
 
@@ -1750,6 +1806,9 @@ impl Model {
             }
             total.fill(0.0);
             let mut loss = 0.0;
+            let mut backprop_seconds = 0.0f32;
+            let gemm_seconds_before = gpu::gemm_seconds();
+            let gemm_count_before = gpu::gemm_count();
             // Gradient accumulation: веса не обновляются между micro-окнами;
             // один Work повторно используется, поэтому пик RAM почти не растёт.
             for _micro in 0..ACCUM_STEPS {
@@ -1778,7 +1837,9 @@ impl Model {
                 }
                 for (worker_id, w) in workers.iter_mut().enumerate() {
                     gpu::set_worker(worker_id);
+                    let backprop_started = Instant::now();
                     backprop(&self.p, w);
+                    backprop_seconds += backprop_started.elapsed().as_secs_f32();
                     optimizer_axpy(1.0 / (BATCH * ACCUM_STEPS) as f32, &w.grad, &mut total);
                     loss += w.loss / (BATCH * ACCUM_STEPS) as f32;
                 }
@@ -1807,8 +1868,13 @@ impl Model {
             self.loss = loss;
             let step_seconds = clock.elapsed().as_secs_f32().max(1e-6);
             let tokens_per_second = (BATCH * ACCUM_STEPS * BLOCK) as f32 / step_seconds;
-            eprintln!("step {}/{} (global {}) loss {:.4} grad_norm {:.3e}  {:.1} с/шаг  {:.0} токенов/с  Adam+decay {:.2} с  CPU threads={}  GPU GEMM={}",
-                step, steps, self.t, loss, grad_norm, step_seconds, tokens_per_second, optimizer_seconds, optimizer_threads(TOTAL), gpu::gemm_count());
+            let gemm_seconds = (gpu::gemm_seconds() - gemm_seconds_before).max(0.0);
+            let gemm_calls = gpu::gemm_count().saturating_sub(gemm_count_before);
+            let backprop_cpu_estimate = (backprop_seconds - gemm_seconds).max(0.0);
+            eprintln!("step {}/{} (global {}) loss {:.4} grad_norm {:.3e}  {:.1} с/шаг  {:.0} токенов/с  backprop {:.2} с (GPU GEMM+sync {:.2} с; CPU/прочее ~{:.2} с; {} GEMM)  Adam+decay {:.2} с  CPU threads={}",
+                step, steps, self.t, loss, grad_norm, step_seconds, tokens_per_second,
+                backprop_seconds, gemm_seconds, backprop_cpu_estimate, gemm_calls,
+                optimizer_seconds, optimizer_threads(TOTAL));
             if step % CHECKPOINT_EVERY == 0 {
                 self.save_report();
                 eprintln!("checkpoint: {} (global step {})", BRAIN, self.t);
