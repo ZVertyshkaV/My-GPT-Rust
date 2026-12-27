@@ -5,6 +5,14 @@ using System.IO;
 using System.Text;
 using System.Threading;
 using System.Windows.Forms;
+using System.Reflection;
+
+[assembly: AssemblyTitle("Vertyshka_AI")]
+[assembly: AssemblyProduct("Vertyshka_AI")]
+[assembly: AssemblyCompany("Vertyshka_AI")]
+[assembly: AssemblyDescription("Локальная языковая модель на Rust и CUDA/cuBLAS")]
+[assembly: AssemblyVersion("1.0.1.0")]
+[assembly: AssemblyFileVersion("1.0.1.0")]
 
 namespace GPTDesktop
 {
