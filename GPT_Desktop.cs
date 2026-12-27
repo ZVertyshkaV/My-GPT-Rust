@@ -7,6 +7,7 @@ using System.Text;
 using System.Threading;
 using System.Windows.Forms;
 using System.Reflection;
+using System.Security.Cryptography;
 
 [assembly: AssemblyTitle("Vertyshka_AI")]
 [assembly: AssemblyProduct("Vertyshka_AI")]
@@ -407,6 +408,64 @@ namespace GPTDesktop
             return null;
         }
 
+        private string ResolveEmbeddedEngine()
+        {
+            string fallback = Path.Combine(baseDir, "gpt_cuda.exe");
+            byte[] engineBytes = null;
+
+            Assembly assembly = Assembly.GetExecutingAssembly();
+            using (Stream resource = assembly.GetManifestResourceStream("VertyshkaEngine"))
+            {
+                if (resource != null)
+                {
+                    using (MemoryStream memory = new MemoryStream())
+                    {
+                        resource.CopyTo(memory);
+                        engineBytes = memory.ToArray();
+                    }
+                }
+            }
+
+            // Backward compatibility: allow old source folders that still contain gpt_cuda.exe.
+            if (engineBytes == null)
+            {
+                if (File.Exists(fallback)) return fallback;
+                throw new FileNotFoundException(
+                    "Внутри Vertyshka_AI.exe нет встроенного Rust-движка. Пересобери приложение через build_desktop.ps1.",
+                    fallback);
+            }
+
+            string hash;
+            using (SHA256 sha = SHA256.Create())
+            {
+                byte[] digest = sha.ComputeHash(engineBytes);
+                StringBuilder hex = new StringBuilder(digest.Length * 2);
+                foreach (byte value in digest) hex.Append(value.ToString("x2"));
+                hash = hex.ToString();
+            }
+
+            string localRoot = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+            string engineDir = Path.Combine(localRoot, "Vertyshka_AI", "engines", hash);
+            Directory.CreateDirectory(engineDir);
+            string target = Path.Combine(engineDir, "gpt_cuda.exe");
+
+            if (!File.Exists(target) || new FileInfo(target).Length != engineBytes.Length)
+            {
+                string temporary = target + "." + Process.GetCurrentProcess().Id.ToString() + ".tmp";
+                try
+                {
+                    File.WriteAllBytes(temporary, engineBytes);
+                    if (File.Exists(target)) File.Delete(target);
+                    File.Move(temporary, target);
+                }
+                finally
+                {
+                    try { if (File.Exists(temporary)) File.Delete(temporary); } catch { }
+                }
+            }
+            return target;
+        }
+
         private void StartEngine()
         {
             try
@@ -419,11 +478,15 @@ namespace GPTDesktop
             }
             catch { }
 
-            string exe = Path.Combine(baseDir, "gpt_cuda.exe");
-            if (!File.Exists(exe))
+            string exe;
+            try
             {
-                SetStatus("●  Не найден движок", Red);
-                AppendLog("Не найден файл:\r\n" + exe + "\r\nСначала собери проект через build_desktop.ps1.\r\n", Red);
+                exe = ResolveEmbeddedEngine();
+            }
+            catch (Exception ex)
+            {
+                SetStatus("●  Не найден встроенный движок", Red);
+                AppendLog("Не удалось подготовить Rust-движок: " + ex.Message + "\r\n", Red);
                 return;
             }
 
@@ -469,7 +532,7 @@ namespace GPTDesktop
                 StartReader(started.StandardOutput, TextMain);
                 StartReader(started.StandardError, Color.FromArgb(226, 174, 105));
                 SetStatus("●  Модель запущена", Green);
-                AppendLog("Движок запущен. Читаю его вывод ниже.\r\n", Green);
+                AppendLog("Встроенный Rust-движок запущен из локального кеша. Читаю его вывод ниже.\r\n", Green);
             }
             catch (Exception ex)
             {
