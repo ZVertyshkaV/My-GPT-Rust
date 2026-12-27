@@ -170,7 +170,9 @@ __global__ void cross_entropy_kernel(const float* logits, const int* targets,
     }
     sum = scratch[0];
     int target = targets[row];
-    float scale = weight * m / (sum * active);
+    // p is already normalized; only scale by the row mask and active-token count.
+    // Dividing scale by sum here as well would normalize the softmax gradient twice.
+    float scale = weight * m / active;
     for (int j = tid; j < vocab; j += blockDim.x) {
         float p = expf(src[j] - mx) / sum;
         dl[base+j] = scale * p - ((j == target) ? weight*m/active : 0.0f);
