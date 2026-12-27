@@ -2756,9 +2756,17 @@ fn json_escape(s: &str) -> String {
 }
 
 fn workspace_root() -> io::Result<std::path::PathBuf> {
-    let path = std::env::current_dir()?.join("workspace");
+    let cwd = fs::canonicalize(std::env::current_dir()?)?;
+    let path = cwd.join("workspace");
     fs::create_dir_all(&path)?;
-    fs::canonicalize(path)
+    let root = fs::canonicalize(path)?;
+    if root == cwd || !root.starts_with(&cwd) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "workspace must resolve to a subdirectory inside the application folder",
+        ));
+    }
+    Ok(root)
 }
 fn workspace_name(args: &HashMap<String, JsonValue>) -> Result<String, String> {
     let name = json_string(args, "name").ok_or_else(|| "required argument: name".to_string())?;
