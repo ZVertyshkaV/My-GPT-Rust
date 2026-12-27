@@ -45,6 +45,8 @@ const MEMORY_EVERY: usize = 64; // memory.txt получает лишь 1/64 о�
 const EARLY_STOP_PATIENCE: usize = 20; // проверки раз в 200 шагов
 const EARLY_STOP_MIN_DELTA: f32 = 0.001;
 const LR: f32 = 0.0003; // ниже LR для длинных последовательностей и micro-batch=1
+const SFT_LR: f32 = 0.00005; // бережный fine-tuning поверх уже обученных весов
+const SFT_WARMUP: f32 = 50.0;
 const BETA1: f32 = 0.9;
 const BETA2: f32 = 0.999;
 const EPS: f32 = 1e-8;
@@ -1621,10 +1623,17 @@ impl Model {
                 break;
             }
             self.t += 1;
-            // разогрев, потом плавное снижение до 10% к PLAN_STEPS
-            let progress = (self.t as f32 / PLAN_STEPS).min(1.0);
-            let cosine = 0.1 + 0.45 * (1.0 + (std::f32::consts::PI * progress).cos());
-            let lr = LR * (self.t as f32 / WARMUP).min(1.0) * cosine;
+            // Pretraining использует глобальный график; SFT — отдельный меньший LR
+            // с коротким warmup и cosine decay по длине текущей fine-tuning сессии.
+            let lr = if set.sft {
+                let progress = (step as f32 / steps.max(1) as f32).min(1.0);
+                let cosine = 0.1 + 0.45 * (1.0 + (std::f32::consts::PI * progress).cos());
+                SFT_LR * (step as f32 / SFT_WARMUP).min(1.0) * cosine
+            } else {
+                let progress = (self.t as f32 / PLAN_STEPS).min(1.0);
+                let cosine = 0.1 + 0.45 * (1.0 + (std::f32::consts::PI * progress).cos());
+                LR * (self.t as f32 / WARMUP).min(1.0) * cosine
+            };
             let grad_norm = adam(&mut self.p, &total, &mut self.m, &mut self.v, self.t, lr);
             decay(&mut self.p, 1.0 - lr * WEIGHT_DECAY);
             gpu::invalidate_weights();
