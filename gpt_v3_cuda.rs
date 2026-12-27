@@ -1833,6 +1833,8 @@ impl Model {
                 eprintln!("не удалось сохранить начальный best-checkpoint: {}", e);
             }
         }
+        // Exclude the initial validation/checkpoint preparation from step 1 timing.
+        clock = Instant::now();
         for step in 1..=steps {
             if let Ok(path) = std::env::var("VERTYSHKA_STOP_FILE") {
                 if !path.is_empty() && std::path::Path::new(&path).exists() {
