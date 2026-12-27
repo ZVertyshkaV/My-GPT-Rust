@@ -9,7 +9,6 @@ Set-Location -LiteralPath $PSScriptRoot
 $exe = Join-Path $PSScriptRoot 'Vertyshka_AI.exe'
 $build = Join-Path $PSScriptRoot 'build_desktop.ps1'
 $modeFile = Join-Path $PSScriptRoot 'vertyshka-build-mode.txt'
-$requestedMode = if ($Full) { 'FULL' } else { 'POCKET' }
 
 # Добавляем CUDA Runtime/cuBLAS в PATH также при запуске готового пакета без пересборки.
 $cudaPairs = @(
@@ -65,6 +64,14 @@ if (-not $cudaReady) {
 $builtMode = ''
 if (Test-Path -LiteralPath $modeFile) {
     $builtMode = (Get-Content -LiteralPath $modeFile -Raw).Trim().ToUpperInvariant()
+}
+if ($Full) {
+    $requestedMode = 'FULL'
+} elseif ($builtMode -in @('POCKET', 'FULL')) {
+    # Respect the package/build mode when no explicit switch was supplied.
+    $requestedMode = $builtMode
+} else {
+    $requestedMode = 'POCKET'
 }
 
 # Не запускаем GUI в одном режиме, когда Rust EXE был собран в другом.
