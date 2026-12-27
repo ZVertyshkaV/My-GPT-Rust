@@ -2816,11 +2816,10 @@ No arbitrary shell, PowerShell, CMD, registry, network, or unrestricted filesyst
     let completion_tokens = encode(&answer).len();
     let created = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     let id = format!("chatcmpl-vert-{}", created);
-    let tool_meta = if tool_used.is_empty() { String::from("null") }
-        else { format!("\"{}\"", json_escape(&tool_used)) };
+    let _tool_was_used = !tool_used.is_empty();
     Ok(format!(
-        "{{\"id\":\"{}\",\"object\":\"chat.completion\",\"created\":{},\"model\":\"Vertyshka_AI-1.0.1\",\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":\"{}\",\"tool_name\":{}}},\"finish_reason\":\"stop\"}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{}}}}}",
-        id, created, json_escape(&answer), tool_meta, prompt_tokens, completion_tokens, prompt_tokens + completion_tokens
+        "{{\"id\":\"{}\",\"object\":\"chat.completion\",\"created\":{},\"model\":\"Vertyshka_AI-1.0.1\",\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":\"{}\"}},\"finish_reason\":\"stop\"}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{}}}}}",
+        id, created, json_escape(&answer), prompt_tokens, completion_tokens, prompt_tokens + completion_tokens
     ))
 }
 
