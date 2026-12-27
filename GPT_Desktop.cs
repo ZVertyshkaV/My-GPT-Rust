@@ -449,7 +449,24 @@ namespace GPTDesktop
             Directory.CreateDirectory(engineDir);
             string target = Path.Combine(engineDir, "gpt_cuda.exe");
 
-            if (!File.Exists(target) || new FileInfo(target).Length != engineBytes.Length)
+            bool cachedEngineValid = false;
+            if (File.Exists(target))
+            {
+                try
+                {
+                    using (FileStream cached = File.OpenRead(target))
+                    using (SHA256 sha = SHA256.Create())
+                    {
+                        byte[] digest = sha.ComputeHash(cached);
+                        StringBuilder actual = new StringBuilder(digest.Length * 2);
+                        foreach (byte value in digest) actual.Append(value.ToString("x2"));
+                        cachedEngineValid = String.Equals(actual.ToString(), hash, StringComparison.OrdinalIgnoreCase);
+                    }
+                }
+                catch { cachedEngineValid = false; }
+            }
+
+            if (!cachedEngineValid)
             {
                 string temporary = target + "." + Process.GetCurrentProcess().Id.ToString() + ".tmp";
                 try
