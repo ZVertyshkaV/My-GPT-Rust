@@ -214,16 +214,24 @@ def main() -> int:
     output_dir.mkdir(parents=True, exist_ok=True)
     work_dir.mkdir(parents=True, exist_ok=True)
 
+    errors = []
+    jobs = []
     if args.only in ("rust", "both"):
-        collect(
-            RUST_REPOS, ".rs", output_dir / "rust_corpus.txt",
-            work_dir, args.max_bytes,
-        )
+        jobs.append(("Rust", RUST_REPOS, ".rs", output_dir / "rust_corpus.txt"))
     if args.only in ("rus", "both"):
-        collect(
-            RUSSIAN_REPOS, ".txt", output_dir / "rus_corpus.txt",
-            work_dir, args.max_bytes,
-        )
+        jobs.append(("русский", RUSSIAN_REPOS, ".txt", output_dir / "rus_corpus.txt"))
+
+    # Try both corpora independently: one unavailable source must not prevent
+    # saving the other corpus that was successfully collected.
+    for label, repos, extension, target in jobs:
+        try:
+            collect(repos, extension, target, work_dir, args.max_bytes)
+        except Exception as exc:
+            errors.append(f"{label}: {type(exc).__name__}: {exc}")
+            print(f"ОШИБКА {label}: {exc}", file=sys.stderr, flush=True)
+
+    if errors:
+        raise RuntimeError("Не все корпуса подготовлены: " + " | ".join(errors))
 
     return 0
 
