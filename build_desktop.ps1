@@ -36,6 +36,7 @@ if (-not $csc) {
     throw 'Не найден csc.exe. Установи .NET Framework 4.8 Developer Pack или Visual Studio Build Tools с .NET desktop build tools, затем повтори сборку.'
 }
 
+$engineExe = Join-Path $PSScriptRoot 'gpt_cuda.exe'
 $guiSource = Join-Path $PSScriptRoot 'GPT_Desktop.cs'
 $guiExe = Join-Path $PSScriptRoot 'Vertyshka_AI.exe'
 if (-not (Test-Path $guiSource)) { throw "Не найден $guiSource" }
