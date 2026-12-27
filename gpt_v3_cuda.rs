@@ -2828,7 +2828,7 @@ fn api_chat(model: &mut Model, body: &str) -> Result<String, String> {
 }
 
 fn write_http(stream: &mut std::net::TcpStream, status: &str, body: &str) -> io::Result<()> {
-    write!(stream, "HTTP/1.1 {}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Content-Type, Authorization\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\n\r\n{}",
+    write!(stream, "HTTP/1.1 {}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
         status, body.as_bytes().len(), body)?;
     stream.flush()
 }
