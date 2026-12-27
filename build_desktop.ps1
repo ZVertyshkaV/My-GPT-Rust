@@ -39,10 +39,13 @@ if (-not $csc) {
 $guiSource = Join-Path $PSScriptRoot 'GPT_Desktop.cs'
 $guiExe = Join-Path $PSScriptRoot 'Vertyshka_AI.exe'
 if (-not (Test-Path $guiSource)) { throw "Не найден $guiSource" }
-& $csc /nologo /target:winexe /platform:x64 "/out:$guiExe" /reference:System.dll /reference:System.Core.dll /reference:System.Drawing.dll /reference:System.Windows.Forms.dll $guiSource
+& $csc /nologo /target:winexe /platform:x64 "/out:$guiExe" "/resource:$engineExe,VertyshkaEngine" /reference:System.dll /reference:System.Core.dll /reference:System.Drawing.dll /reference:System.Windows.Forms.dll $guiSource
 if ($LASTEXITCODE -ne 0 -or -not (Test-Path $guiExe)) {
     throw 'Не удалось собрать Vertyshka_AI.exe. Проверь сообщение компилятора выше.'
 }
+
+# gpt_cuda.exe is a build intermediate; the Rust engine is embedded in the GUI.
+Remove-Item -LiteralPath (Join-Path $PSScriptRoot 'gpt_cuda.exe') -Force -ErrorAction SilentlyContinue
 
 $buildMode = if ($Full) { 'FULL' } else { 'POCKET' }
 Set-Content -LiteralPath (Join-Path $PSScriptRoot 'vertyshka-build-mode.txt') -Value $buildMode -Encoding Ascii
@@ -50,7 +53,7 @@ Set-Content -LiteralPath (Join-Path $PSScriptRoot 'vertyshka-build-mode.txt') -V
 Write-Host ''
 Write-Host 'ГОТОВО!' -ForegroundColor Green
 Write-Host "Приложение: $guiExe" -ForegroundColor Green
-Write-Host "Движок: $(Join-Path $PSScriptRoot 'gpt_cuda.exe')" -ForegroundColor Green
+Write-Host "Rust/CUDA-движок встроен внутрь Vertyshka_AI.exe." -ForegroundColor Green
 if (-not $NoLaunch) {
     Write-Host 'Запускаю Vertyshka_AI.exe...' -ForegroundColor Green
     if ($Full) {
