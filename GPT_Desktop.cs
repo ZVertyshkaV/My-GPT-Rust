@@ -677,6 +677,17 @@ namespace GPTDesktop
                         full = true;
                 }
             }
+            if (!full)
+            {
+                string modeFile = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "vertyshka-build-mode.txt");
+                try
+                {
+                    if (File.Exists(modeFile) &&
+                        String.Equals(File.ReadAllText(modeFile).Trim(), "FULL", StringComparison.OrdinalIgnoreCase))
+                        full = true;
+                }
+                catch { }
+            }
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
             Application.Run(new MainForm(full));
