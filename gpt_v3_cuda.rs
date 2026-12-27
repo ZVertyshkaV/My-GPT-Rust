@@ -1128,6 +1128,7 @@ mod gpu {
                 .and_then(|_| status((g.cuda_stream_synchronize)(g.stream), "cudaStreamSynchronize weights"))
         };
         if let Err(e) = result {
+            mark_cuda_failure(&format!("загрузка весов на GPU: {}", e));
             eprintln!("не удалось загрузить веса на GPU: {}", e);
             g.weights_valid = false;
             return false;
@@ -1306,7 +1307,10 @@ mod gpu {
                 Some(unsafe { (g.weights as *mut u8).add(offset) as H })
             } else { None }
         } else { None };
-        let Some(cached_w) = cached_w else { return false; };
+        let Some(cached_w) = cached_w else {
+            mark_cuda_failure("linear backward не нашёл актуальную копию весов в VRAM");
+            return false;
+        };
 
         let gemm_started = std::time::Instant::now();
         let result = unsafe {
