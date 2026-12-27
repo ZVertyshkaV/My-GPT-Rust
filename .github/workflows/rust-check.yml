@@ -2,7 +2,7 @@ name: Rust checks
 
 on:
   push:
-    branches: [main]
+    branches: [main, linux]
   pull_request:
     branches: [main]
 
@@ -15,6 +15,8 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
       - name: Compile application (CPU path)
         run: rustc -O --edition 2021 gpt_v3_cuda.rs -o gpt
+      - name: Compile Linux CUDA backend (dynamic loader; no GPU required)
+        run: rustc -O --edition 2021 --cfg cuda --cfg full gpt_v3_cuda.rs -o gpt_cuda
       - name: Run unit tests
         run: |
           rustc -O --edition 2021 --test gpt_v3_cuda.rs -o gpt_tests
