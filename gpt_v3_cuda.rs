@@ -1254,142 +1254,229 @@ impl Work {
 }
 
 // === FORWARD ===
-/// Multi-head attention: QK^T и P*V выполняются cuBLAS на GPU.
-/// На CPU остаются только causal mask + softmax; при недоступном GPU есть точный fallback.
+/// Multi-head attention: two Q heads sharing one KV head are packed into a single GEMM.
+/// The local-window path keeps its exact CPU implementation; global attention is batched by GQA pair.
 fn attention_forward(q: &[f32], k: &[f32], v: &[f32], att: &mut [f32], ao: &mut [f32],
     t: usize, layer: usize, scale: f32) {
     ao.fill(0.0);
-    let mut qh = zeros(t * HD);
+    let pair_heads = N_HEAD / N_KV;
+    let pair_tokens = pair_heads * t;
+    let mut q_pair = zeros(pair_tokens * HD);
     let mut kh = zeros(t * HD);
     let mut vh = zeros(t * HD);
-    let mut scores = zeros(t * t);
-    let mut probs = zeros(t * t);
-    let mut result = zeros(t * HD);
+    let mut scores = zeros(pair_tokens * t);
+    let mut probs = zeros(pair_tokens * t);
+    let mut result = zeros(pair_tokens * HD);
 
-    for h in 0..N_HEAD {
-        let kv = h / (N_HEAD / N_KV);
-        qh.fill(0.0); kh.fill(0.0); vh.fill(0.0);
+    for kv in 0..N_KV {
+        kh.fill(0.0);
+        vh.fill(0.0);
         for i in 0..t {
-            qh[i * HD..(i + 1) * HD].copy_from_slice(&q[i * D + h * HD..i * D + (h + 1) * HD]);
-            kh[i * HD..(i + 1) * HD].copy_from_slice(&k[i * KV + kv * HD..i * KV + (kv + 1) * HD]);
-            vh[i * HD..(i + 1) * HD].copy_from_slice(&v[i * KV + kv * HD..i * KV + (kv + 1) * HD]);
+            kh[i * HD..(i + 1) * HD]
+                .copy_from_slice(&k[i * KV + kv * HD..i * KV + (kv + 1) * HD]);
+            vh[i * HD..(i + 1) * HD]
+                .copy_from_slice(&v[i * KV + kv * HD..i * KV + (kv + 1) * HD]);
         }
-        scores.fill(0.0);
-        // FULL local-attention ограничен 32 позициями: не считаем ради него
-        // плотную T×T матрицу. Глобальные слои используют cuBLAS.
-        let qk_gpu = !is_local(layer) && gpu::mm(gpu::Op::Abt, &qh, &kh, &mut scores, t, t, HD);
-        probs.fill(0.0);
-        for i in 0..t {
-            let lo = first_seen(layer, i);
-            let width = attention_width(layer);
-            let row = (h * BLOCK + i) * width;
-            att[row..row + width].fill(0.0);
-            for j in lo..=i {
-                let score = (if qk_gpu { scores[i * t + j] } else {
-                    dot(&qh[i * HD..(i + 1) * HD], &kh[j * HD..(j + 1) * HD])
-                }) * scale;
-                att[row + attention_slot(layer, j, lo)] = score;
-            }
-            let valid = i - lo + 1;
-            softmax(&mut att[row..row + valid]);
-            probs[i * t + lo..i * t + i + 1].copy_from_slice(&att[row..row + valid]);
-        }
-        result.fill(0.0);
-        let pv_gpu = !is_local(layer) && gpu::mm(gpu::Op::Ab, &probs, &vh, &mut result, t, HD, t);
-        if !pv_gpu {
+        for pair in 0..pair_heads {
+            let h = kv * pair_heads + pair;
+            let base = pair * t * HD;
             for i in 0..t {
-                for j in first_seen(layer, i)..=i {
-                    axpy(probs[i * t + j], &vh[j * HD..(j + 1) * HD], &mut result[i * HD..(i + 1) * HD]);
+                q_pair[base + i * HD..base + (i + 1) * HD]
+                    .copy_from_slice(&q[i * D + h * HD..i * D + (h + 1) * HD]);
+            }
+        }
+
+        scores.fill(0.0);
+        // Stack the Q heads that share K: one cuBLAS launch replaces two per-head launches.
+        let qk_gpu = !is_local(layer)
+            && gpu::mm(gpu::Op::Abt, &q_pair, &kh, &mut scores, pair_tokens, t, HD);
+        probs.fill(0.0);
+        for pair in 0..pair_heads {
+            let h = kv * pair_heads + pair;
+            let pair_base = pair * t * t;
+            let q_base = pair * t * HD;
+            for i in 0..t {
+                let lo = first_seen(layer, i);
+                let width = attention_width(layer);
+                let att_row = (h * BLOCK + i) * width;
+                let score_row = pair_base + i * t;
+                att[att_row..att_row + width].fill(0.0);
+                for j in lo..=i {
+                    let score = if qk_gpu {
+                        scores[score_row + j]
+                    } else {
+                        dot(
+                            &q_pair[q_base + i * HD..q_base + (i + 1) * HD],
+                            &kh[j * HD..(j + 1) * HD],
+                        )
+                    } * scale;
+                    att[att_row + attention_slot(layer, j, lo)] = score;
+                }
+                let valid = i - lo + 1;
+                softmax(&mut att[att_row..att_row + valid]);
+                probs[score_row + lo..score_row + i + 1]
+                    .copy_from_slice(&att[att_row..att_row + valid]);
+            }
+        }
+
+        result.fill(0.0);
+        // The two probability matrices are stacked and multiplied by their shared V matrix.
+        let pv_gpu = !is_local(layer)
+            && gpu::mm(gpu::Op::Ab, &probs, &vh, &mut result, pair_tokens, HD, t);
+        if !pv_gpu {
+            for pair in 0..pair_heads {
+                let pair_base = pair * t * t;
+                let out_base = pair * t * HD;
+                for i in 0..t {
+                    let lo = first_seen(layer, i);
+                    for j in lo..=i {
+                        axpy(
+                            probs[pair_base + i * t + j],
+                            &vh[j * HD..(j + 1) * HD],
+                            &mut result[out_base + i * HD..out_base + (i + 1) * HD],
+                        );
+                    }
                 }
             }
         }
-        for i in 0..t {
-            ao[i * D + h * HD..i * D + (h + 1) * HD]
-                .copy_from_slice(&result[i * HD..(i + 1) * HD]);
+        for pair in 0..pair_heads {
+            let h = kv * pair_heads + pair;
+            let out_base = pair * t * HD;
+            for i in 0..t {
+                ao[i * D + h * HD..i * D + (h + 1) * HD]
+                    .copy_from_slice(&result[out_base + i * HD..out_base + (i + 1) * HD]);
+            }
         }
     }
 }
 
-/// Backward attention: dV=A^T*dO, dS=dO*V^T, dQ=dS*K, dK=dS^T*Q.
-/// Большие матричные произведения идут через cuBLAS; CPU делает softmax-Jacobian и scatter GQA.
+/// Backward attention: batch the two Q heads that share each KV head.
+/// dV and dK are summed inside GEMM; dQ remains separate for each Q head.
 fn attention_backward(q: &[f32], k: &[f32], v: &[f32], att: &[f32], dout: &[f32],
     dq: &mut [f32], dk: &mut [f32], dv: &mut [f32], t: usize, layer: usize, scale: f32) {
-    let mut qh = zeros(t * HD);
-    let mut kh = zeros(t * HD);
-    let mut vh = zeros(t * HD);
-    let mut oh = zeros(t * HD);
-    let mut prob = zeros(t * t);
-    let mut dscore = zeros(t * t);
-    let mut ds = zeros(t * t);
+    let pair_heads = N_HEAD / N_KV;
+    let pair_tokens = pair_heads * t;
+    let mut q_pair = zeros(pair_tokens * HD);
+    let mut k_head = zeros(t * HD);
+    let mut v_head = zeros(t * HD);
+    let mut out_pair = zeros(pair_tokens * HD);
+    let mut prob_pair = zeros(pair_tokens * t);
+    let mut dscore_pair = zeros(pair_tokens * t);
+    let mut ds_pair = zeros(pair_tokens * t);
     let mut dval = zeros(t * HD);
-    let mut temp = zeros(t * HD);
+    let mut dq_pair = zeros(pair_tokens * HD);
+    let mut dk_group = zeros(t * HD);
 
-    for h in 0..N_HEAD {
-        let kv = h / (N_HEAD / N_KV);
-        qh.fill(0.0); kh.fill(0.0); vh.fill(0.0); oh.fill(0.0); prob.fill(0.0);
+    for kv in 0..N_KV {
+        k_head.fill(0.0);
+        v_head.fill(0.0);
         for i in 0..t {
-            qh[i * HD..(i + 1) * HD].copy_from_slice(&q[i * D + h * HD..i * D + (h + 1) * HD]);
-            kh[i * HD..(i + 1) * HD].copy_from_slice(&k[i * KV + kv * HD..i * KV + (kv + 1) * HD]);
-            vh[i * HD..(i + 1) * HD].copy_from_slice(&v[i * KV + kv * HD..i * KV + (kv + 1) * HD]);
-            oh[i * HD..(i + 1) * HD].copy_from_slice(&dout[i * D + h * HD..i * D + (h + 1) * HD]);
-            let lo = first_seen(layer, i);
+            k_head[i * HD..(i + 1) * HD]
+                .copy_from_slice(&k[i * KV + kv * HD..i * KV + (kv + 1) * HD]);
+            v_head[i * HD..(i + 1) * HD]
+                .copy_from_slice(&v[i * KV + kv * HD..i * KV + (kv + 1) * HD]);
+        }
+        prob_pair.fill(0.0);
+        for pair in 0..pair_heads {
+            let h = kv * pair_heads + pair;
+            let pair_base = pair * t * t;
+            let q_base = pair * t * HD;
             let width = attention_width(layer);
-            let row = (h * BLOCK + i) * width;
-            let valid = i - lo + 1;
-            prob[i * t + lo..i * t + i + 1].copy_from_slice(&att[row..row + valid]);
+            for i in 0..t {
+                q_pair[q_base + i * HD..q_base + (i + 1) * HD]
+                    .copy_from_slice(&q[i * D + h * HD..i * D + (h + 1) * HD]);
+                out_pair[q_base + i * HD..q_base + (i + 1) * HD]
+                    .copy_from_slice(&dout[i * D + h * HD..i * D + (h + 1) * HD]);
+                let lo = first_seen(layer, i);
+                let row = (h * BLOCK + i) * width;
+                let valid = i - lo + 1;
+                prob_pair[pair_base + i * t + lo..pair_base + i * t + i + 1]
+                    .copy_from_slice(&att[row..row + valid]);
+            }
         }
 
-        // dV = P^T * dO; dScore = dO * V^T.
-        dval.fill(0.0); dscore.fill(0.0);
-        // Для локального слоя CPU выполняет только 32-позиционное окно;
-        // плотные T×T GEMM оставляем глобальным слоям.
         let use_gpu = !is_local(layer);
-        let dv_gpu = use_gpu && gpu::mm(gpu::Op::Atb, &prob, &oh, &mut dval, t, HD, t);
-        let ds_gpu = use_gpu && gpu::mm(gpu::Op::Abt, &oh, &vh, &mut dscore, t, t, HD);
+        dval.fill(0.0);
+        dscore_pair.fill(0.0);
+        // Sum dV contributions from both Q heads in one GEMM.
+        let dv_gpu = use_gpu
+            && gpu::mm(gpu::Op::Atb, &prob_pair, &out_pair, &mut dval, t, HD, pair_tokens);
+        // Stack both dO matrices against their shared V matrix.
+        let ds_gpu = use_gpu
+            && gpu::mm(gpu::Op::Abt, &out_pair, &v_head, &mut dscore_pair, pair_tokens, t, HD);
 
         if dv_gpu && ds_gpu {
-            ds.fill(0.0);
-            for i in 0..t {
-                let lo = first_seen(layer, i);
-                let mut mean = 0.0f32;
-                for j in lo..=i { mean += prob[i * t + j] * dscore[i * t + j]; }
-                for j in lo..=i {
-                    ds[i * t + j] = prob[i * t + j] * (dscore[i * t + j] - mean) * scale;
+            ds_pair.fill(0.0);
+            for pair in 0..pair_heads {
+                let pair_base = pair * t * t;
+                for i in 0..t {
+                    let lo = first_seen(layer, i);
+                    let row = pair_base + i * t;
+                    let mut mean = 0.0f32;
+                    for j in lo..=i {
+                        mean += prob_pair[row + j] * dscore_pair[row + j];
+                    }
+                    for j in lo..=i {
+                        ds_pair[row + j] =
+                            prob_pair[row + j] * (dscore_pair[row + j] - mean) * scale;
+                    }
                 }
             }
-            temp.fill(0.0);
-            let dq_gpu = gpu::mm(gpu::Op::Ab, &ds, &kh, &mut temp, t, HD, t);
-            let mut dk_head = zeros(t * HD);
-            let dk_gpu = gpu::mm(gpu::Op::Atb, &ds, &qh, &mut dk_head, t, HD, t);
+            dq_pair.fill(0.0);
+            dk_group.fill(0.0);
+            // dQ is separate per Q head; dK contributions are summed for the shared KV head.
+            let dq_gpu = gpu::mm(
+                gpu::Op::Ab, &ds_pair, &k_head, &mut dq_pair, pair_tokens, HD, t
+            );
+            let dk_gpu = gpu::mm(
+                gpu::Op::Atb, &ds_pair, &q_pair, &mut dk_group, t, HD, pair_tokens
+            );
             if dq_gpu && dk_gpu {
+                for pair in 0..pair_heads {
+                    let h = kv * pair_heads + pair;
+                    let q_base = pair * t * HD;
+                    for i in 0..t {
+                        dq[i * D + h * HD..i * D + (h + 1) * HD]
+                            .copy_from_slice(&dq_pair[q_base + i * HD..q_base + (i + 1) * HD]);
+                    }
+                }
                 for i in 0..t {
-                    dq[i * D + h * HD..i * D + (h + 1) * HD]
-                        .copy_from_slice(&temp[i * HD..(i + 1) * HD]);
                     let base = i * KV + kv * HD;
                     axpy(1.0, &dval[i * HD..(i + 1) * HD], &mut dv[base..base + HD]);
-                    axpy(1.0, &dk_head[i * HD..(i + 1) * HD], &mut dk[base..base + HD]);
+                    axpy(1.0, &dk_group[i * HD..(i + 1) * HD], &mut dk[base..base + HD]);
                 }
                 continue;
             }
         }
 
-        // CPU reference fallback, used for short sequences or a CUDA failure.
-        for i in 0..t {
-            let dout_row = &oh[i * HD..(i + 1) * HD];
-            let lo = first_seen(layer, i);
-            let mut mean = 0.0f32;
-            for j in lo..=i {
-                mean += prob[i * t + j] * dot(dout_row, &vh[j * HD..(j + 1) * HD]);
-            }
+        // CPU reference fallback for local attention, short sequences, or CUDA errors.
+        for pair in 0..pair_heads {
+            let h = kv * pair_heads + pair;
+            let q_base = pair * t * HD;
+            let pair_base = pair * t * t;
+            let qh = &q_pair[q_base..q_base + t * HD];
+            let oh = &out_pair[q_base..q_base + t * HD];
+            let prob = &prob_pair[pair_base..pair_base + t * t];
             let width = attention_width(layer);
-            let row = (h * BLOCK + i) * width;
-            for j in lo..=i {
-                let a = att[row + attention_slot(layer, j, lo)];
-                let at = j * KV + kv * HD;
-                let ds_value = a * (dot(dout_row, &vh[j * HD..(j + 1) * HD]) - mean) * scale;
-                axpy(a, dout_row, &mut dv[at..at + HD]);
-                axpy(ds_value, &kh[j * HD..(j + 1) * HD], &mut dq[i * D + h * HD..i * D + (h + 1) * HD]);
-                axpy(ds_value, &qh[i * HD..(i + 1) * HD], &mut dk[at..at + HD]);
+            for i in 0..t {
+                let dout_row = &oh[i * HD..(i + 1) * HD];
+                let lo = first_seen(layer, i);
+                let mut mean = 0.0f32;
+                for j in lo..=i {
+                    mean += prob[i * t + j] * dot(dout_row, &v_head[j * HD..(j + 1) * HD]);
+                }
+                let row = (h * BLOCK + i) * width;
+                for j in lo..=i {
+                    let a = att[row + attention_slot(layer, j, lo)];
+                    let at = j * KV + kv * HD;
+                    let ds_value = a
+                        * (dot(dout_row, &v_head[j * HD..(j + 1) * HD]) - mean)
+                        * scale;
+                    axpy(a, dout_row, &mut dv[at..at + HD]);
+                    axpy(ds_value, &k_head[j * HD..(j + 1) * HD],
+                        &mut dq[i * D + h * HD..i * D + (h + 1) * HD]);
+                    axpy(ds_value, &qh[i * HD..(i + 1) * HD], &mut dk[at..at + HD]);
+                }
             }
         }
     }
@@ -3356,8 +3443,8 @@ mod tests {
             "CUDA dK differs from CPU reference");
         assert!(dv.iter().zip(&ref_dv).all(|(a, b)| (a - b).abs() < 5e-3),
             "CUDA dV differs from CPU reference");
-        assert!(gpu::gemm_count() >= before + 48,
-            "expected 16 forward and 32 backward cuBLAS GEMMs; got {}",
+        assert!(gpu::gemm_count() >= before + 24,
+            "expected 8 forward and 16 backward grouped cuBLAS GEMMs; got {}",
             gpu::gemm_count() - before);
     }
     #[test] fn model() { assert!(t_model()); }
