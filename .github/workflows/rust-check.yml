@@ -28,8 +28,8 @@ jobs:
               ast.parse("".join(cell.get("source", [])), filename=f"notebook-cell-{index}.py")
           ast.parse(Path("prepare_data.py").read_text(encoding="utf-8"), filename="prepare_data.py")
           print(f"Validated {len(cells)} notebook Python code cell(s) and prepare_data.py")
-          python prepare_data.py --help >/dev/null
           PY
+          python prepare_data.py --help >/dev/null
       - name: Run unit tests
         run: |
           rustc -O --edition 2021 --test gpt_v3_cuda.rs -o gpt_tests
