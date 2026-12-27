@@ -3,7 +3,7 @@ GPT DESKTOP + CUDA/cuBLAS
 
 Что это
 -------
-GPT_Desktop.exe — оконное приложение. В нём есть поле ввода, журнал вывода,
+Vertyshka_AI.exe — оконное приложение. В нём есть поле ввода, журнал вывода,
 кнопки обучения, переобучения, остановки, статистики, тестирования, сохранения,
 помощи и выхода. Обычный введённый текст отправляется в модель как запрос.
 
@@ -31,8 +31,8 @@ GPT_Desktop.exe — оконное приложение. В нём есть по
    Set-ExecutionPolicy -Scope Process Bypass -Force
    .\build_desktop.ps1
 
-Скрипт собирает gpt_cuda.exe, затем GPT_Desktop.exe и запускает оконную программу.
-После первой сборки для обычного использования запускай C:\GPT_GPU\GPT_Desktop.exe.
+Скрипт собирает gpt_cuda.exe, затем Vertyshka_AI.exe и запускает оконную программу.
+После первой сборки для обычного использования запускай C:\GPT_GPU\Vertyshka_AI.exe.
 
 Требования
 ----------
@@ -56,3 +56,11 @@ GPT_Desktop.exe — оконное приложение. В нём есть по
 Компиляция Windows EXE и запуск CUDA/cuBLAS требуют Windows x64, Rust MSVC и
 установленного CUDA Toolkit. Эта сборочная среда Linux не содержит Windows
 компилятора и NVIDIA CUDA runtime, поэтому итоговый Windows EXE здесь не запускался.
+
+
+Запуск из PowerShell 7:
+  .\Start_Vertyshka_AI.ps1
+Пересборка перед запуском:
+  .\Start_Vertyshka_AI.ps1 -Rebuild
+Сборка FULL:
+  .\build_desktop.ps1 -Full
