@@ -3,17 +3,18 @@ VERTYSHKA_AI 1.0.1 — WINDOWS / POWERSHELL
 
 Файлы
 -----
-Vertyshka_AI.exe — графическое Windows-приложение.
-gpt_cuda.exe — Rust/CUDA-движок, который запускается GUI.
-Это два exe-файла, а не один самодостаточный бинарник. Рядом нужны словари,
+Vertyshka_AI.exe — основное графическое Windows-приложение; Rust/CUDA-движок
+встроен внутрь как ресурс и автоматически извлекается в локальный кеш при
+старте. В папке приложения не нужен второй gpt_cuda.exe. Рядом нужны словари,
 корпуса/checkpoint и CUDA Runtime + cuBLAS DLL.
 
 Скачать готовую Windows-сборку
 -------------------------------
 После успешного запуска workflow открой GitHub → Actions → "Vertyshka_AI
-Windows x64 build" → последний успешный запуск → Artifacts → скачай
-Vertyshka_AI-Windows-x64. Распакуй архив целиком в отдельную папку и запусти
-Start_Vertyshka_AI.ps1 из PowerShell 7. В архив входят оба exe, словари и
+Windows x64 build" → последний успешный запуск → Artifacts → скачай один из
+артефактов Vertyshka_AI-Windows-x64-POCKET или Vertyshka_AI-Windows-x64-FULL.
+Распакуй архив целиком в отдельную папку и запусти
+Start_Vertyshka_AI.ps1 из PowerShell 7. В архив входит один Vertyshka_AI.exe со встроенным движком, словари и
 PowerShell-скрипты; checkpoint и учебные корпуса не включены. Нужен CUDA
 Toolkit с cuBLAS, доступный через CUDA_PATH или PATH.
 
