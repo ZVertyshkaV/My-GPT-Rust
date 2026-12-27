@@ -4186,6 +4186,22 @@ fn backup_brain() {
     }
 }
 
+fn gui_event(name: &str) {
+    if std::env::var_os("VERTYSHKA_GUI").is_some() {
+        println!("__VERTYSHKA_EVENT__:{}", name);
+    }
+}
+
+fn print_chat_response(answer: &str) {
+    if std::env::var_os("VERTYSHKA_GUI").is_some() {
+        println!("__VERTYSHKA_CHAT_BEGIN__");
+        println!("{}", answer);
+        println!("__VERTYSHKA_CHAT_END__");
+    } else {
+        println!("{}", answer);
+    }
+}
+
 fn print_help() {
     println!("Команды:");
     println!("  обучи [шагов]             — raw next-token обучение (по умолчанию 50000)");
@@ -4672,9 +4688,11 @@ fn main() {
             "sft" | "/sft" => {
                 if model.t == 0 {
                     println!("SFT отменено: сначала обучи базовую модель командой «обучи 1000» и сохрани checkpoint.");
+                    gui_event("TRAIN_END");
                     continue;
                 }
                 STOP_TRAINING.store(false, Ordering::Relaxed);
+                gui_event("TRAIN_BEGIN");
                 let mut parts = arg.split_whitespace();
                 let first = parts.next();
                 let (file, steps) = match first.and_then(|x| x.parse::<usize>().ok()) {
@@ -4686,6 +4704,7 @@ fn main() {
                         Ok(path) => path,
                         Err(e) => {
                             println!("SFT отменено: не удалось сохранить исходный checkpoint {}: {}", BRAIN, e);
+                            gui_event("TRAIN_END");
                             continue;
                         }
                     };
@@ -4695,10 +4714,12 @@ fn main() {
                     model.train(&data, count);
                     changed = true;
                 }
+                gui_event("TRAIN_END");
             }
             "обучи" | "обучить" | "train" | "/переучи" | "переучи" => {
                 // Новая сессия обучения сбрасывает флаг предыдущей остановки.
                 STOP_TRAINING.store(false, Ordering::Relaxed);
+                gui_event("TRAIN_BEGIN");
                 let mut parts = arg.split_whitespace();
                 let first = parts.next();
                 let (file, steps) = match first.and_then(|x| x.parse::<usize>().ok()) {
@@ -4711,6 +4732,7 @@ fn main() {
                     model.train(&data, steps.unwrap_or(default));
                     changed = true;
                 }
+                gui_event("TRAIN_END");
             }
             "чат" | "chat" => {
                 if model.t == 0 { println!("Модель ещё не обучена. Сначала выполни «обучи 1000»."); continue; }
@@ -4718,7 +4740,7 @@ fn main() {
                 last_prompt = arg.to_string();
                 let prompt = format!("{}### user:\n{}\n### assistant:\n", local_tools_system_prompt(), arg);
                 let (answer, _tool_used) = infer_with_local_tools(&mut model, &prompt, 200, 0.6);
-                println!("{}", answer);
+                print_chat_response(&answer);
             }
             "сгенерируй" | "generate" => {
                 if model.t == 0 { println!("Модель ещё не обучена. Сначала выполни «обучи 1000»."); continue; }
@@ -4785,7 +4807,7 @@ fn main() {
                 last_prompt = text.to_string();
                 let prompt = format!("{}### user:\n{}\n### assistant:\n", local_tools_system_prompt(), text);
                 let (answer, _tool_used) = infer_with_local_tools(&mut model, &prompt, 200, 0.6);
-                println!("{}", answer);
+                print_chat_response(&answer);
             }
         }
     }
