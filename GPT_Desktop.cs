@@ -145,6 +145,7 @@ namespace GPTDesktop
             AddSection(actions, "ОБУЧЕНИЕ");
             AddAction(actions, "▶  Обучить · 500 шагов", delegate { SendCommand("обучи 500"); }, Accent);
             AddAction(actions, "Диалоговое SFT · 1000", delegate { SendCommand("sft"); }, PanelAlt);
+            AddAction(actions, "↶  Откатить последнее SFT", delegate { SendCommand("/откат-sft"); }, PanelAlt);
             AddAction(actions, "Локальный API · 8000", delegate { SendCommand("api 8000"); }, PanelAlt);
             AddAction(actions, "↻  Продолжить · 200", delegate { SendCommand("/переучи 200"); }, PanelAlt);
             AddAction(actions, "■  Остановить обучение", delegate { SendCommand("стоп"); }, PanelAlt);
