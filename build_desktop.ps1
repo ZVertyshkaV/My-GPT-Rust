@@ -40,7 +40,7 @@ $engineExe = Join-Path $PSScriptRoot 'gpt_cuda.exe'
 $guiSource = Join-Path $PSScriptRoot 'GPT_Desktop.cs'
 $guiExe = Join-Path $PSScriptRoot 'Vertyshka_AI.exe'
 if (-not (Test-Path $guiSource)) { throw "Не найден $guiSource" }
-& $csc /nologo /target:winexe /platform:x64 "/out:$guiExe" "/resource:$engineExe,VertyshkaEngine" /reference:System.dll /reference:System.Core.dll /reference:System.Drawing.dll /reference:System.Windows.Forms.dll $guiSource
+& $csc /nologo /target:winexe /platform:x64 /codepage:65001 "/out:$guiExe" "/resource:$engineExe,VertyshkaEngine" /reference:System.dll /reference:System.Core.dll /reference:System.Drawing.dll /reference:System.Windows.Forms.dll $guiSource
 if ($LASTEXITCODE -ne 0 -or -not (Test-Path $guiExe)) {
     throw 'Не удалось собрать Vertyshka_AI.exe. Проверь сообщение компилятора выше.'
 }
