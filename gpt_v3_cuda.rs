@@ -533,6 +533,8 @@ mod gpu {
     pub fn gemm_seconds() -> f32 { 0.0 }
     pub fn kernel_seconds() -> f32 { 0.0 }
     pub fn kernels_available() -> bool { false }
+    pub fn clear_execution_failed() {}
+    pub fn execution_failed() -> bool { false }
     pub fn causal_softmax(_: &mut [f32], _: usize, _: usize, _: f32) -> bool { false }
     pub fn attention_softmax_backward(_: &[f32], _: &[f32], _: &mut [f32], _: usize, _: usize, _: f32) -> bool { false }
     pub fn rmsnorm(_: &[f32], _: &[f32], _: &mut [f32], _: &mut [f32], _: &mut [f32]) -> bool { false }
@@ -553,7 +555,7 @@ mod gpu {
     use std::os::raw::c_char;
     use std::ptr::null_mut;
     use std::sync::{Mutex, OnceLock};
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::cell::Cell;
 
     type H = *mut c_void;
@@ -713,6 +715,21 @@ mod gpu {
     static GEMM_COUNT: AtomicU64 = AtomicU64::new(0);
     static GEMM_NANOS: AtomicU64 = AtomicU64::new(0);
     static KERNEL_NANOS: AtomicU64 = AtomicU64::new(0);
+    static GPU_EXECUTION_FAILED: AtomicBool = AtomicBool::new(false);
+
+    fn strict_cuda() -> bool {
+        std::env::var("VERTYSHKA_REQUIRE_CUDA_KERNELS")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false)
+    }
+
+    fn mark_cuda_failure(reason: &str) {
+        if strict_cuda() {
+            GPU_EXECUTION_FAILED.store(true, Ordering::Relaxed);
+            eprintln!("\nCUDA strict mode: {}. Этот шаг будет отменён до Adam update.", reason);
+        }
+    }
+
     thread_local! { static WORKER: Cell<usize> = const { Cell::new(0) }; }
 
     fn status(code: i32, what: &str) -> Result<(), String> {
@@ -883,6 +900,14 @@ mod gpu {
         }).as_ref().map(|v| v.as_slice())
     }
 
+    pub fn clear_execution_failed() {
+        GPU_EXECUTION_FAILED.store(false, Ordering::Relaxed);
+    }
+
+    pub fn execution_failed() -> bool {
+        GPU_EXECUTION_FAILED.load(Ordering::Relaxed)
+    }
+
     fn with_kernels<F>(call: F) -> bool
     where F: FnOnce(&Kernels) -> bool {
         let Some(workers) = get() else { return false; };
@@ -893,6 +918,8 @@ mod gpu {
         let ok = call(kernels);
         if ok {
             KERNEL_NANOS.fetch_add(started.elapsed().as_nanos().min(u64::MAX as u128) as u64, Ordering::Relaxed);
+        } else {
+            mark_cuda_failure("native CUDA kernel вернул ошибку");
         }
         ok
     }
@@ -1200,6 +1227,7 @@ mod gpu {
             })()
         };
         if let Err(e) = result {
+            mark_cuda_failure(&format!("cuBLAS GEMM: {}", e));
             eprintln!("\n{}; этот матричный блок досчитаю на CPU", e);
             return false;
         }
@@ -1306,6 +1334,7 @@ mod gpu {
         };
         if let Err(e) = result {
             unsafe { let _ = (g.cuda_stream_synchronize)(g.stream); }
+            mark_cuda_failure(&format!("cuBLAS linear backward: {}", e));
             eprintln!("\\n{}; этот линейный backward-блок досчитаю на CPU", e);
             return false;
         }
@@ -2285,6 +2314,7 @@ impl Model {
     }
 
     fn train(&mut self, set: &Data, steps: usize) {
+        gpu::clear_execution_failed();
         let data = &set.train;
         if data.is_empty() {
             println!("нет данных для обучения");
@@ -2352,6 +2382,11 @@ impl Model {
                     let backprop_started = Instant::now();
                     backprop(&self.p, w);
                     backprop_seconds += backprop_started.elapsed().as_secs_f32();
+                    if gpu::execution_failed() {
+                        eprintln!("\nCUDA операция завершилась ошибкой в строгом GPU-режиме. Optimizer step отменён; сохраняю последний корректный global step {}.", self.t);
+                        self.save_report();
+                        return;
+                    }
                     optimizer_axpy(1.0 / (BATCH * ACCUM_STEPS) as f32, &w.grad, &mut total);
                     loss += w.loss / (BATCH * ACCUM_STEPS) as f32;
                 }
@@ -2395,6 +2430,11 @@ impl Model {
             let validation_due = if set.sft { step % 200 == 0 } else { self.t % 200 == 0 };
             if validation_due {
                 let val_loss = if set.val.is_empty() { None } else { self.validate(&mut workers[0], &set.val, &set.val_masks) };
+                if gpu::execution_failed() {
+                    eprintln!("\nCUDA ошибка во время validation. Останавливаю тренировку и сохраняю последний корректный checkpoint global step {}.", self.t);
+                    self.save_report();
+                    return;
+                }
                 if let Some(current) = val_loss {
                     if best_val.map_or(true, |best| current < best - EARLY_STOP_MIN_DELTA) {
                         best_val = Some(current);
