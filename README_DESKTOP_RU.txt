@@ -55,7 +55,7 @@ Toolkit с cuBLAS, доступный через CUDA_PATH или PATH.
   с .NET desktop build tools.
 - Словари vocab_v5.txt и tokens_v5.txt.
 - Для raw обучения: UTF-8 rus_corpus.txt и rust_corpus.txt.
-- Для диалогового SFT: локальный sft.jsonl в формате messages JSONL.
+- Для диалогового SFT: локальный sft.jsonl в формате messages JSONL. Шаблон примера: sft.example.jsonl (скопируй в sft.jsonl и расширь).
 - Checkpoint не входит в Git: brain_v6.bin (POCKET) или brain_v6_full.bin (FULL).
 
 SFT и чат
