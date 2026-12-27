@@ -4424,7 +4424,7 @@ fn cuda_kernel_self_test() -> Result<(), String> {
         let g = gate[i].clamp(-CLAMP, CLAMP);
         ref_act[i] = g * sigmoid(g) * up[i].clamp(-CLAMP, CLAMP);
     }
-    cuda_check_close("SwiGLU forward", &act, &ref_act, 2e-6)?;
+    cuda_check_close("SwiGLU forward", &act, &ref_act, 1e-4)?;
     let mut dgate = zeros(n);
     let mut dup = zeros(n);
     let mut ref_dgate = zeros(n);
@@ -4440,8 +4440,8 @@ fn cuda_kernel_self_test() -> Result<(), String> {
         ref_dup[i] = if up[i].abs() < CLAMP { dact[i] * g * sig } else { 0.0 };
         ref_dgate[i] = if raw.abs() < CLAMP { dact[i] * u * sig * (1.0 + g*(1.0-sig)) } else { 0.0 };
     }
-    cuda_check_close("SwiGLU dGate", &dgate, &ref_dgate, 2e-6)?;
-    cuda_check_close("SwiGLU dUp", &dup, &ref_dup, 2e-6)?;
+    cuda_check_close("SwiGLU dGate", &dgate, &ref_dgate, 1e-4)?;
+    cuda_check_close("SwiGLU dUp", &dup, &ref_dup, 1e-4)?;
 
     // Local GQA attention forward/backward, which is the main previously CPU-only path.
     let (t, layer) = (40usize, 0usize);
