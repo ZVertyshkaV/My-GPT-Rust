@@ -44,6 +44,7 @@ const ACCUM_STEPS: usize = 4; // четыре окна на один optimizer s
 const MEMORY_EVERY: usize = 64; // memory.txt получает лишь 1/64 окон, если файл достаточно длинный
 const EARLY_STOP_PATIENCE: usize = 20; // проверки раз в 200 шагов
 const EARLY_STOP_MIN_DELTA: f32 = 0.001;
+const CHECKPOINT_EVERY: usize = 25; // periodic checkpoint for long Colab sessions
 const LR: f32 = 0.0003; // ниже LR для длинных последовательностей и micro-batch=1
 const SFT_LR: f32 = 0.00005; // бережный fine-tuning поверх уже обученных весов
 const SFT_WARMUP: f32 = 50.0;
@@ -515,11 +516,54 @@ mod gpu {
     type CublasSgemm = unsafe extern "C" fn(H, i32, i32, i32, i32, i32,
         *const f32, *const f32, i32, *const f32, i32, *const f32, *mut f32, i32) -> i32;
 
+    #[cfg(windows)]
     #[link(name = "kernel32")]
     extern "system" {
         fn LoadLibraryW(name: *const u16) -> H;
         fn GetProcAddress(module: H, name: *const c_char) -> *mut c_void;
         fn FreeLibrary(module: H) -> i32;
+    }
+
+    #[cfg(target_os = "linux")]
+    #[link(name = "dl")]
+    extern "C" {
+        fn dlopen(filename: *const c_char, flags: i32) -> H;
+        fn dlsym(handle: H, symbol: *const c_char) -> *mut c_void;
+        fn dlclose(handle: H) -> i32;
+    }
+
+    #[cfg(windows)]
+    unsafe fn library(name: &str) -> H {
+        let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+        LoadLibraryW(wide.as_ptr())
+    }
+
+    #[cfg(target_os = "linux")]
+    unsafe fn library(name: &str) -> H {
+        use std::ffi::CString;
+        let Ok(name) = CString::new(name) else { return null_mut(); };
+        // RTLD_NOW | RTLD_LOCAL.
+        dlopen(name.as_ptr(), 2)
+    }
+
+    #[cfg(windows)]
+    unsafe fn get_proc_address(module: H, name: *const c_char) -> *mut c_void {
+        GetProcAddress(module, name)
+    }
+
+    #[cfg(target_os = "linux")]
+    unsafe fn get_proc_address(module: H, name: *const c_char) -> *mut c_void {
+        dlsym(module, name)
+    }
+
+    #[cfg(windows)]
+    unsafe fn free_library(module: H) {
+        let _ = FreeLibrary(module);
+    }
+
+    #[cfg(target_os = "linux")]
+    unsafe fn free_library(module: H) {
+        let _ = dlclose(module);
     }
 
     #[derive(Clone, Copy)]
@@ -562,13 +606,8 @@ mod gpu {
         if code == 0 { Ok(()) } else { Err(format!("{} вернул код {}", what, code)) }
     }
 
-    unsafe fn library(name: &str) -> H {
-        let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
-        LoadLibraryW(wide.as_ptr())
-    }
-
     unsafe fn symbol<T: Copy>(module: H, name: &'static [u8]) -> Result<T, String> {
-        let p = GetProcAddress(module, name.as_ptr().cast());
+        let p = get_proc_address(module, name.as_ptr().cast());
         if p.is_null() {
             return Err(format!("в CUDA DLL нет символа {}", CStr::from_bytes_until_nul(name).unwrap().to_string_lossy()));
         }
@@ -585,6 +624,7 @@ mod gpu {
 
     unsafe fn init() -> Result<Vec<Mutex<Gpu>>, String> {
         // Сопоставляем runtime и cuBLAS одной версии. Никакого OpenCL здесь нет.
+        #[cfg(windows)]
         let pairs = [
             ("cudart64_13.dll", "cublas64_13.dll", "CUDA 13"),
             ("cudart64_12.dll", "cublas64_12.dll", "CUDA 12"),
@@ -592,17 +632,25 @@ mod gpu {
             ("cudart64_102.dll", "cublas64_10.dll", "CUDA 10.2"),
             ("cudart64_101.dll", "cublas64_10.dll", "CUDA 10.1"),
         ];
+        #[cfg(target_os = "linux")]
+        let pairs = [
+            ("libcudart.so", "libcublas.so", "CUDA (Linux)"),
+            ("libcudart.so.13", "libcublas.so.13", "CUDA 13"),
+            ("libcudart.so.12", "libcublas.so.12", "CUDA 12"),
+            ("libcudart.so.11.0", "libcublas.so.11", "CUDA 11"),
+            ("libcudart.so.10.2", "libcublas.so.10", "CUDA 10.2"),
+        ];
         let mut loaded = None;
         for (rt_name, blas_name, version) in pairs {
             let rt = library(rt_name);
             if rt.is_null() { continue; }
             let blas = library(blas_name);
-            if blas.is_null() { FreeLibrary(rt); continue; }
+            if blas.is_null() { free_library(rt); continue; }
             loaded = Some((rt, blas, version));
             break;
         }
         let (runtime_module, cublas_module, version) = loaded.ok_or_else(||
-            "не найдены совместимые cudart64_*.dll и cublas64_*.dll. Установи CUDA Toolkit с компонентом cuBLAS и добавь его bin в PATH".to_string())?;
+            "не найдены совместимые CUDA Runtime и cuBLAS библиотеки (cudart/cublas). Установи CUDA Toolkit/runtime с cuBLAS и добавь каталог библиотек в LD_LIBRARY_PATH".to_string())?;
 
         let cuda_malloc = symbol::<CudaMalloc>(runtime_module, b"cudaMalloc\0")?;
         let cuda_free = symbol::<CudaFree>(runtime_module, b"cudaFree\0")?;
@@ -1595,6 +1643,11 @@ impl Model {
             }
         }
         for step in 1..=steps {
+            if let Ok(path) = std::env::var("VERTYSHKA_STOP_FILE") {
+                if !path.is_empty() && std::path::Path::new(&path).exists() {
+                    STOP_TRAINING.store(true, Ordering::Relaxed);
+                }
+            }
             if STOP_TRAINING.load(Ordering::Relaxed) {
                 eprintln!("\nОбучение остановлено. Сохраняю веса...");
                 break;
@@ -1658,6 +1711,10 @@ impl Model {
             let tokens_per_second = (BATCH * ACCUM_STEPS * BLOCK) as f32 / step_seconds;
             eprintln!("step {}/{} (global {}) loss {:.4} grad_norm {:.3e}  {:.1} с/шаг  {:.0} токенов/с  GPU GEMM={}",
                 step, steps, self.t, loss, grad_norm, step_seconds, tokens_per_second, gpu::gemm_count());
+            if step % CHECKPOINT_EVERY == 0 {
+                self.save_report();
+                eprintln!("checkpoint: {} (global step {})", BRAIN, self.t);
+            }
             let validation_due = if set.sft { step % 200 == 0 } else { self.t % 200 == 0 };
             if validation_due {
                 let val_loss = if set.val.is_empty() { None } else { self.validate(&mut workers[0], &set.val, &set.val_masks) };
@@ -3407,13 +3464,41 @@ fn main() {
         }
         None => println!("CUDA не собрана: работаю на CPU"),
     }
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let require_checkpoint = args.iter().any(|a| a == "--require-checkpoint");
+    let checkpoint_exists = std::path::Path::new(BRAIN).is_file();
     if model.load(BRAIN) {
         println!("Загружен {} (шаг {})", BRAIN, model.t);
-    } else if fs::metadata(BRAIN).is_ok() {
+    } else if checkpoint_exists {
+        if require_checkpoint {
+            eprintln!("ОШИБКА: найден {}, но он несовместим/повреждён или не совпадает с токенизатором. Существующий файл оставлен нетронутым; проверь tokens_v5.txt и vocab_v5.txt.", BRAIN);
+            return;
+        }
         backup_brain();
         println!("Checkpoint {} несовместим или повреждён. Старая копия сохранена; создана новая модель.", BRAIN);
     } else {
-        println!("Checkpoint {} не найден. Запущена новая необученная модель; сначала подготовь корпуса и выполни «обучи 1000».", BRAIN);
+        println!("Checkpoint {} не найден. Будет создан новый checkpoint после первых шагов.", BRAIN);
+    }
+
+    if let Some(pos) = args.iter().position(|a| a == "--train-to") {
+        let target = match args.get(pos + 1).and_then(|v| v.parse::<usize>().ok()) {
+            Some(v) if v > 0 => v,
+            _ => { eprintln!("ОШИБКА: после --train-to укажи положительное число шагов."); return; }
+        };
+        if model.t >= target as u64 {
+            println!("Целевой шаг уже достигнут: global step {} / {}.", model.t, target);
+            return;
+        }
+        let steps = target - model.t as usize;
+        println!("COLAB_AUTOTRAIN_START: global {} -> target {} ({} новых шагов)", model.t, target, steps);
+        let data = match load_data(None) {
+            Some(data) => data,
+            None => { eprintln!("ОШИБКА: не удалось загрузить оба учебных корпуса."); return; }
+        };
+        model.train(&data, steps);
+        model.save_report();
+        println!("COLAB_AUTOTRAIN_DONE: global step {} / {}", model.t, target);
+        return;
     }
     print_help();
 
