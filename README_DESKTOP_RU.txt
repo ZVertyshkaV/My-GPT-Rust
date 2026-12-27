@@ -63,7 +63,7 @@ SFT и чат
 ---------
 Скопируй пример и расширь его своими качественными диалогами:
 
-    Copy-Item .\\sft.example.jsonl .\\sft.jsonl
+    Copy-Item .\sft.example.jsonl .\sft.jsonl
 
 Создай/проверь формат sft.jsonl: одна строка на диалог, например:
 
