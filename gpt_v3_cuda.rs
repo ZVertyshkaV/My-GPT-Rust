@@ -2840,9 +2840,17 @@ fn execute_local_tool(name: &str, args: &HashMap<String, JsonValue>) -> Result<S
             if content.len() > 65536 { return Err("content is limited to 64 KiB".to_string()); }
             let root = workspace_root().map_err(|e| e.to_string())?;
             let path = root.join(&name);
-            if path.exists() {
-                let canonical = fs::canonicalize(&path).map_err(|e| e.to_string())?;
-                if !canonical.starts_with(&root) { return Err("path escapes workspace".to_string()); }
+            match fs::symlink_metadata(&path) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() {
+                        return Err("symbolic links and reparse points are not writable through tools".to_string());
+                    }
+                    let canonical = fs::canonicalize(&path).map_err(|e| e.to_string())?;
+                    if !canonical.starts_with(&root) { return Err("path escapes workspace".to_string()); }
+                    if !meta.is_file() { return Err("only regular workspace files can be overwritten".to_string()); }
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.to_string()),
             }
             fs::write(&path, content).map_err(|e| e.to_string())?;
             Ok(format!("saved workspace/{}", name))
