@@ -1,64 +1,94 @@
 VERTYSHKA_AI 1.0.1 — WINDOWS / POWERSHELL
 ==========================================
 
-Что собирается
---------------
+Файлы
+-----
 Vertyshka_AI.exe — графическое Windows-приложение.
-gpt_cuda.exe — отдельный Rust/CUDA-движок, который запускается GUI.
-Это два exe-файла. Для работы рядом также нужны словари, файлы корпуса/checkpoint
-и установленные CUDA Runtime + cuBLAS DLL. Один самодостаточный exe пока не создаётся.
+gpt_cuda.exe — Rust/CUDA-движок, который запускается GUI.
+Это два exe-файла, а не один самодостаточный бинарник. Рядом нужны словари,
+корпуса/checkpoint и CUDA Runtime + cuBLAS DLL.
 
-Подготовка
-----------
-1. Скачай или клонируй репозиторий.
-2. Установи Rust stable для MSVC x64 (нужен rustc в PATH).
-3. Установи NVIDIA-драйвер и CUDA Toolkit с Runtime и cuBLAS.
-4. Установи .NET Framework 4.8 Developer Pack либо Visual Studio Build Tools
-   с компонентом C# compiler / .NET desktop build tools.
-5. Проверь, что рядом с исходником есть vocab_v5.txt и tokens_v5.txt.
-6. Для обучения добавь UTF-8 файлы rus_corpus.txt и rust_corpus.txt.
-   Checkpoint модели хранится отдельно: brain_v6.bin (POCKET) или
-   brain_v6_full.bin (FULL). Эти файлы не входят в Git.
-
-Сборка и запуск — только PowerShell 7
--------------------------------------
+Сборка и запуск — PowerShell 7
+------------------------------
 Открой PowerShell 7 в корневой папке репозитория:
 
     Set-ExecutionPolicy -Scope Process Bypass -Force
 
-Обычная сборка POCKET и запуск:
+Собрать POCKET и запустить:
 
     .\build_desktop.ps1
 
-Сборка FULL и запуск:
+Собрать FULL и запустить:
 
     .\build_desktop.ps1 -Full
 
-Запуск уже собранного POCKET приложения; если exe отсутствует или был собран
-в другом режиме, скрипт автоматически пересоберёт нужный вариант:
+Запустить готовую сборку; при отсутствии exe или несовпадении режима будет
+автоматическая пересборка:
 
     .\Start_Vertyshka_AI.ps1
+
+Принудительная пересборка POCKET:
+
+    .\Start_Vertyshka_AI.ps1 -Rebuild
 
 Запуск FULL:
 
     .\Start_Vertyshka_AI.ps1 -Full
 
-Принудительная пересборка перед запуском:
+Ни один BAT/CMD-лаунчер не требуется. Сборку выполняют PowerShell-скрипты.
 
-    .\Start_Vertyshka_AI.ps1 -Rebuild
+Требования
+----------
+- Windows 10/11 x64 и PowerShell 7.
+- Rust stable MSVC x64 (rustc в PATH).
+- NVIDIA-драйвер и CUDA Toolkit с Runtime и cuBLAS DLL.
+- C# compiler: .NET Framework 4.8 Developer Pack или Visual Studio Build Tools
+  с .NET desktop build tools.
+- Словари vocab_v5.txt и tokens_v5.txt.
+- Для raw обучения: UTF-8 rus_corpus.txt и rust_corpus.txt.
+- Для диалогового SFT: локальный sft.jsonl в формате messages JSONL.
+- Checkpoint не входит в Git: brain_v6.bin (POCKET) или brain_v6_full.bin (FULL).
 
-Скрипты не вызывают cmd.exe и не используют BAT-файлы. Сборка компилирует
-Rust-движок в gpt_cuda.exe, затем C# GUI в Vertyshka_AI.exe.
+SFT и чат
+---------
+Создай sft.jsonl: одна строка на диалог, например:
 
-Что будет видно при ошибке
---------------------------
-Если не найден rustc, CUDA Runtime/cuBLAS DLL или csc.exe, PowerShell-скрипт
-останавливается с понятным сообщением. nvidia-smi сам по себе не подтверждает,
-что установлен CUDA Toolkit с cuBLAS.
+    {"messages":[{"role":"user","content":"Что такое Rust?"},{"role":"assistant","content":"Rust — системный язык программирования."}]}
+
+В окне приложения нажми «Диалоговое SFT · 1000» или введи:
+
+    sft sft.jsonl 1000
+
+После обучения обычный текст в окне отправляется через шаблон ролей assistant.
+Для raw completion используй команду «сгенерируй <текст>».
+
+Локальный API и инструменты
+---------------------------
+Введи в окне приложения:
+
+    api 8000
+
+Сервер доступен только на localhost:
+    http://127.0.0.1:8000/v1/chat/completions
+
+Проверка из PowerShell:
+
+    Invoke-RestMethod http://127.0.0.1:8000/health
+
+Остановка:
+
+    Invoke-RestMethod -Method Post http://127.0.0.1:8000/admin/shutdown
+
+Инструменты ограничены папкой workspace рядом с приложением: просмотр файлов,
+чтение/запись небольших текстовых файлов, системная информация и открытие файла
+в Notepad. Произвольные PowerShell/CMD команды не исполняются. API пока не
+поддерживает streaming/SSE, embeddings, images и произвольные пользовательские
+function schemas; запросы обслуживаются последовательно.
 
 Ограничение проверки
 --------------------
-Исходники и PowerShell-скрипты обновлены в GitHub, но Windows EXE здесь не собран:
-для фактической компиляции и запуска нужны Windows x64, Rust MSVC, C# compiler
-и установленный CUDA Toolkit. После локальной сборки сначала проверь, что в логе
-движка указано имя NVIDIA GPU; CUDA-сборка не должна молча переключаться на CPU.
+Исходники и PowerShell-скрипты находятся в GitHub, но итоговый Windows EXE
+нужно скомпилировать на самом ПК: требуется Windows x64, Rust MSVC, C# compiler
+и установленный CUDA Toolkit. Из этой Linux-среды я не запускал компилятор
+Windows и не могу подтвердить работу на GTX 1650. После локальной сборки
+убедись, что в логе движка показано имя NVIDIA GPU.
