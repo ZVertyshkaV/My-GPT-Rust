@@ -2029,7 +2029,7 @@ fn fill_window_masked(w: &mut Work, d: &[u16], mask: Option<&[u8]>, start: usize
 }
 
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 enum JsonValue { Object(HashMap<String, JsonValue>), Array(Vec<JsonValue>), String(String), Other(String) }
 
 fn valid_json_number(value: &str) -> bool {
@@ -2750,7 +2750,7 @@ fn t_workspace_path_guard() -> bool {
     let linked = root.join("linked.txt");
     let hardlink = fs::write(&original, b"private").and_then(|_| fs::hard_link(&original, &linked));
     let hardlink_blocked = match hardlink {
-        Ok(()) => fs::metadata(&linked).map(|meta| !workspace_file_has_single_link(&meta)).unwrap_or(false),
+        Ok(()) => fs::metadata(&linked).map(|meta| !workspace_file_has_single_link(&linked)).unwrap_or(false),
         Err(_) => false,
     };
 
@@ -3015,20 +3015,52 @@ fn replace_workspace_file(temporary: &std::path::Path, target: &std::path::Path)
     }
 }
 
-fn workspace_file_has_single_link(meta: &fs::Metadata) -> bool {
-    use std::os::windows::fs::MetadataExt;
-    meta.number_of_links() <= 1
+#[cfg(windows)]
+#[repr(C)]
+struct ByHandleFileInformation {
+    file_attributes: u32,
+    creation_time_low: u32,
+    creation_time_high: u32,
+    last_access_time_low: u32,
+    last_access_time_high: u32,
+    last_write_time_low: u32,
+    last_write_time_high: u32,
+    volume_serial_number: u32,
+    file_size_high: u32,
+    file_size_low: u32,
+    number_of_links: u32,
+    file_index_high: u32,
+    file_index_low: u32,
+}
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetFileInformationByHandle(
+        file: *mut std::ffi::c_void,
+        info: *mut ByHandleFileInformation,
+    ) -> i32;
+}
+
+#[cfg(windows)]
+fn workspace_file_has_single_link(path: &std::path::Path) -> bool {
+    use std::os::windows::io::AsRawHandle;
+    let file = match File::open(path) { Ok(f) => f, Err(_) => return false };
+    let mut info = std::mem::MaybeUninit::<ByHandleFileInformation>::uninit();
+    let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle() as *mut _, info.as_mut_ptr()) };
+    if ok == 0 { return false; }
+    unsafe { info.assume_init().number_of_links <= 1 }
 }
 
 #[cfg(unix)]
-fn workspace_file_has_single_link(meta: &fs::Metadata) -> bool {
+fn workspace_file_has_single_link(path: &std::path::Path) -> bool {
     use std::os::unix::fs::MetadataExt;
-    meta.nlink() <= 1
+    fs::metadata(path).map(|meta| meta.nlink() <= 1).unwrap_or(false)
 }
 
 #[cfg(not(any(windows, unix)))]
-fn workspace_file_has_single_link(meta: &fs::Metadata) -> bool {
-    let _ = meta;
+fn workspace_file_has_single_link(path: &std::path::Path) -> bool {
+    let _ = path;
     true
 }
 
