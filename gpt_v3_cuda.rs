@@ -993,7 +993,7 @@ impl Work {
             dgate: big(train, BLOCK * F), dup: big(train, BLOCK * F), dact: big(train, BLOCK * F),
             dlogits: big(train, BLOCK * VOCAB),
             grad: big(train, TOTAL),
-            idx: Vec::with_capacity(BLOCK), tgt: Vec::with_capacity(BLOCK), mask: zeros(BLOCK),
+            idx: Vec::with_capacity(BLOCK), tgt: Vec::with_capacity(BLOCK), mask: vec![1.0; BLOCK],
             loss: 0.0,
         }
     }
