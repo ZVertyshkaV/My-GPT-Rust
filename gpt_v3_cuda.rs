@@ -1366,6 +1366,125 @@ struct Model {
     rng: Rng,
 }
 
+
+struct KvLayer { k: Vec<f32>, v: Vec<f32> }
+
+/// Prefill вычисляет prompt обычным batched forward и переносит все K/V в cache.
+fn prefill_kv(p: &[f32], tokens: &[usize], cache: &mut [KvLayer]) -> Vec<f32> {
+    let mut w = Work::new(false);
+    w.idx.extend_from_slice(tokens);
+    forward(p, &mut w);
+    let t = tokens.len();
+    for (dst, src) in cache.iter_mut().zip(w.layers.iter()) {
+        dst.k.clear();
+        dst.v.clear();
+        dst.k.extend_from_slice(&src.k[..t * KV]);
+        dst.v.extend_from_slice(&src.v[..t * KV]);
+    }
+    w.logits[(t - 1) * VOCAB..t * VOCAB].to_vec()
+}
+
+/// Один decode-token: пересчитывает только текущий токен, используя сохранённые K/V
+/// отдельно для каждого прохода Loop Transformer.
+fn forward_token(p: &[f32], token: usize, position: usize,
+    cache: &mut [KvLayer], rope_table: &[(f32, f32)]) -> Vec<f32> {
+    let _ = gpu::sync_weights(p);
+    let mut x = p[EMB + token * D..EMB + (token + 1) * D].to_vec();
+    let mut attn_state = vec![0.0f32; D];
+    let scale = 1.0 / (HD as f32).sqrt();
+
+    for pass in 0..N_LAYER * LOOP {
+        let l = pass % N_LAYER;
+        let o = layout(l);
+
+        let mut h1 = vec![0.0f32; D];
+        let mut r1 = vec![0.0f32; 1];
+        let mut n1 = vec![0.0f32; D];
+        rmsnorm(&p[o.norm1..o.norm1 + D], &x, &mut h1, &mut r1, &mut n1);
+
+        let mut qr = vec![0.0f32; D];
+        let mut kr = vec![0.0f32; KV];
+        let mut v = vec![0.0f32; KV];
+        linear(&p[o.wq..o.wq + D * D], &n1, &mut qr, D, D);
+        linear(&p[o.wk..o.wk + KV * D], &n1, &mut kr, D, KV);
+        linear(&p[o.wv..o.wv + KV * D], &n1, &mut v, D, KV);
+
+        let mut qhat = vec![0.0f32; D];
+        let mut qstd = vec![0.0f32; N_HEAD];
+        let mut q = vec![0.0f32; D];
+        rmsnorm(&p[o.qn..o.qn + HD], &qr, &mut qhat, &mut qstd, &mut q);
+
+        let mut khat = vec![0.0f32; KV];
+        let mut kstd = vec![0.0f32; N_KV];
+        let mut k = vec![0.0f32; KV];
+        rmsnorm(&p[o.kn..o.kn + HD], &kr, &mut khat, &mut kstd, &mut k);
+
+        let rope_pos = &rope_table[position * HD / 2..(position + 1) * HD / 2];
+        for head in q.chunks_exact_mut(HD) { rope(head, rope_pos, 1.0); }
+        for head in k.chunks_exact_mut(HD) { rope(head, rope_pos, 1.0); }
+
+        let layer_cache = &mut cache[pass];
+        layer_cache.k.extend_from_slice(&k);
+        layer_cache.v.extend_from_slice(&v);
+        let cached_tokens = layer_cache.k.len() / KV;
+        let first = if is_local(l) { cached_tokens.saturating_sub(WINDOW) } else { 0 };
+        let mut ao = vec![0.0f32; D];
+
+        for h in 0..N_HEAD {
+            let kv_head = h / (N_HEAD / N_KV);
+            let qh = &q[h * HD..(h + 1) * HD];
+            let mut scores = Vec::with_capacity(cached_tokens - first);
+            for j in first..cached_tokens {
+                let base = j * KV + kv_head * HD;
+                scores.push(dot(qh, &layer_cache.k[base..base + HD]) * scale);
+            }
+            softmax(&mut scores);
+            for (offset, &prob) in scores.iter().enumerate() {
+                let j = first + offset;
+                let base = j * KV + kv_head * HD;
+                axpy(prob, &layer_cache.v[base..base + HD], &mut ao[h * HD..(h + 1) * HD]);
+            }
+        }
+
+        let mut proj = vec![0.0f32; D];
+        linear(&p[o.wo..o.wo + D * D], &ao, &mut proj, D, D);
+        let mut gate = vec![1.0f32; D];
+        if is_gated(l) {
+            linear(&p[o.wg..o.wg + D * D], &n1, &mut gate, D, D);
+            gate.iter_mut().for_each(|v| *v = sigmoid(*v));
+        }
+        for i in 0..D {
+            attn_state[i] = gate[i] * proj[i] + ATTN_RES * attn_state[i];
+            x[i] += attn_state[i];
+        }
+
+        let mut h2 = vec![0.0f32; D];
+        let mut r2 = vec![0.0f32; 1];
+        let mut n2 = vec![0.0f32; D];
+        rmsnorm(&p[o.norm2..o.norm2 + D], &x, &mut h2, &mut r2, &mut n2);
+        let mut fg = vec![0.0f32; F];
+        let mut up = vec![0.0f32; F];
+        let mut act = vec![0.0f32; F];
+        linear(&p[o.gate..o.gate + F * D], &n2, &mut fg, D, F);
+        linear(&p[o.up..o.up + F * D], &n2, &mut up, D, F);
+        for i in 0..F {
+            let g = fg[i].clamp(-CLAMP, CLAMP);
+            act[i] = g * sigmoid(g) * up[i].clamp(-CLAMP, CLAMP);
+        }
+        let mut down = vec![0.0f32; D];
+        linear(&p[o.down..o.down + D * F], &act, &mut down, F, D);
+        axpy(1.0, &down, &mut x);
+    }
+
+    let mut hat = vec![0.0f32; D];
+    let mut rstd = vec![0.0f32; 1];
+    let mut lnf = vec![0.0f32; D];
+    rmsnorm(&p[LNF..LNF + D], &x, &mut hat, &mut rstd, &mut lnf);
+    let mut logits = vec![0.0f32; VOCAB];
+    linear(&p[HEAD..HEAD + VOCAB * D], &lnf, &mut logits, D, VOCAB);
+    logits
+}
+
 impl Model {
     fn new() -> Self {
         let mut rng = Rng::new();
@@ -1545,53 +1664,60 @@ impl Model {
     // === GENERATE ===
     fn generate(&mut self, prompt: &[usize], max_new: usize, temp: f32, top_k: usize) -> Vec<usize> {
         let generation_started = Instant::now();
-        let mut w = Work::new(false);
         let mut seq = if prompt.is_empty() { vec![1] } else { prompt.to_vec() };
         let first = seq.len();
+        let mut context = seq[seq.len().saturating_sub(BLOCK)..].to_vec();
+        let mut cache: Vec<KvLayer> = (0..N_LAYER * LOOP)
+            .map(|_| KvLayer { k: Vec::with_capacity(BLOCK * KV), v: Vec::with_capacity(BLOCK * KV) })
+            .collect();
+        let mut logits = prefill_kv(&self.p, &context, &mut cache);
+        let rope = rope_table(CTX);
         let mut top: Vec<(f32, usize)> = Vec::with_capacity(VOCAB);
+
         for _ in 0..max_new {
-            let start = seq.len().saturating_sub(BLOCK);
-            w.idx.clear();
-            w.idx.extend_from_slice(&seq[start..]);
-            forward(&self.p, &mut w);
-            let last = (w.idx.len() - 1) * VOCAB;
             top.clear();
             let recent_start = seq.len().saturating_sub(BLOCK);
             let mut seen = std::collections::HashSet::new();
             seen.extend(seq[recent_start..].iter().copied());
-            top.extend(w.logits[last..last + VOCAB].iter().enumerate()
+            top.extend(logits.iter().enumerate()
                 .filter(|(id, _)| bpe().is_generatable(*id))
                 .map(|(id, &logit)| {
-                    let adjusted = if seen.contains(&id) { if logit >= 0.0 { logit / 1.05 } else { logit * 1.05 } } else { logit };
+                    let adjusted = if seen.contains(&id) {
+                        if logit >= 0.0 { logit / 1.05 } else { logit * 1.05 }
+                    } else { logit };
                     (adjusted, id)
                 }));
-            if top.is_empty() {
-                break;
-            }
+            if top.is_empty() { break; }
             top.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
             top.truncate(top_k.max(1).min(top.len()));
             let mx = top[0].0;
-            let probs: Vec<f32> = top.iter().map(|x| ((x.0-mx)/temp.max(0.05)).exp()).collect();
+            let probs: Vec<f32> = top.iter().map(|x| ((x.0 - mx) / temp.max(0.05)).exp()).collect();
             let denom: f32 = probs.iter().sum();
             if !(denom > 0.0) { break; }
-            for (x,pr) in top.iter_mut().zip(probs) { x.0=pr; }
+            for (x, pr) in top.iter_mut().zip(probs) { x.0 = pr; }
             let mut r = self.rng.uniform() * top.iter().map(|x| x.0).sum::<f32>();
             let mut pick = top[0].1;
             for &(pr, v) in &top {
-                if r < pr {
-                    pick = v;
-                    break;
-                }
+                if r < pr { pick = v; break; }
                 r -= pr;
             }
-            if pick == 3 {
-                break;
-            }
+            if pick == 3 { break; }
             seq.push(pick);
+
+            if context.len() < BLOCK {
+                logits = forward_token(&self.p, pick, context.len(), &mut cache, &rope);
+                context.push(pick);
+            } else {
+                // На границе контекста сдвигаем окно и строим cache заново,
+                // чтобы RoPE позиции соответствовали новому скользящему контексту.
+                context = seq[seq.len() - BLOCK..].to_vec();
+                logits = prefill_kv(&self.p, &context, &mut cache);
+            }
         }
+
         let generated = seq.len().saturating_sub(first.min(seq.len()));
         let elapsed = generation_started.elapsed().as_secs_f32().max(1e-6);
-        eprintln!("generation: {} токенов за {:.2} с ({:.1} токенов/с; без KV-cache)",
+        eprintln!("generation: {} токенов за {:.2} с ({:.1} токенов/с; KV-cache включён)",
             generated, elapsed, generated as f32 / elapsed);
         seq.split_off(first.min(seq.len()))
     }
