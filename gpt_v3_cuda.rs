@@ -1526,25 +1526,32 @@ impl Model {
 
     // === TRAIN ===
     /// Окна берутся по очереди из источников (код, русский, память)
-    fn validate(&self, w: &mut Work, val: &[(String, Vec<u16>)]) -> Option<f32> {
+    fn validate(&self, w: &mut Work, val: &[(String, Vec<u16>)], masks: &[Option<Vec<u8>>]) -> Option<f32> {
         if val.is_empty() {
             eprintln!("validation недоступна: отложенных данных недостаточно");
             return None;
         }
         let mut total = 0.0f32;
         let mut domains = 0usize;
-        for (name, d) in val {
+        for (index, (name, d)) in val.iter().enumerate() {
             if d.len() <= BLOCK + 1 {
                 eprintln!("validation {} пропущена: слишком короткий отложенный фрагмент", name);
                 continue;
             }
+            let mask = masks.get(index).and_then(|m| m.as_deref());
             let max_start = d.len() - BLOCK - 1;
             let mut sum = 0.0f32;
             for k in 0..8 {
                 let start = k * max_start / 7;
-                fill_window(w, d, start);
+                fill_window_masked(w, d, mask, start);
                 forward(&self.p, w);
-                let loss = cross_entropy(&w.logits[..BLOCK * VOCAB], &w.tgt, &mut w.dlogits[..BLOCK * VOCAB], 1.0);
+                let loss = cross_entropy_masked(
+                    &w.logits[..BLOCK * VOCAB],
+                    &w.tgt,
+                    &mut w.dlogits[..BLOCK * VOCAB],
+                    &w.mask[..BLOCK],
+                    1.0,
+                );
                 if !loss.is_finite() {
                     eprintln!("validation {} вернула NaN/Inf", name);
                     return None;
@@ -1570,8 +1577,8 @@ impl Model {
         let mut turn = 0usize;
         let mut clock = Instant::now();
         let best_path = format!("{}.best.bin", BRAIN);
-        if set.sft { println!("Режим SFT: loss и градиенты учитывают только assistant target tokens; validation отключена для этого набора."); }
-        let mut best_val = if set.sft { None } else { self.validate(&mut workers[0], &set.val) };
+        if set.sft { println!("Режим SFT: loss, validation и градиенты учитывают только assistant target tokens."); }
+        let mut best_val = if set.val.is_empty() { None } else { self.validate(&mut workers[0], &set.val, &set.val_masks) };
         let mut stale_checks = 0usize;
         if best_val.is_some() {
             if let Err(e) = self.save(&best_path) {
