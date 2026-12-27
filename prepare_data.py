@@ -1,4 +1,5 @@
-"""Build UTF-8 pretraining corpora from public Rust repositories and RusLit.
+"""Build UTF-8 pretraining corpora (capped below the Rust engine's 500 MiB limit)
+from public Rust repositories and RusLit.
 
 Examples:
   python prepare_data.py --only both --output-dir /content/corpus --work-dir /content/repos
@@ -46,13 +47,16 @@ def clone(repo: str, work_dir: Path) -> Path | None:
 
     if git_dir.is_dir():
         check = subprocess.run(
-            ["git", "-C", str(target), "rev-parse", "--is-inside-work-tree"],
+            ["git", "-C", str(target), "status", "--porcelain", "--untracked-files=no"],
             text=True,
             capture_output=True,
         )
-        if check.returncode == 0:
+        # A clone interrupted during checkout can still contain a valid .git
+        # directory; a clean tracked working tree is required before reuse.
+        if check.returncode == 0 and not check.stdout.strip():
             print(f"Использую уже загруженный репозиторий: {repo}", flush=True)
             return target
+        print(f"Обнаружен неполный/изменённый клон {repo}; скачиваю заново.", flush=True)
         shutil.rmtree(target, ignore_errors=True)
 
     print(f"Скачиваю {repo} ...", flush=True)
