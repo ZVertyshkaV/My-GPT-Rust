@@ -7,6 +7,7 @@ $ErrorActionPreference = 'Stop'
 Set-Location -LiteralPath $PSScriptRoot
 
 $exe = Join-Path $PSScriptRoot 'Vertyshka_AI.exe'
+$engineExe = Join-Path $PSScriptRoot 'gpt_cuda.exe'
 $build = Join-Path $PSScriptRoot 'build_desktop.ps1'
 $modeFile = Join-Path $PSScriptRoot '.vertyshka-build-mode'
 $requestedMode = if ($Full) { 'FULL' } else { 'POCKET' }
@@ -16,7 +17,7 @@ if (Test-Path -LiteralPath $modeFile) {
 }
 
 # Не запускаем GUI в одном режиме, когда Rust EXE был собран в другом.
-$mustBuild = $Rebuild -or -not (Test-Path -LiteralPath $exe) -or $builtMode -ne $requestedMode
+$mustBuild = $Rebuild -or -not (Test-Path -LiteralPath $exe) -or -not (Test-Path -LiteralPath $engineExe) -or $builtMode -ne $requestedMode
 if ($mustBuild) {
     if (-not (Test-Path -LiteralPath $build)) {
         throw "Не найден PowerShell-скрипт сборки: $build"
