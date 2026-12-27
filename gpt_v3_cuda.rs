@@ -2472,6 +2472,47 @@ fn t_attention() -> bool {
         && dv.iter().any(|x| x.abs() > 0.0)
 }
 
+fn t_kv_cache_equivalence() -> bool {
+    let mut p = zeros(TOTAL);
+    for (i, value) in p.iter_mut().enumerate() {
+        *value = (((i * 37) % 1009) as f32 - 504.0) * 0.00001;
+    }
+    for l in 0..N_LAYER {
+        let o = layout(l);
+        p[o.norm1..o.norm1 + D].fill(1.0);
+        p[o.qn..o.wq].fill(1.0);
+        p[o.norm2..o.norm2 + D].fill(1.0);
+    }
+    p[LNF..HEAD].fill(1.0);
+
+    let prompt = encode("hello test");
+    if prompt.len() < 2 || prompt.len() + 1 >= BLOCK { return false; }
+    let mut full = Work::new(false);
+    full.idx = prompt.clone();
+    forward(&p, &mut full);
+    let expected_prefill = full.logits[(prompt.len() - 1) * VOCAB..prompt.len() * VOCAB].to_vec();
+
+    let mut cache: Vec<KvLayer> = (0..N_LAYER * LOOP)
+        .map(|_| KvLayer { k: Vec::new(), v: Vec::new() }).collect();
+    let actual_prefill = prefill_kv(&p, &prompt, &mut cache);
+    if !expected_prefill.iter().zip(&actual_prefill).all(|(a, b)| (a - b).abs() < 1e-4) {
+        return false;
+    }
+
+    let next = encode("!");
+    let Some(&next_token) = next.first() else { return false; };
+    let rope = rope_table(CTX);
+    let actual_next = forward_token(&p, next_token, prompt.len(), &mut cache, &rope);
+
+    let mut full_next = Work::new(false);
+    full_next.idx = prompt;
+    full_next.idx.push(next_token);
+    forward(&p, &mut full_next);
+    let t = full_next.idx.len();
+    let expected_next = &full_next.logits[(t - 1) * VOCAB..t * VOCAB];
+    expected_next.iter().zip(&actual_next).all(|(a, b)| (a - b).abs() < 2e-3)
+}
+
 fn t_masked_loss() -> bool {
     let logits = vec![0.0f32; 2 * VOCAB];
     let targets = [17usize, 23usize];
@@ -2565,12 +2606,13 @@ fn t_model() -> bool {
 }
 
 fn self_test() -> bool {
-    let tests: [(&str, fn() -> bool); 12] = [
+    let tests: [(&str, fn() -> bool); 13] = [
         ("tokenizer", t_tokenizer), ("generation tokens", t_generation_tokens),
         ("parameter count", t_parameter_count), ("morph", t_morph),
         ("rmsnorm", t_rmsnorm), ("rope", t_rope), ("softmax", t_softmax),
         ("adam", t_adam), ("assistant loss mask", t_masked_loss), ("SFT JSONL parser", t_sft_json_parser),
         ("workspace path guard", t_workspace_path_guard),
+        ("KV cache equivalence", t_kv_cache_equivalence),
         ("attention forward+backward", t_attention),
     ];
     let mut all = true;
@@ -2596,6 +2638,7 @@ mod tests {
     #[test] fn assistant_loss_mask() { assert!(t_masked_loss()); }
     #[test] fn sft_jsonl_parser() { assert!(t_sft_json_parser()); }
     #[test] fn workspace_path_guard() { assert!(t_workspace_path_guard()); }
+    #[test] fn kv_cache_equivalence() { assert!(t_kv_cache_equivalence()); }
     #[test] fn attention() { assert!(t_attention()); }
     #[cfg(cuda)]
     #[test]
