@@ -784,6 +784,9 @@ namespace GPTDesktop
                 SetEngineBadge("●  Движок: запуск", TextMuted);
                 var psi = new ProcessStartInfo();
                 psi.FileName = exe;
+                // Refuse to silently replace an existing incompatible checkpoint.
+                // With no checkpoint this flag still permits a fresh first run.
+                psi.Arguments = "--require-checkpoint";
                 psi.WorkingDirectory = baseDir;
                 psi.UseShellExecute = false;
                 psi.CreateNoWindow = true;
