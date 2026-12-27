@@ -1,0 +1,89 @@
+name: Vertyshka_AI Windows x64 build
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install stable Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build CUDA-enabled Rust engine and Windows GUI
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          rustc --version
+
+          # CUDA/cuBLAS are loaded dynamically at runtime. Compilation does not
+          # need the CUDA Toolkit installed on the hosted runner.
+          rustc -O --edition 2021 -C target-cpu=x86-64 --cfg cuda .\gpt_v3_cuda.rs -o .\gpt_cuda.exe
+          if ($LASTEXITCODE -ne 0 -or -not (Test-Path .\gpt_cuda.exe)) {
+              throw 'Rust CUDA-enabled engine build failed.'
+          }
+
+          $candidates = @(
+              (Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'),
+              (Join-Path $env:WINDIR 'Microsoft.NET\Framework\v4.0.30319\csc.exe')
+          )
+          $csc = $candidates | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+          if (-not $csc) {
+              $command = Get-Command csc.exe -ErrorAction SilentlyContinue
+              if ($command) { $csc = $command.Source }
+          }
+          if (-not $csc) {
+              $vs = Join-Path $env:ProgramFiles 'Microsoft Visual Studio'
+              if (Test-Path $vs) {
+                  $csc = Get-ChildItem -LiteralPath $vs -Filter csc.exe -File -Recurse -ErrorAction SilentlyContinue |
+                      Where-Object { $_.FullName -match 'Roslyn' } |
+                      Select-Object -First 1 -ExpandProperty FullName
+              }
+          }
+          if (-not $csc) { throw 'C# compiler csc.exe was not found on windows-latest.' }
+
+          & $csc /nologo /target:winexe /platform:x64 /out:Vertyshka_AI.exe /reference:System.dll /reference:System.Core.dll /reference:System.Drawing.dll /reference:System.Windows.Forms.dll .\GPT_Desktop.cs
+          if ($LASTEXITCODE -ne 0 -or -not (Test-Path .\Vertyshka_AI.exe)) {
+              throw 'Vertyshka_AI GUI build failed.'
+          }
+
+      - name: Package portable folder
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $package = Join-Path $PWD 'dist\Vertyshka_AI-Windows-x64'
+          New-Item -ItemType Directory -Force -Path $package | Out-Null
+          $files = @(
+              'Vertyshka_AI.exe',
+              'gpt_cuda.exe',
+              'GPT_Desktop.cs',
+              'gpt_v3_cuda.rs',
+              'build_cuda.ps1',
+              'build_desktop.ps1',
+              'Start_Vertyshka_AI.ps1',
+              'vocab_v5.txt',
+              'tokens_v5.txt',
+              'README_DESKTOP_RU.txt'
+          )
+          foreach ($file in $files) {
+              if (-not (Test-Path -LiteralPath $file)) { throw "Required package file is missing: $file" }
+              Copy-Item -LiteralPath $file -Destination $package
+          }
+          Set-Content -LiteralPath (Join-Path $package '.vertyshka-build-mode') -Value 'POCKET' -Encoding Ascii
+          Compress-Archive -Path (Join-Path $package '*') -DestinationPath (Join-Path $PWD 'dist\Vertyshka_AI-Windows-x64.zip') -Force
+
+      - name: Upload Windows executables
+        uses: actions/upload-artifact@v4
+        with:
+          name: Vertyshka_AI-Windows-x64
+          path: dist/Vertyshka_AI-Windows-x64.zip
+          if-no-files-found: error
+          retention-days: 30
