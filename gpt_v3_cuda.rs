@@ -1649,8 +1649,8 @@ impl Model {
             let tokens_per_second = (BATCH * ACCUM_STEPS * BLOCK) as f32 / step_seconds;
             eprintln!("step {}/{} (global {}) loss {:.4} grad_norm {:.3e}  {:.1} с/шаг  {:.0} токенов/с  GPU GEMM={}",
                 step, steps, self.t, loss, grad_norm, step_seconds, tokens_per_second, gpu::gemm_count());
-            if self.t % 200 == 0 {
-                let val_loss = if set.sft { None } else { self.validate(&mut workers[0], &set.val) };
+            if if set.sft { step % 200 == 0 } else { self.t % 200 == 0 } {
+                let val_loss = if set.val.is_empty() { None } else { self.validate(&mut workers[0], &set.val, &set.val_masks) };
                 if let Some(current) = val_loss {
                     if best_val.map_or(true, |best| current < best - EARLY_STOP_MIN_DELTA) {
                         best_val = Some(current);
@@ -1677,7 +1677,7 @@ impl Model {
             clock = Instant::now();
         }
         eprintln!();
-        if !set.sft { self.validate(&mut workers[0], &set.val); }
+        if !set.val.is_empty() { self.validate(&mut workers[0], &set.val, &set.val_masks); }
         self.save_report();
     }
 
