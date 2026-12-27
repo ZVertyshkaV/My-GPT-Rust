@@ -4269,6 +4269,9 @@ fn cuda_kernel_self_test() -> Result<(), String> {
         }
     }
     cuda_check_close("attention softmax backward", &ds, &ref_ds, 4e-5)?;
+    if !t_attention() {
+        return Err("integrated global GQA attention forward/backward differs from CPU reference".to_string());
+    }
 
     // RMSNorm forward and backward.
     let (norm_rows, dim) = (9usize, HD);
