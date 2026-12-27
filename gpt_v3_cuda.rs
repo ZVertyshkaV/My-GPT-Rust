@@ -1812,7 +1812,38 @@ impl Model {
     // === IO (save/load) ===
     /// Заголовок, затем строки p, m, v; запись через tmp + rename
     fn save(&self, path: &str) -> io::Result<()> {
-        let tmp = format!("{}.tmp", path);
+        // Serialize writers across independent Colab processes. flock is released
+        // automatically by the OS if a process exits or crashes.
+        #[cfg(target_os = "linux")]
+        let _checkpoint_lock = {
+            use std::os::unix::io::AsRawFd;
+            extern "C" { fn flock(fd: i32, operation: i32) -> i32; }
+            let lock_path = format!("{}.lock", path);
+            let lock = OpenOptions::new().create(true).read(true).write(true).open(lock_path)?;
+            if unsafe { flock(lock.as_raw_fd(), 2) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            lock
+        };
+
+        // A slower/older duplicate trainer must never overwrite a newer checkpoint.
+        if let Ok(file) = File::open(path) {
+            let mut reader = io::BufReader::new(file);
+            let mut header = String::new();
+            if reader.read_line(&mut header).is_ok() {
+                let fields: Vec<&str> = header.split_whitespace().collect();
+                if fields.len() >= 3 && fields[0] == VERSION {
+                    if let Ok(existing_step) = fields[2].parse::<u64>() {
+                        if existing_step > self.t {
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+        }
+
+        // Unique temporary file prevents two processes from truncating the same .tmp.
+        let tmp = format!("{}.tmp.{}", path, std::process::id());
         let fingerprint = tokenizer_fingerprint().ok_or_else(|| io::Error::new(
             io::ErrorKind::InvalidData, "не удалось вычислить отпечаток токенизатора"
         ))?;
