@@ -805,6 +805,7 @@ mod gpu {
         // Один общий cuBLAS handle, stream и комплект буферов.
         // Четыре CPU-воркера параллельно готовят окна и градиенты, а GPU-команды
         // проходят через одну защищённую очередь. Так уменьшается расход VRAM.
+        let kernels_enabled = kernels.is_some();
         let mut workers = Vec::with_capacity(1);
         for _ in 0..1 {
             let mut handle = null_mut();
@@ -852,7 +853,7 @@ mod gpu {
                 name: format!("NVIDIA CUDA/cuBLAS {} ({} устройств; {}; native CUDA kernels {})",
                     version, count,
                     if tensor_cores_enabled { "Tensor Cores FAST_16F; FP32 storage/accumulation" } else { "FP32 SGEMM fallback" },
-                    if kernels.is_some() { "ON" } else { "OFF (CPU fallback)" }),
+                    if kernels_enabled { "ON" } else { "OFF (CPU fallback)" }),
             }));
         }
         Ok(workers)
@@ -915,11 +916,15 @@ mod gpu {
         let rows = dy.len() / dim;
         if grad.len() < dim || hat.len() < dy.len() || rstd.len() < rows || dx.len() < dy.len() { return false; }
         let mut grad_out = vec![0.0f32; dim];
+        let mut dx_out = dx.to_vec();
         let ok = with_kernels(|k| unsafe {
             (k.rmsnorm_back)(gamma.as_ptr(), grad.as_ptr(), hat.as_ptr(), rstd.as_ptr(),
-                dy.as_ptr(), dx.as_mut_ptr(), grad_out.as_mut_ptr(), rows as i32, dim as i32) == 0
+                dy.as_ptr(), dx_out.as_mut_ptr(), grad_out.as_mut_ptr(), rows as i32, dim as i32) == 0
         });
-        if ok { grad[..dim].copy_from_slice(&grad_out); }
+        if ok {
+            dx.copy_from_slice(&dx_out);
+            grad[..dim].copy_from_slice(&grad_out);
+        }
         ok
     }
 
@@ -927,10 +932,13 @@ mod gpu {
         if heads == 0 || dim == 0 || x.len() % (heads * dim) != 0 { return false; }
         let tokens = x.len() / (heads * dim);
         if table.len() < tokens * dim / 2 { return false; }
-        with_kernels(|k| unsafe {
-            (k.rope)(x.as_mut_ptr(), table.as_ptr().cast(), tokens as i32,
+        let mut out = x.to_vec();
+        let ok = with_kernels(|k| unsafe {
+            (k.rope)(out.as_mut_ptr(), table.as_ptr().cast(), tokens as i32,
                 heads as i32, dim as i32, sign) == 0
-        })
+        });
+        if ok { x.copy_from_slice(&out); }
+        ok
     }
 
     pub fn cross_entropy_masked(logits: &[f32], targets: &[usize], dl: &mut [f32],
@@ -995,12 +1003,21 @@ mod gpu {
         dout: &[f32], dq: &mut [f32], dk: &mut [f32], dv: &mut [f32],
         t: usize, scale: f32) -> bool {
         if t == 0 || t > super::BLOCK { return false; }
-        with_kernels(|kernels| unsafe {
+        let mut dq_out = vec![0.0f32; dq.len()];
+        let mut dk_out = vec![0.0f32; dk.len()];
+        let mut dv_out = vec![0.0f32; dv.len()];
+        let ok = with_kernels(|kernels| unsafe {
             (kernels.local_attention_backward)(q.as_ptr(), k.as_ptr(), v.as_ptr(),
-                att.as_ptr(), dout.as_ptr(), dq.as_mut_ptr(), dk.as_mut_ptr(), dv.as_mut_ptr(),
+                att.as_ptr(), dout.as_ptr(), dq_out.as_mut_ptr(), dk_out.as_mut_ptr(), dv_out.as_mut_ptr(),
                 t as i32, super::N_HEAD as i32, super::N_KV as i32, super::HD as i32,
                 super::BLOCK as i32, super::WINDOW as i32, scale) == 0
-        })
+        });
+        if ok {
+            dq.copy_from_slice(&dq_out);
+            dk.copy_from_slice(&dk_out);
+            dv.copy_from_slice(&dv_out);
+        }
+        ok
     }
 
     pub fn set_worker(index: usize) {
