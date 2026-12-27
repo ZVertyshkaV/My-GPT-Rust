@@ -1,5 +1,6 @@
 param(
-    [switch]$Full
+    [switch]$Full,
+    [switch]$NoLaunch
 )
 
 $ErrorActionPreference = 'Stop'
@@ -36,7 +37,7 @@ if (-not $csc) {
 }
 
 $guiSource = Join-Path $PSScriptRoot 'GPT_Desktop.cs'
-$guiExe = Join-Path $PSScriptRoot 'GPT_Desktop.exe'
+$guiExe = Join-Path $PSScriptRoot 'Vertyshka_AI.exe'
 if (-not (Test-Path $guiSource)) { throw "Не найден $guiSource" }
 & $csc /nologo /target:winexe /platform:x64 "/out:$guiExe" /reference:System.dll /reference:System.Core.dll /reference:System.Drawing.dll /reference:System.Windows.Forms.dll $guiSource
 if ($LASTEXITCODE -ne 0 -or -not (Test-Path $guiExe)) {
@@ -45,10 +46,13 @@ if ($LASTEXITCODE -ne 0 -or -not (Test-Path $guiExe)) {
 
 Write-Host ''
 Write-Host 'ГОТОВО!' -ForegroundColor Green
-Write-Host "Графическое приложение: $guiExe" -ForegroundColor Green
-Write-Host 'Запускаю GPT_Desktop.exe...' -ForegroundColor Green
-if ($Full) {
-    Start-Process -FilePath $guiExe -WorkingDirectory $PSScriptRoot -ArgumentList '-full'
-} else {
-    Start-Process -FilePath $guiExe -WorkingDirectory $PSScriptRoot
+Write-Host "Приложение: $guiExe" -ForegroundColor Green
+Write-Host "Движок: $(Join-Path $PSScriptRoot 'gpt_cuda.exe')" -ForegroundColor Green
+if (-not $NoLaunch) {
+    Write-Host 'Запускаю Vertyshka_AI.exe...' -ForegroundColor Green
+    if ($Full) {
+        Start-Process -FilePath $guiExe -WorkingDirectory $PSScriptRoot -ArgumentList '-full'
+    } else {
+        Start-Process -FilePath $guiExe -WorkingDirectory $PSScriptRoot
+    }
 }
