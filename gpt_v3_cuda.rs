@@ -3184,6 +3184,7 @@ fn main() {
                 }
             }
             "тест" if arg == "русский" => {
+                if model.t == 0 { println!("Модель ещё не обучена. Сначала выполни «обучи 1000»."); continue; }
                 for prompt in ["привет", "как дела", "что такое", "спасибо", "пока"] {
                     let mut start = encode(prompt); start.extend(encode("\n"));
                     let out = model.generate(&start, 60, 0.6, 40);
@@ -3220,10 +3221,15 @@ fn main() {
             }
             "" => {}
             _ => {
-                // Удобный режим чата: обычный текст считается запросом, а не неизвестной командой.
+                // Обычный текст считается запросом к локальному SFT/chat runtime.
+                if model.t == 0 {
+                    println!("Модель ещё не обучена. Сначала выполни «обучи 1000».");
+                    continue;
+                }
                 last_prompt = text.to_string();
-                let out = model.generate(&encode(text), 200, 0.6, 40);
-                println!("{}{}", text, decode(&out));
+                let prompt = format!("{}### user:\n{}\n### assistant:\n", local_tools_system_prompt(), text);
+                let (answer, _tool_used) = infer_with_local_tools(&mut model, &prompt, 200, 0.6);
+                println!("{}", answer);
             }
         }
     }
