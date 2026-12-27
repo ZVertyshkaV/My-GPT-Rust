@@ -533,6 +533,8 @@ mod gpu {
     pub fn gemm_seconds() -> f32 { 0.0 }
     pub fn kernel_seconds() -> f32 { 0.0 }
     pub fn kernels_available() -> bool { false }
+    pub fn causal_softmax(_: &mut [f32], _: usize, _: usize, _: f32) -> bool { false }
+    pub fn attention_softmax_backward(_: &[f32], _: &[f32], _: &mut [f32], _: usize, _: usize, _: f32) -> bool { false }
     pub fn rmsnorm(_: &[f32], _: &[f32], _: &mut [f32], _: &mut [f32], _: &mut [f32]) -> bool { false }
     pub fn rmsnorm_back(_: &[f32], _: &mut [f32], _: &[f32], _: &[f32], _: &[f32], _: &mut [f32]) -> bool { false }
     pub fn rope(_: &mut [f32], _: &[(f32, f32)], _: usize, _: usize, _: f32) -> bool { false }
@@ -629,6 +631,8 @@ mod gpu {
     #[derive(Clone, Copy)]
     pub enum Op { Abt, Ab, Atb }
 
+    type VkCausalSoftmax = unsafe extern "C" fn(*mut f32, i32, i32, f32) -> i32;
+    type VkAttentionSoftmaxBack = unsafe extern "C" fn(*const f32, *const f32, *mut f32, i32, i32, f32) -> i32;
     type VkRmsNorm = unsafe extern "C" fn(*const f32, *const f32, *mut f32, *mut f32, *mut f32, i32, i32, f32) -> i32;
     type VkRmsNormBack = unsafe extern "C" fn(*const f32, *const f32, *const f32, *const f32, *const f32, *mut f32, *mut f32, i32, i32) -> i32;
     type VkRope = unsafe extern "C" fn(*mut f32, *const f32, i32, i32, i32, f32) -> i32;
@@ -640,6 +644,8 @@ mod gpu {
 
     #[derive(Clone, Copy)]
     struct Kernels {
+        causal_softmax: VkCausalSoftmax,
+        attention_softmax_backward: VkAttentionSoftmaxBack,
         rmsnorm: VkRmsNorm,
         rmsnorm_back: VkRmsNormBack,
         rope: VkRope,
@@ -652,6 +658,8 @@ mod gpu {
     impl Kernels {
         unsafe fn load(module: H) -> Result<Self, String> {
             Ok(Self {
+                causal_softmax: symbol(module, b"vk_causal_softmax\0")?,
+                attention_softmax_backward: symbol(module, b"vk_attention_softmax_backward\0")?,
                 rmsnorm: symbol(module, b"vk_rmsnorm\0")?,
                 rmsnorm_back: symbol(module, b"vk_rmsnorm_back\0")?,
                 rope: symbol(module, b"vk_rope\0")?,
@@ -897,6 +905,31 @@ mod gpu {
 
     pub fn kernel_seconds() -> f32 {
         KERNEL_NANOS.load(Ordering::Relaxed) as f32 * 1e-9
+    }
+
+    pub fn causal_softmax(scores: &mut [f32], rows: usize, seq: usize, scale: f32) -> bool {
+        if rows == 0 || seq == 0 || scores.len() < rows.saturating_mul(seq) { return false; }
+        let n = rows * seq;
+        let mut out = scores[..n].to_vec();
+        let ok = with_kernels(|k| unsafe {
+            (k.causal_softmax)(out.as_mut_ptr(), rows as i32, seq as i32, scale) == 0
+        });
+        if ok { scores[..n].copy_from_slice(&out); }
+        ok
+    }
+
+    pub fn attention_softmax_backward(prob: &[f32], dscore: &[f32], ds: &mut [f32],
+        rows: usize, seq: usize, scale: f32) -> bool {
+        if rows == 0 || seq == 0 { return false; }
+        let Some(n) = rows.checked_mul(seq) else { return false; };
+        if prob.len() < n || dscore.len() < n || ds.len() < n { return false; }
+        let mut out = ds[..n].to_vec();
+        let ok = with_kernels(|k| unsafe {
+            (k.attention_softmax_backward)(prob.as_ptr(), dscore.as_ptr(), out.as_mut_ptr(),
+                rows as i32, seq as i32, scale) == 0
+        });
+        if ok { ds[..n].copy_from_slice(&out); }
+        ok
     }
 
     pub fn rmsnorm(gamma: &[f32], x: &[f32], hat: &mut [f32], rstd: &mut [f32], y: &mut [f32]) -> bool {
@@ -1516,6 +1549,9 @@ fn attention_forward(q: &[f32], k: &[f32], v: &[f32], att: &mut [f32], ao: &mut 
         // Stack the Q heads that share K: one cuBLAS launch replaces two per-head launches.
         let qk_gpu = !is_local(layer)
             && gpu::mm(gpu::Op::Abt, &q_pair, &kh, &mut scores, pair_tokens, t, HD);
+        // Keep causal row softmax on the GPU: up to millions of exp/reduction
+        // operations per global-attention pass must not run in scalar Rust loops.
+        let softmax_gpu = qk_gpu && gpu::causal_softmax(&mut scores, pair_tokens, t, scale);
         probs.fill(0.0);
         for pair in 0..pair_heads {
             let h = kv * pair_heads + pair;
@@ -1528,18 +1564,25 @@ fn attention_forward(q: &[f32], k: &[f32], v: &[f32], att: &mut [f32], ao: &mut 
                 let score_row = pair_base + i * t;
                 att[att_row..att_row + width].fill(0.0);
                 for j in lo..=i {
-                    let score = if qk_gpu {
+                    let probability = if softmax_gpu {
                         scores[score_row + j]
                     } else {
-                        dot(
-                            &q_pair[q_base + i * HD..q_base + (i + 1) * HD],
-                            &kh[j * HD..(j + 1) * HD],
-                        )
-                    } * scale;
-                    att[att_row + attention_slot(layer, j, lo)] = score;
+                        let score = if qk_gpu {
+                            scores[score_row + j]
+                        } else {
+                            dot(
+                                &q_pair[q_base + i * HD..q_base + (i + 1) * HD],
+                                &kh[j * HD..(j + 1) * HD],
+                            )
+                        } * scale;
+                        score
+                    };
+                    att[att_row + attention_slot(layer, j, lo)] = probability;
                 }
                 let valid = i - lo + 1;
-                softmax(&mut att[att_row..att_row + valid]);
+                if !softmax_gpu {
+                    softmax(&mut att[att_row..att_row + valid]);
+                }
                 probs[score_row + lo..score_row + i + 1]
                     .copy_from_slice(&att[att_row..att_row + valid]);
             }
@@ -1634,18 +1677,21 @@ fn attention_backward(q: &[f32], k: &[f32], v: &[f32], att: &[f32], dout: &[f32]
 
         if dv_gpu && ds_gpu {
             ds_pair.fill(0.0);
-            for pair in 0..pair_heads {
-                let pair_base = pair * t * t;
-                for i in 0..t {
-                    let lo = first_seen(layer, i);
-                    let row = pair_base + i * t;
-                    let mut mean = 0.0f32;
-                    for j in lo..=i {
-                        mean += prob_pair[row + j] * dscore_pair[row + j];
-                    }
-                    for j in lo..=i {
-                        ds_pair[row + j] =
-                            prob_pair[row + j] * (dscore_pair[row + j] - mean) * scale;
+            if !gpu::attention_softmax_backward(&prob_pair, &dscore_pair, &mut ds_pair,
+                pair_tokens, t, scale) {
+                for pair in 0..pair_heads {
+                    let pair_base = pair * t * t;
+                    for i in 0..t {
+                        let lo = first_seen(layer, i);
+                        let row = pair_base + i * t;
+                        let mut mean = 0.0f32;
+                        for j in lo..=i {
+                            mean += prob_pair[row + j] * dscore_pair[row + j];
+                        }
+                        for j in lo..=i {
+                            ds_pair[row + j] =
+                                prob_pair[row + j] * (dscore_pair[row + j] - mean) * scale;
+                        }
                     }
                 }
             }
