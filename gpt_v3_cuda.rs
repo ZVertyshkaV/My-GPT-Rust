@@ -1567,7 +1567,8 @@ impl Model {
         let mut turn = 0usize;
         let mut clock = Instant::now();
         let best_path = format!("{}.best.bin", BRAIN);
-        let mut best_val = self.validate(&mut workers[0], &set.val);
+        if set.sft { println!("Режим SFT: loss и градиенты учитывают только assistant target tokens; validation отключена для этого набора."); }
+        let mut best_val = if set.sft { None } else { self.validate(&mut workers[0], &set.val) };
         let mut stale_checks = 0usize;
         if best_val.is_some() {
             if let Err(e) = self.save(&best_path) {
@@ -1632,7 +1633,7 @@ impl Model {
             eprintln!("step {}/{} (global {}) loss {:.4} grad_norm {:.3e}  {:.1} с/шаг  {:.0} токенов/с  GPU GEMM={}",
                 step, steps, self.t, loss, grad_norm, step_seconds, tokens_per_second, gpu::gemm_count());
             if self.t % 200 == 0 {
-                let val_loss = self.validate(&mut workers[0], &set.val);
+                let val_loss = if set.sft { None } else { self.validate(&mut workers[0], &set.val) };
                 if let Some(current) = val_loss {
                     if best_val.map_or(true, |best| current < best - EARLY_STOP_MIN_DELTA) {
                         best_val = Some(current);
@@ -1659,7 +1660,7 @@ impl Model {
             clock = Instant::now();
         }
         eprintln!();
-        self.validate(&mut workers[0], &set.val);
+        if !set.sft { self.validate(&mut workers[0], &set.val); }
         self.save_report();
     }
 
