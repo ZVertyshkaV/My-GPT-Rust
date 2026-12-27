@@ -532,6 +532,7 @@ mod gpu {
     pub fn gemm_count() -> u64 { 0 }
     pub fn gemm_seconds() -> f32 { 0.0 }
     pub fn mm(_: Op, _: &[f32], _: &[f32], _: &mut [f32], _: usize, _: usize, _: usize) -> bool { false }
+    pub fn linear_back(_: &[f32], _: &mut [f32], _: &[f32], _: &[f32], _: &mut [f32], _: usize, _: usize) -> bool { false }
 }
 
 #[cfg(cuda)]
@@ -640,6 +641,7 @@ mod gpu {
         host_weights_len: usize,
         weights_valid: bool,
         out: Vec<f32>,
+        out2: Vec<f32>,
         name: String,
     }
     unsafe impl Send for Gpu {}
@@ -778,6 +780,7 @@ mod gpu {
                 handle, stream, a, b, c, weights,
                 host_weights_ptr: 0, host_weights_len: 0, weights_valid: false,
                 out: vec![0.0; MAX],
+                out2: vec![0.0; MAX],
                 name: if tensor_cores_enabled {
                     format!("NVIDIA CUDA/cuBLAS {} ({} устройств; Tensor Cores FAST_16F; FP32 storage/accumulation)", version, count)
                 } else {
@@ -952,6 +955,113 @@ mod gpu {
         true
     }
 
+
+    /// Launch one cuBLAS GEMM using the row-major adapter shared by all operations.
+    unsafe fn launch_gemm(g: &mut Gpu, op: Op, b_device: H, output: H,
+        m: usize, n: usize, k: usize) -> Result<(), String> {
+        let alpha = 1.0f32;
+        let beta = 0.0f32;
+        let (ta, tb, bm, bn, bk, lda, ldb, ldc) = match op {
+            Op::Abt => (CUBLAS_OP_T, CUBLAS_OP_N, n, m, k, k, k, n),
+            Op::Ab  => (CUBLAS_OP_N, CUBLAS_OP_N, n, m, k, n, k, n),
+            Op::Atb => (CUBLAS_OP_N, CUBLAS_OP_T, n, m, k, n, m, n),
+        };
+        let mut gemm_ok = false;
+        if g.tensor_cores_enabled {
+            if let Some(gemm_ex) = g.cublas_gemm_ex {
+                let code = (gemm_ex)(
+                    g.handle, ta, tb, bm as i32, bn as i32, bk as i32,
+                    &alpha, b_device.cast(), CUDA_R_32F, lda as i32,
+                    g.a.cast(), CUDA_R_32F, ldb as i32,
+                    &beta, output.cast(), CUDA_R_32F, ldc as i32,
+                    CUBLAS_COMPUTE_32F_FAST_16F, CUBLAS_GEMM_DEFAULT,
+                );
+                if code == 0 {
+                    gemm_ok = true;
+                } else {
+                    g.tensor_cores_enabled = false;
+                    eprintln!("cuBLAS Tensor Core GemmEx вернул код {}; переключаюсь на точный FP32 SGEMM", code);
+                }
+            } else {
+                g.tensor_cores_enabled = false;
+            }
+        }
+        if !gemm_ok {
+            status((g.cublas_sgemm)(g.handle, ta, tb, bm as i32, bn as i32, bk as i32,
+                &alpha, b_device.cast(), lda as i32, g.a.cast(), ldb as i32,
+                &beta, output.cast(), ldc as i32), "cublasSgemm fallback")?;
+        }
+        Ok(())
+    }
+
+    /// Run dW = dY^T X and dX = dY W with one upload of dY and one stream sync.
+    /// Both outputs are staged separately so failure never partially mutates gradients.
+    pub fn linear_back(w: &[f32], gw: &mut [f32], x: &[f32], dy: &[f32],
+        dx: &mut [f32], inp: usize, out: usize) -> bool {
+        if inp == 0 || out == 0 || x.len() % inp != 0 { return false; }
+        let t = x.len() / inp;
+        let (Some(x_need), Some(dy_need), Some(w_need), Some(dx_need)) =
+            (t.checked_mul(inp), t.checked_mul(out), out.checked_mul(inp), t.checked_mul(inp))
+            else { return false; };
+        let work = w_need.checked_mul(t).unwrap_or(usize::MAX);
+        if t == 0 || x_need > MAX || dy_need > MAX || w_need > MAX || dx_need > MAX
+            || x.len() < x_need || dy.len() < dy_need || w.len() < w_need
+            || gw.len() < w_need || dx.len() < dx_need || work < 250_000
+            || t > i32::MAX as usize || inp > i32::MAX as usize || out > i32::MAX as usize {
+            return false;
+        }
+        let Some(workers) = get() else { return false; };
+        let Some(lock) = workers.first() else { return false; };
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let g = &mut *guard;
+
+        // W must be a slice of the model vector already cached on the device.
+        let w_start = w.as_ptr() as usize;
+        let w_bytes = w_need * 4;
+        let cached_w = if g.weights_valid && w_start >= g.host_weights_ptr {
+            let offset = w_start - g.host_weights_ptr;
+            if offset.checked_add(w_bytes).map_or(false, |end| end <= g.host_weights_len * 4) {
+                Some(unsafe { (g.weights as *mut u8).add(offset) as H })
+            } else { None }
+        } else { None };
+        let Some(cached_w) = cached_w else { return false; };
+
+        let gemm_started = std::time::Instant::now();
+        let result = unsafe {
+            (|| -> Result<(), String> {
+                status((g.cuda_memcpy_async)(g.a, dy.as_ptr().cast(), dy_need * 4,
+                    CUDA_MEMCPY_HOST_TO_DEVICE, g.stream), "cudaMemcpyAsync dY H2D")?;
+                status((g.cuda_memcpy_async)(g.b, x.as_ptr().cast(), x_need * 4,
+                    CUDA_MEMCPY_HOST_TO_DEVICE, g.stream), "cudaMemcpyAsync X H2D")?;
+
+                // dW = dY^T X. Copy C to a host staging vector before C is reused.
+                let first_output = g.c;
+                let x_device = g.b;
+                launch_gemm(g, Op::Atb, x_device, first_output, out, inp, t)?;
+                status((g.cuda_memcpy_async)(g.out2.as_mut_ptr().cast(), first_output,
+                    w_need * 4, CUDA_MEMCPY_DEVICE_TO_HOST, g.stream), "cudaMemcpyAsync dW D2H")?;
+
+                // dX = dY W. The weight matrix comes from the persistent model buffer.
+                let second_output = g.c;
+                launch_gemm(g, Op::Ab, cached_w, second_output, t, inp, out)?;
+                status((g.cuda_memcpy_async)(g.out.as_mut_ptr().cast(), second_output,
+                    dx_need * 4, CUDA_MEMCPY_DEVICE_TO_HOST, g.stream), "cudaMemcpyAsync dX D2H")?;
+                status((g.cuda_stream_synchronize)(g.stream), "cudaStreamSynchronize linear backward pair")?;
+                Ok(())
+            })()
+        };
+        if let Err(e) = result {
+            unsafe { let _ = (g.cuda_stream_synchronize)(g.stream); }
+            eprintln!("\\n{}; этот линейный backward-блок досчитаю на CPU", e);
+            return false;
+        }
+        for (dst, &value) in gw.iter_mut().zip(g.out2[..w_need].iter()) { *dst += value; }
+        for (dst, &value) in dx.iter_mut().zip(g.out[..dx_need].iter()) { *dst += value; }
+        GEMM_COUNT.fetch_add(2, Ordering::Relaxed);
+        GEMM_NANOS.fetch_add(gemm_started.elapsed().as_nanos().min(u64::MAX as u128) as u64, Ordering::Relaxed);
+        true
+    }
+
     impl Drop for Gpu {
         fn drop(&mut self) {
             unsafe {
@@ -983,21 +1093,15 @@ fn linear(w: &[f32], x: &[f32], y: &mut [f32], inp: usize, out: usize) {
 // === BACKWARD: линейный слой ===
 /// gw += dy^T x; dx += dy W
 fn linear_back(w: &[f32], gw: &mut [f32], x: &[f32], dy: &[f32], dx: &mut [f32], inp: usize, out: usize) {
-    let t = x.len() / inp;
-    let done_w = gpu::mm(gpu::Op::Atb, dy, x, gw, out, inp, t);
-    let done_x = gpu::mm(gpu::Op::Ab, dy, w, dx, t, inp, out);
-    if done_w && done_x {
+    if gpu::linear_back(w, gw, x, dy, dx, inp, out) {
         return;
     }
+    let t = x.len() / inp;
     for ((xr, dyr), dxr) in x.chunks_exact(inp).zip(dy.chunks_exact(out)).zip(dx.chunks_exact_mut(inp)) {
         for j in 0..out {
             let g = dyr[j];
-            if !done_w {
-                axpy(g, xr, &mut gw[j * inp..(j + 1) * inp]);
-            }
-            if !done_x {
-                axpy(g, &w[j * inp..(j + 1) * inp], dxr);
-            }
+            axpy(g, xr, &mut gw[j * inp..(j + 1) * inp]);
+            axpy(g, &w[j * inp..(j + 1) * inp], dxr);
         }
     }
 }
