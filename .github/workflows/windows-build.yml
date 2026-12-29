@@ -28,7 +28,7 @@ jobs:
           $installer = Join-Path $env:RUNNER_TEMP 'cuda_installer.exe'
           Write-Host "Downloading CUDA $version network installer..."
           Invoke-WebRequest -Uri $url -OutFile $installer -UseBasicParsing
-          $packages = 'nvcc_' + $short + ' cudart_' + $short + ' cudart_dev_' + $short + ' cublas_' + $short + ' cublas_dev_' + $short
+          $packages = 'nvcc_' + $short + ' cudart_' + $short + ' cublas_' + $short + ' cublas_dev_' + $short
           Write-Host "Installing CUDA packages: $packages"
           $process = Start-Process -FilePath $installer -ArgumentList "-s $packages" -PassThru -Wait -NoNewWindow
           if ($process.ExitCode -ne 0) {
