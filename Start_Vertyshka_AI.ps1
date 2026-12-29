@@ -84,7 +84,7 @@ if ($mustBuild) {
     }
 
     $buildArgs = @{ NoLaunch = $true }
-    if ($Full) { $buildArgs.Full = $true }
+    if ($requestedMode -eq 'FULL') { $buildArgs.Full = $true }
 
     Write-Host "Собираю Vertyshka_AI ($requestedMode) через PowerShell..." -ForegroundColor Cyan
     & $build @buildArgs
@@ -104,7 +104,7 @@ $startArgs = @()
 if ($Full) { $startArgs += '-full' }
 
 Write-Host "Запускаю $exe [$requestedMode]" -ForegroundColor Green
-if ($Full) {
+if ($requestedMode -eq 'FULL') {
     Start-Process -FilePath $exe -WorkingDirectory $PSScriptRoot -ArgumentList '-full'
 } else {
     Start-Process -FilePath $exe -WorkingDirectory $PSScriptRoot
