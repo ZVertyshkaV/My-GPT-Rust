@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   build-windows:
-    runs-on: windows-latest
+    runs-on: windows-2022
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -93,7 +93,7 @@ jobs:
               }
 
               $kernelDll = Join-Path $package 'vert_cuda_kernels.dll'
-              & nvcc -O3 -std=c++14 -arch=sm_75 --shared -cudart shared -Xcompiler '/MD' .\cuda_kernels.cu -o $kernelDll
+              & nvcc -O3 -std=c++14 -arch=sm_75 --shared -cudart static -Xcompiler '/MD' .\cuda_kernels.cu -o $kernelDll
               if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $kernelDll) -or (Get-Item -LiteralPath $kernelDll).Length -eq 0) {
                   throw "$mode native CUDA DLL build failed."
               }
