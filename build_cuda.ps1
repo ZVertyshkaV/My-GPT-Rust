@@ -57,6 +57,33 @@ if (-not $selectedBin) {
     throw 'Не найдены cudart64_*.dll и cublas64_*.dll. Установи NVIDIA CUDA Toolkit (с компонентом cuBLAS), затем открой новое PowerShell.'
 }
 
+
+# Native kernels are required for the strict CUDA desktop runtime.
+$nvccCandidates = [System.Collections.Generic.List[string]]::new()
+if ($env:CUDA_PATH) {
+    $nvccCandidates.Add((Join-Path $env:CUDA_PATH 'bin\\nvcc.exe'))
+}
+if (Test-Path $toolkitRoot) {
+    Get-ChildItem -LiteralPath $toolkitRoot -Directory -ErrorAction SilentlyContinue |
+        Sort-Object Name -Descending |
+        ForEach-Object { $nvccCandidates.Add((Join-Path $_.FullName 'bin\\nvcc.exe')) }
+}
+$nvccCommand = Get-Command nvcc.exe -ErrorAction SilentlyContinue
+if ($nvccCommand) { $nvccCandidates.Add($nvccCommand.Source) }
+$nvcc = $nvccCandidates | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+if (-not $nvcc) {
+    throw 'nvcc.exe не найден. Установи CUDA Toolkit с компонентом nvcc; без native CUDA kernels строгий GPU-режим не запускается.'
+}
+$kernelSource = Join-Path $PSScriptRoot 'cuda_kernels.cu'
+$kernelOutput = Join-Path $PSScriptRoot 'vert_cuda_kernels.dll'
+if (-not (Test-Path -LiteralPath $kernelSource)) { throw "Не найден файл CUDA-ядер: $kernelSource" }
+Write-Host "Собираю native CUDA kernels: $kernelOutput" -ForegroundColor Cyan
+& $nvcc -O3 -std=c++14 -arch=sm_75 --shared -cudart shared -Xcompiler '/MD' $kernelSource -o $kernelOutput
+if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $kernelOutput) -or (Get-Item -LiteralPath $kernelOutput).Length -eq 0) {
+    throw 'Не удалось собрать vert_cuda_kernels.dll.'
+}
+Write-Host "Native CUDA kernels готовы: $kernelOutput" -ForegroundColor Green
+
 # DLL CUDA и их зависимости должны быть доступны и при запуске gpt_cuda.exe.
 $env:PATH = "$selectedBin;$env:PATH"
 Remove-Item Env:CPU -ErrorAction SilentlyContinue
