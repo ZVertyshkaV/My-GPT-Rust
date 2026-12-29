@@ -778,6 +778,13 @@ namespace GPTDesktop
                     AppendConsole("Не найдены совместимые CUDA Runtime/cuBLAS DLL. Установи CUDA Toolkit с cuBLAS или добавь его bin в CUDA_PATH/PATH.", Red);
                     return;
                 }
+                string kernelDll = Path.Combine(baseDir, "vert_cuda_kernels.dll");
+                if (!File.Exists(kernelDll))
+                {
+                    SetEngineBadge("●  Движок: нет native CUDA kernels", Red);
+                    AppendConsole("Не найдена vert_cuda_kernels.dll рядом с Vertyshka_AI.exe. Пересобери приложение через build_desktop.ps1.", Red);
+                    return;
+                }
                 string currentPath = Environment.GetEnvironmentVariable("PATH") ?? "";
                 Environment.SetEnvironmentVariable("PATH", cudaBin + Path.PathSeparator + currentPath);
 
@@ -796,6 +803,8 @@ namespace GPTDesktop
                 psi.StandardOutputEncoding = Encoding.UTF8;
                 psi.StandardErrorEncoding = Encoding.UTF8;
                 psi.EnvironmentVariables["VERTYSHKA_GUI"] = "1";
+                psi.EnvironmentVariables["VERTYSHKA_CUDA_KERNELS"] = kernelDll;
+                psi.EnvironmentVariables["VERTYSHKA_REQUIRE_CUDA_KERNELS"] = "1";
 
                 var started = new Process();
                 started.StartInfo = psi;
