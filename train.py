@@ -342,16 +342,25 @@ def train(steps_limit):
     # Recover the best metric from the best checkpoint if the latest checkpoint
     # predates metadata persistence. Preserve legacy best files whose metric is unknown.
     if os.path.isfile(best_path):
-        best_state = torch.load(best_path, map_location="cpu", weights_only=True)
-        stored_best = best_state.get("best_metric")
-        if stored_best is not None:
-            stored_best = float(stored_best)
-            if math.isfinite(stored_best):
-                best_metric = stored_best
-        elif best_metric is None:
-            legacy_backup = backup_checkpoint(best_path, "legacy_without_metric")
-            if legacy_backup:
-                print(f"Старый best-checkpoint без метрики сохранён: {legacy_backup}")
+        try:
+            best_state = torch.load(best_path, map_location="cpu", weights_only=True)
+            stored_best = best_state.get("best_metric")
+            if stored_best is not None:
+                stored_best = float(stored_best)
+                if math.isfinite(stored_best):
+                    best_metric = stored_best
+            else:
+                legacy_backup = backup_checkpoint(best_path, "legacy_without_metric")
+                if legacy_backup:
+                    print(f"Старый best-checkpoint без метрики сохранён: {legacy_backup}")
+                best_metric, stale_checks = None, 0
+        except Exception as exc:
+            legacy_backup = backup_checkpoint(best_path, "unreadable_best")
+            print(f"Best-checkpoint не читается ({exc}); оригинал сохранён: {legacy_backup}")
+            best_metric, stale_checks = None, 0
+    elif best_metric is not None:
+        print("Метрика лучшего checkpoint сохранена, но сам best-файл отсутствует; начинаю новый baseline.")
+        best_metric, stale_checks = None, 0
     p = np.array(weights) / sum(weights)
     # HOURS=10 python train.py: сам остановится и сохранится (для Kaggle)
     stop_at = time.time() + float(os.environ.get("HOURS", "1e9")) * 3600
