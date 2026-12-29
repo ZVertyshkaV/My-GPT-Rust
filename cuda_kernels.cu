@@ -138,8 +138,7 @@ __global__ void rope_kernel(const float* x, const float* table, float* y,
     float s = table[((size_t)token * half + d) * 2 + 1];
     float a = x[base + d];
     float b = x[base + d + half];
-    // Match the existing Rust checkpoint's RoPE convention exactly:
-    // its second component is sign*sin*a + b (not cos*b).
+    // Match the Rust CPU reference: both rotated components use cos/sin.
     y[base + d] = a*c - sign*s*b;
     y[base + d + half] = sign*s*a + c*b;
 }
