@@ -252,19 +252,60 @@ def backup_checkpoint(path, tag):
     raise FileExistsError(f"No free backup slot for {path} ({tag})")
 
 
+def atomic_save_payload(payload, path):
+    tmp = path + f".tmp.{os.getpid()}"
+    torch.save(payload, tmp)
+    os.replace(tmp, path)
+
+
 def save(model, opt, step, path=CKPT, best_metric=None, stale_checks=0):
     metric = None if best_metric is None else float(best_metric)
     if metric is not None and not math.isfinite(metric):
         metric = None
-    tmp = path + f".tmp.{os.getpid()}"
-    torch.save({
+    atomic_save_payload({
         "model": model.state_dict(),
         "opt": opt.state_dict(),
         "step": int(step),
         "best_metric": metric,
         "stale_checks": max(0, int(stale_checks)),
-    }, tmp)
-    os.replace(tmp, path)
+    }, path)
+
+
+def migrate_legacy_best_checkpoint(model, best_path, names, val_sets):
+    """Measure an old best file before allowing it to be replaced after resume."""
+    best = torch.load(best_path, map_location="cpu", weights_only=True)
+    stored = best.get("best_metric")
+    if stored is not None:
+        stored = float(stored)
+        if math.isfinite(stored):
+            return stored
+
+    # Preserve the exact old file before adding metadata to it.
+    backup = backup_checkpoint(best_path, "legacy_without_metric")
+    if backup:
+        print(f"Старый best-checkpoint без метрики сохранён: {backup}")
+
+    latest_weights = {
+        key: value.detach().cpu().clone()
+        for key, value in model.state_dict().items()
+    }
+    was_training = model.training
+    try:
+        model.load_state_dict(best["model"])
+        model.eval()
+        values = check(model, names, val_sets)
+        metric = float(sum(values.values()) / len(values)) if values else float("inf")
+        if not math.isfinite(metric):
+            raise ValueError("legacy best validation loss is not finite")
+    finally:
+        # Keep the latest training weights and optimizer state intact.
+        model.load_state_dict(latest_weights)
+        model.train(was_training)
+
+    best["best_metric"] = metric
+    best["stale_checks"] = max(0, int(best.get("stale_checks", 0)))
+    atomic_save_payload(best, best_path)
+    return metric
 
 
 def load_checkpoint(model, opt, path=CKPT):
@@ -339,25 +380,32 @@ def train(steps_limit):
     micro, total, count, t0 = MICRO, 0.0, 0, time.time()
     end = step + steps_limit
     best_path = CKPT[:-3] + ".best.pt"
-    # Recover the best metric from the best checkpoint if the latest checkpoint
-    # predates metadata persistence. Preserve legacy best files whose metric is unknown.
+    # Recover the validation metric from best.pt. For legacy files without metadata,
+    # evaluate those saved weights on the current validation split before any replacement.
     if os.path.isfile(best_path):
         try:
             best_state = torch.load(best_path, map_location="cpu", weights_only=True)
-            stored_best = best_state.get("best_metric")
-            if stored_best is not None:
-                stored_best = float(stored_best)
-                if math.isfinite(stored_best):
-                    best_metric = stored_best
-            else:
-                legacy_backup = backup_checkpoint(best_path, "legacy_without_metric")
-                if legacy_backup:
-                    print(f"Старый best-checkpoint без метрики сохранён: {legacy_backup}")
-                best_metric, stale_checks = None, 0
         except Exception as exc:
             legacy_backup = backup_checkpoint(best_path, "unreadable_best")
             print(f"Best-checkpoint не читается ({exc}); оригинал сохранён: {legacy_backup}")
             best_metric, stale_checks = None, 0
+        else:
+            stored_best = best_state.get("best_metric")
+            if stored_best is not None:
+                stored_best = float(stored_best)
+            if stored_best is not None and math.isfinite(stored_best):
+                best_metric = stored_best
+                stale_checks = max(0, int(best_state.get("stale_checks", stale_checks)))
+            else:
+                try:
+                    best_metric = migrate_legacy_best_checkpoint(model, best_path, names, val_sets)
+                    stale_checks = 0
+                    print(f"Метрика старого best-checkpoint восстановлена: {best_metric:.4f}")
+                except Exception as exc:
+                    raise RuntimeError(
+                        "Не удалось безопасно измерить старый best-checkpoint; обучение остановлено, "
+                        "чтобы не перезаписать неизвестно лучшие веса."
+                    ) from exc
     elif best_metric is not None:
         print("Метрика лучшего checkpoint сохранена, но сам best-файл отсутствует; начинаю новый baseline.")
         best_metric, stale_checks = None, 0
