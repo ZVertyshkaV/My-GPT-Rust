@@ -3,7 +3,7 @@
   python train.py export     сделать model50.gguf
   python train.py gen "текст"
 """
-import array, hashlib, math, os, re, struct, sys, time
+import array, hashlib, math, os, re, shutil, struct, sys, time
 import numpy as np
 import torch
 import torch.nn as nn
@@ -237,10 +237,65 @@ def windows(data, starts):
     return to_device([data[s:s + BLOCK + 1] for s in starts])
 
 # ---------- обучение ----------
-def save(model, opt, step, path=CKPT):
-    tmp = path + ".tmp"
-    torch.save({"model": model.state_dict(), "opt": opt.state_dict(), "step": step}, tmp)
+def backup_checkpoint(path, tag):
+    """Copy an existing checkpoint to a unique path without overwriting prior backups."""
+    if not os.path.isfile(path):
+        return None
+    for index in range(1000):
+        backup = f"{path}.{tag}.{index}"
+        if os.path.exists(backup):
+            continue
+        tmp = backup + f".tmp.{os.getpid()}"
+        shutil.copy2(path, tmp)
+        os.replace(tmp, backup)
+        return backup
+    raise FileExistsError(f"No free backup slot for {path} ({tag})")
+
+
+def save(model, opt, step, path=CKPT, best_metric=None, stale_checks=0):
+    metric = None if best_metric is None else float(best_metric)
+    if metric is not None and not math.isfinite(metric):
+        metric = None
+    tmp = path + f".tmp.{os.getpid()}"
+    torch.save({
+        "model": model.state_dict(),
+        "opt": opt.state_dict(),
+        "step": int(step),
+        "best_metric": metric,
+        "stale_checks": max(0, int(stale_checks)),
+    }, tmp)
     os.replace(tmp, path)
+
+
+def load_checkpoint(model, opt, path=CKPT):
+    ck = torch.load(path, map_location=DEV, weights_only=True)
+    model.load_state_dict(ck["model"])
+    opt.load_state_dict(ck["opt"])
+    step = int(ck["step"])
+    metric = ck.get("best_metric")
+    metric = None if metric is None else float(metric)
+    if metric is not None and not math.isfinite(metric):
+        metric = None
+    stale = max(0, int(ck.get("stale_checks", 0)))
+    return step, metric, stale
+
+
+def restore_best_checkpoint(model, opt, best_path, latest_path=CKPT):
+    """Restore best weights while preserving the previous latest checkpoint."""
+    best = torch.load(best_path, map_location=DEV, weights_only=True)
+    backup = backup_checkpoint(latest_path, "before_early_stop")
+    if backup:
+        print(f"Последний checkpoint перед откатом сохранён: {backup}")
+    model.load_state_dict(best["model"])
+    opt.load_state_dict(best["opt"])
+    step = int(best["step"])
+    metric = best.get("best_metric")
+    metric = None if metric is None else float(metric)
+    if metric is not None and not math.isfinite(metric):
+        metric = None
+    stale = max(0, int(best.get("stale_checks", 0)))
+    save(model, opt, step, latest_path, metric, stale)
+    return step, metric, stale
 
 def train(steps_limit):
     tok = Tokenizer()
@@ -271,11 +326,9 @@ def train(steps_limit):
     other = [p for p in model.parameters() if p.dim() <= 1]
     opt = torch.optim.AdamW([{"params": decay, "weight_decay": 0.05}, {"params": other, "weight_decay": 0.0}],
                             lr=LR, betas=(0.9, 0.95), fused=DEV == "cuda")
-    step = 0
+    step, best_metric, stale_checks = 0, None, 0
     if os.path.exists(CKPT):
-        ck = torch.load(CKPT, map_location=DEV, weights_only=True)
-        model.load_state_dict(ck["model"]), opt.load_state_dict(ck["opt"])
-        step = ck["step"]
+        step, best_metric, stale_checks = load_checkpoint(model, opt, CKPT)
     print(f"Параметров: {sum(p.numel() for p in model.parameters()):,} | {DEV} "
           f"{torch.cuda.get_device_name() if DEV == 'cuda' else ''} | шаг {step}")
     if DEV == "cpu" and not TINY:
@@ -286,7 +339,19 @@ def train(steps_limit):
     micro, total, count, t0 = MICRO, 0.0, 0, time.time()
     end = step + steps_limit
     best_path = CKPT[:-3] + ".best.pt"
-    best_metric, stale_checks = None, 0
+    # Recover the best metric from the best checkpoint if the latest checkpoint
+    # predates metadata persistence. Preserve legacy best files whose metric is unknown.
+    if os.path.isfile(best_path):
+        best_state = torch.load(best_path, map_location="cpu", weights_only=True)
+        stored_best = best_state.get("best_metric")
+        if stored_best is not None:
+            stored_best = float(stored_best)
+            if math.isfinite(stored_best):
+                best_metric = stored_best
+        elif best_metric is None:
+            legacy_backup = backup_checkpoint(best_path, "legacy_without_metric")
+            if legacy_backup:
+                print(f"Старый best-checkpoint без метрики сохранён: {legacy_backup}")
     p = np.array(weights) / sum(weights)
     # HOURS=10 python train.py: сам остановится и сохранится (для Kaggle)
     stop_at = time.time() + float(os.environ.get("HOURS", "1e9")) * 3600
@@ -338,24 +403,22 @@ def train(steps_limit):
                     if math.isfinite(metric):
                         if best_metric is None or metric < best_metric - EARLY_STOP_MIN_DELTA:
                             best_metric, stale_checks = metric, 0
-                            save(model, opt, step, best_path)
+                            save(model, opt, step, best_path, best_metric, stale_checks)
                             print(f"  лучший validation loss: {metric:.4f}")
                         else:
                             stale_checks += 1
                             print(f"  early stopping: без улучшения {stale_checks}/{EARLY_STOP_PATIENCE}")
-                    save(model, opt, step)
+                    save(model, opt, step, CKPT, best_metric, stale_checks)
                     if best_metric is not None and stale_checks >= EARLY_STOP_PATIENCE:
                         print("  early stopping: восстанавливаю лучший checkpoint")
-                        best = torch.load(best_path, map_location=DEV, weights_only=True)
-                        model.load_state_dict(best["model"])
-                        opt.load_state_dict(best["opt"])
-                        step = int(best["step"])
-                        save(model, opt, step)
+                        step, best_metric, stale_checks = restore_best_checkpoint(
+                            model, opt, best_path, CKPT
+                        )
                         break
                 total, count, t0 = 0.0, 0, time.time()
     except KeyboardInterrupt:
         print("\nОстановлено, сохраняю...")
-    save(model, opt, step)
+    save(model, opt, step, CKPT, best_metric, stale_checks)
     print(f"Сохранено в {CKPT}, шаг {step}")
 
 @torch.no_grad()
