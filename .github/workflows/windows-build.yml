@@ -18,6 +18,11 @@ jobs:
       - name: Install stable Rust
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Set up MSVC developer environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
       - name: Install CUDA Toolkit 12.8.1 (nvcc + runtime + cuBLAS)
         shell: pwsh
         run: |
