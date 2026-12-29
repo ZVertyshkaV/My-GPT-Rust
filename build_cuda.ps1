@@ -61,12 +61,12 @@ if (-not $selectedBin) {
 # Native kernels are required for the strict CUDA desktop runtime.
 $nvccCandidates = [System.Collections.Generic.List[string]]::new()
 if ($env:CUDA_PATH) {
-    $nvccCandidates.Add((Join-Path $env:CUDA_PATH 'bin\\nvcc.exe'))
+    $nvccCandidates.Add((Join-Path $env:CUDA_PATH 'bin\nvcc.exe'))
 }
 if (Test-Path $toolkitRoot) {
     Get-ChildItem -LiteralPath $toolkitRoot -Directory -ErrorAction SilentlyContinue |
         Sort-Object Name -Descending |
-        ForEach-Object { $nvccCandidates.Add((Join-Path $_.FullName 'bin\\nvcc.exe')) }
+        ForEach-Object { $nvccCandidates.Add((Join-Path $_.FullName 'bin\nvcc.exe')) }
 }
 $nvccCommand = Get-Command nvcc.exe -ErrorAction SilentlyContinue
 if ($nvccCommand) { $nvccCandidates.Add($nvccCommand.Source) }
