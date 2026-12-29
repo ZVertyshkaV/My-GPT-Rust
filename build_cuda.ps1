@@ -78,7 +78,7 @@ $kernelSource = Join-Path $PSScriptRoot 'cuda_kernels.cu'
 $kernelOutput = Join-Path $PSScriptRoot 'vert_cuda_kernels.dll'
 if (-not (Test-Path -LiteralPath $kernelSource)) { throw "Не найден файл CUDA-ядер: $kernelSource" }
 Write-Host "Собираю native CUDA kernels: $kernelOutput" -ForegroundColor Cyan
-& $nvcc -O3 -std=c++14 -arch=sm_75 --shared -cudart shared -Xcompiler '/MD' $kernelSource -o $kernelOutput
+& $nvcc -O3 -std=c++14 -arch=sm_75 --shared -cudart static -Xcompiler '/MD' $kernelSource -o $kernelOutput
 if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $kernelOutput) -or (Get-Item -LiteralPath $kernelOutput).Length -eq 0) {
     throw 'Не удалось собрать vert_cuda_kernels.dll.'
 }
