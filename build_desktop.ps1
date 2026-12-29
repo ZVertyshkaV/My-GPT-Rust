@@ -13,6 +13,10 @@ if ($Full) { $buildArgs.Full = $true }
 if ($LASTEXITCODE -ne 0 -or -not (Test-Path (Join-Path $PSScriptRoot 'gpt_cuda.exe'))) {
     throw 'Не удалось собрать gpt_cuda.exe. Исправь ошибку CUDA/Rust выше.'
 }
+$kernelDll = Join-Path $PSScriptRoot 'vert_cuda_kernels.dll'
+if (-not (Test-Path -LiteralPath $kernelDll) -or (Get-Item -LiteralPath $kernelDll).Length -eq 0) {
+    throw 'Не собрана vert_cuda_kernels.dll. Native CUDA kernels обязательны для Windows FULL/POCKET.'
+}
 
 Write-Host 'Шаг 2/2: ищу компилятор C# для графического приложения...' -ForegroundColor Cyan
 $candidates = @(
@@ -55,6 +59,7 @@ Write-Host ''
 Write-Host 'ГОТОВО!' -ForegroundColor Green
 Write-Host "Приложение: $guiExe" -ForegroundColor Green
 Write-Host "Rust/CUDA-движок встроен внутрь Vertyshka_AI.exe." -ForegroundColor Green
+Write-Host "Native CUDA kernels: $kernelDll" -ForegroundColor Green
 if (-not $NoLaunch) {
     Write-Host 'Запускаю Vertyshka_AI.exe...' -ForegroundColor Green
     if ($Full) {
