@@ -2402,6 +2402,7 @@ impl Model {
                 eprintln!("\nОбучение остановлено. Сохраняю веса...");
                 break;
             }
+            eprintln!("STEP_BEGIN: local {}/{} (global next {})", step, steps, self.t.saturating_add(1));
             total.fill(0.0);
             let mut loss = 0.0;
             let mut backprop_seconds = 0.0f32;
