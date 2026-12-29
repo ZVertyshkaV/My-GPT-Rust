@@ -4,6 +4,12 @@
 #include <cstdint>
 #include <mutex>
 
+#if defined(_WIN32)
+#define VERTYSHKA_EXPORT __declspec(dllexport)
+#else
+#define VERTYSHKA_EXPORT __attribute__((visibility("default")))
+#endif
+
 namespace {
 constexpr int THREADS = 256;
 constexpr int WARP = 32;
@@ -397,7 +403,7 @@ __global__ void local_attention_dkv_kernel(const float* q, const float* dout,
 }
 } // namespace
 
-extern "C" int vk_rmsnorm(const float* x,const float* gamma,float* hat,
+extern "C" VERTYSHKA_EXPORT int vk_rmsnorm(const float* x,const float* gamma,float* hat,
     float* rstd,float* y,int rows,int dim,float eps) {
     std::lock_guard<std::mutex> lock(gate);
     if(rows<=0||dim<=0) return (int)cudaErrorInvalidValue;
@@ -410,7 +416,7 @@ extern "C" int vk_rmsnorm(const float* x,const float* gamma,float* hat,
     return finish();
 }
 
-extern "C" int vk_rmsnorm_back(const float* gamma,const float* grad,
+extern "C" VERTYSHKA_EXPORT int vk_rmsnorm_back(const float* gamma,const float* grad,
     const float* hat,const float* rstd,const float* dy,float* dx,float* grad_out,
     int rows,int dim) {
     std::lock_guard<std::mutex> lock(gate);
@@ -425,7 +431,7 @@ extern "C" int vk_rmsnorm_back(const float* gamma,const float* grad,
     return finish();
 }
 
-extern "C" int vk_rope(float* x,const float* table,int tokens,int heads,
+extern "C" VERTYSHKA_EXPORT int vk_rope(float* x,const float* table,int tokens,int heads,
     int dim,float sign) {
     std::lock_guard<std::mutex> lock(gate);
     if(tokens<=0||heads<=0||dim<=0||dim%2)return (int)cudaErrorInvalidValue;
@@ -438,7 +444,7 @@ extern "C" int vk_rope(float* x,const float* table,int tokens,int heads,
     return finish();
 }
 
-extern "C" int vk_cross_entropy(const float* logits,const int* targets,
+extern "C" VERTYSHKA_EXPORT int vk_cross_entropy(const float* logits,const int* targets,
     const float* mask,float* dl,float* row_loss,int rows,int vocab,
     float active,float weight) {
     std::lock_guard<std::mutex> lock(gate);
@@ -453,7 +459,7 @@ extern "C" int vk_cross_entropy(const float* logits,const int* targets,
     return finish();
 }
 
-extern "C" int vk_causal_softmax(float* scores,int rows,int seq,float scale) {
+extern "C" VERTYSHKA_EXPORT int vk_causal_softmax(float* scores,int rows,int seq,float scale) {
     std::lock_guard<std::mutex> lock(gate);
     if(rows<=0||seq<=0)return (int)cudaErrorInvalidValue;
     int e=ensure_stream();if(e)return e;
@@ -464,7 +470,7 @@ extern "C" int vk_causal_softmax(float* scores,int rows,int seq,float scale) {
     return finish();
 }
 
-extern "C" int vk_attention_softmax_backward(const float* prob,const float* dscore,
+extern "C" VERTYSHKA_EXPORT int vk_attention_softmax_backward(const float* prob,const float* dscore,
     float* ds,int rows,int seq,float scale) {
     std::lock_guard<std::mutex> lock(gate);
     if(rows<=0||seq<=0)return (int)cudaErrorInvalidValue;
@@ -476,7 +482,7 @@ extern "C" int vk_attention_softmax_backward(const float* prob,const float* dsco
     return finish();
 }
 
-extern "C" int vk_swiglu_forward(const float* gate_host,const float* up_host,
+extern "C" VERTYSHKA_EXPORT int vk_swiglu_forward(const float* gate_host,const float* up_host,
     float* act_host,size_t n,float clamp_value) {
     std::lock_guard<std::mutex> lock(gate);
     if(!n)return 0;
@@ -487,7 +493,7 @@ extern "C" int vk_swiglu_forward(const float* gate_host,const float* up_host,
     return finish();
 }
 
-extern "C" int vk_swiglu_backward(const float* dact_host,const float* gate_host,
+extern "C" VERTYSHKA_EXPORT int vk_swiglu_backward(const float* dact_host,const float* gate_host,
     const float* up_host,float* dgate_host,float* dup_host,size_t n,float clamp_value) {
     std::lock_guard<std::mutex> lock(gate);
     if(!n)return 0;
@@ -499,7 +505,7 @@ extern "C" int vk_swiglu_backward(const float* dact_host,const float* gate_host,
     return finish();
 }
 
-extern "C" int vk_local_attention_forward(const float* q,const float* k,
+extern "C" VERTYSHKA_EXPORT int vk_local_attention_forward(const float* q,const float* k,
     const float* v,float* att,float* ao,int t,int heads,int kv_heads,int dim,
     int block,int window,float scale) {
     std::lock_guard<std::mutex> lock(gate);
@@ -516,7 +522,7 @@ extern "C" int vk_local_attention_forward(const float* q,const float* k,
     return finish();
 }
 
-extern "C" int vk_local_attention_backward(const float* q,const float* k,
+extern "C" VERTYSHKA_EXPORT int vk_local_attention_backward(const float* q,const float* k,
     const float* v,const float* att,const float* dout,float* dq,float* dk,float* dv,
     int t,int heads,int kv_heads,int dim,int block,int window,float scale) {
     std::lock_guard<std::mutex> lock(gate);
@@ -537,4 +543,4 @@ extern "C" int vk_local_attention_backward(const float* q,const float* k,
     return finish();
 }
 
-extern "C" int vk_cuda_kernels_version() { return 1; }
+extern "C" VERTYSHKA_EXPORT int vk_cuda_kernels_version() { return 1; }
