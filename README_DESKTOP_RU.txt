@@ -5,8 +5,9 @@ VERTYSHKA_AI 1.0.1 — WINDOWS / POWERSHELL
 -----
 Vertyshka_AI.exe — основное графическое Windows-приложение; Rust/CUDA-движок
 встроен внутрь как ресурс и автоматически извлекается в локальный кеш при
-старте. В папке приложения не нужен второй gpt_cuda.exe. Рядом нужны словари,
-корпуса/checkpoint и CUDA Runtime + cuBLAS DLL.
+старте. В папке приложения не нужен второй gpt_cuda.exe. Рядом обязательны
+vert_cuda_kernels.dll (native CUDA kernels), словари, корпуса/checkpoint и CUDA
+Runtime + cuBLAS DLL. Windows-сборка требует nvcc из CUDA Toolkit.
 
 Скачать готовую Windows-сборку
 -------------------------------
