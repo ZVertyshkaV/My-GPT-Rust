@@ -62,6 +62,40 @@ class TrainResumeTests(unittest.TestCase):
             previous = torch.load(backup, map_location="cpu", weights_only=True)
             self.assertEqual(int(previous["step"]), 12)
 
+
+    def test_legacy_best_checkpoint_is_measured_before_replacement(self):
+        with tempfile.TemporaryDirectory() as directory:
+            latest = os.path.join(directory, "brain50.pt")
+            best_path = os.path.join(directory, "brain50.best.pt")
+
+            current_model, current_optimizer = self.make_model_and_optimizer()
+            with torch.no_grad():
+                for parameter in current_model.parameters():
+                    parameter.fill_(9.0)
+            trainer.save(current_model, current_optimizer, 12, latest, None, 0)
+
+            legacy_best, legacy_optimizer = self.make_model_and_optimizer()
+            with torch.no_grad():
+                for parameter in legacy_best.parameters():
+                    parameter.fill_(2.0)
+            trainer.save(legacy_best, legacy_optimizer, 5, best_path)
+
+            original_check = trainer.check
+            trainer.check = lambda model, names, val_sets: {"synthetic": 0.4321}
+            try:
+                metric = trainer.migrate_legacy_best_checkpoint(
+                    current_model, best_path, ["synthetic"], []
+                )
+            finally:
+                trainer.check = original_check
+
+            self.assertAlmostEqual(metric, 0.4321, places=4)
+            self.assertTrue(all(torch.all(p == 9.0) for p in current_model.parameters()))
+            migrated = torch.load(best_path, map_location="cpu", weights_only=True)
+            self.assertAlmostEqual(float(migrated["best_metric"]), 0.4321, places=4)
+            self.assertTrue(all(torch.all(p == 2.0) for p in migrated["model"].values()))
+            self.assertTrue(os.path.isfile(best_path + ".legacy_without_metric.0"))
+
     def test_checkpoint_backups_are_unique_and_never_overwritten(self):
         with tempfile.TemporaryDirectory() as directory:
             checkpoint = os.path.join(directory, "brain50.pt")
