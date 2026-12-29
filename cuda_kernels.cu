@@ -141,7 +141,7 @@ __global__ void rope_kernel(const float* x, const float* table, float* y,
     // Match the existing Rust checkpoint's RoPE convention exactly:
     // its second component is sign*sin*a + b (not cos*b).
     y[base + d] = a*c - sign*s*b;
-    y[base + d + half] = sign*s*a + b;
+    y[base + d + half] = sign*s*a + c*b;
 }
 
 __global__ void cross_entropy_kernel(const float* logits, const int* targets,
