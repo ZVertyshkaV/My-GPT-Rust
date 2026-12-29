@@ -805,7 +805,15 @@ mod gpu {
 
         // Load native kernels for math that was previously implemented as CPU scalar loops.
         let kernel_path = std::env::var("VERTYSHKA_CUDA_KERNELS")
-            .unwrap_or_else(|_| "libvert_cuda_kernels.so".to_string());
+            .unwrap_or_else(|_| {
+                if cfg!(target_os = "windows") {
+                    "vert_cuda_kernels.dll".to_string()
+                } else if cfg!(target_os = "macos") {
+                    "libvert_cuda_kernels.dylib".to_string()
+                } else {
+                    "libvert_cuda_kernels.so".to_string()
+                }
+            });
         let loaded_kernels = library(&kernel_path);
         let (kernel_module, kernels) = if loaded_kernels.is_null() {
             (null_mut(), None)
@@ -2232,6 +2240,28 @@ fn forward_token(p: &[f32], token: usize, position: usize,
     logits
 }
 
+fn atomic_replace_path(tmp: &str, destination: &str) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn MoveFileExW(existing: *const u16, new_name: *const u16, flags: u32) -> i32;
+        }
+        let from: Vec<u16> = std::ffi::OsStr::new(tmp).encode_wide().chain(std::iter::once(0)).collect();
+        let to: Vec<u16> = std::ffi::OsStr::new(destination).encode_wide().chain(std::iter::once(0)).collect();
+        // MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH
+        if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0x1 | 0x8) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        fs::rename(tmp, destination)
+    }
+}
+
 impl Model {
     fn new() -> Self {
         let mut rng = Rng::new();
@@ -2328,13 +2358,36 @@ impl Model {
         let mut total = zeros(TOTAL);
         let mut turn = 0usize;
         let mut clock = Instant::now();
-        let best_path = format!("{}.best.bin", BRAIN);
+        let best_path = if set.sft {
+            format!("{}.sft_best.bin", BRAIN)
+        } else {
+            format!("{}.best.bin", BRAIN)
+        };
+        let best_metric_path = format!("{}.val", best_path);
         if set.sft { println!("Режим SFT: loss, validation и градиенты учитывают только assistant target tokens."); }
-        let mut best_val = if set.val.is_empty() { None } else { self.validate(&mut workers[0], &set.val, &set.val_masks) };
+        let initial_val = if set.val.is_empty() { None } else { self.validate(&mut workers[0], &set.val, &set.val_masks) };
+        let saved_best = if std::path::Path::new(&best_path).is_file() {
+            Self::read_best_metric(&best_metric_path)
+        } else { None };
+        let mut best_val = saved_best;
         let mut stale_checks = 0usize;
-        if best_val.is_some() {
-            if let Err(e) = self.save(&best_path) {
-                eprintln!("не удалось сохранить начальный best-checkpoint: {}", e);
+        if let Some(current) = initial_val {
+            if best_val.map_or(true, |best| current < best - EARLY_STOP_MIN_DELTA) {
+                match self.save_best_checkpoint(&best_path, &best_metric_path, current) {
+                    Ok(true) => {
+                        best_val = Some(current);
+                        eprintln!("Начальный best-checkpoint сохранён: validation loss {:.4}", current);
+                    }
+                    Ok(false) => {
+                        best_val = Self::read_best_metric(&best_metric_path).or(best_val);
+                    }
+                    Err(e) => {
+                        eprintln!("не удалось сохранить начальный best-checkpoint: {}", e);
+                        best_val = saved_best;
+                    }
+                }
+            } else if best_val.is_none() {
+                best_val = Some(current);
             }
         }
         // Exclude the initial validation/checkpoint preparation from step 1 timing.
@@ -2428,8 +2481,9 @@ impl Model {
                 backprop_seconds, gemm_seconds, kernel_seconds, backprop_cpu_estimate, gemm_calls,
                 optimizer_seconds, optimizer_threads(TOTAL));
             if step % CHECKPOINT_EVERY == 0 {
-                self.save_report();
-                eprintln!("checkpoint: {} (global step {})", BRAIN, self.t);
+                if self.save_report() {
+                    eprintln!("checkpoint: {} (global step {})", BRAIN, self.t);
+                }
             }
             let validation_due = if set.sft { step % 200 == 0 } else { self.t % 200 == 0 };
             if validation_due {
@@ -2441,12 +2495,21 @@ impl Model {
                 }
                 if let Some(current) = val_loss {
                     if best_val.map_or(true, |best| current < best - EARLY_STOP_MIN_DELTA) {
-                        best_val = Some(current);
-                        stale_checks = 0;
-                        if let Err(e) = self.save(&best_path) {
-                            eprintln!("не удалось сохранить best-checkpoint: {}", e);
-                        } else {
-                            eprintln!("best validation loss: {:.4}", current);
+                        match self.save_best_checkpoint(&best_path, &best_metric_path, current) {
+                            Ok(true) => {
+                                best_val = Some(current);
+                                stale_checks = 0;
+                                eprintln!("best validation loss: {:.4}", current);
+                            }
+                            Ok(false) => {
+                                stale_checks += 1;
+                                best_val = Self::read_best_metric(&best_metric_path).or(best_val);
+                                eprintln!("best checkpoint уже содержит не худший validation loss");
+                            }
+                            Err(e) => {
+                                stale_checks += 1;
+                                eprintln!("не удалось сохранить best-checkpoint: {}", e);
+                            }
                         }
                     } else {
                         stale_checks += 1;
@@ -2456,8 +2519,13 @@ impl Model {
                 self.save_report();
                 if val_loss.is_some() && stale_checks >= EARLY_STOP_PATIENCE {
                     eprintln!("early stopping: восстанавливаю лучший checkpoint {}", best_path);
-                    if !self.load(&best_path) {
+                    if !std::path::Path::new(&best_path).is_file() || !self.load(&best_path) {
                         eprintln!("не удалось восстановить best-checkpoint; оставляю последний checkpoint");
+                    } else {
+                        match self.save_restored(BRAIN) {
+                            Ok(()) => eprintln!("лучшие веса восстановлены и сохранены в {}", BRAIN),
+                            Err(e) => eprintln!("не удалось сохранить восстановленные веса: {}; последний checkpoint сохранён", e),
+                        }
                     }
                     break;
                 }
@@ -2533,6 +2601,15 @@ impl Model {
     // === IO (save/load) ===
     /// Заголовок, затем строки p, m, v; запись через tmp + rename
     fn save(&self, path: &str) -> io::Result<()> {
+        self.save_impl(path, false, false)
+    }
+
+    /// Intentional rollback: back up the active checkpoint before replacing it with older weights.
+    fn save_restored(&self, path: &str) -> io::Result<()> {
+        self.save_impl(path, true, true)
+    }
+
+    fn save_impl(&self, path: &str, allow_older: bool, backup_existing: bool) -> io::Result<()> {
         // Serialize writers across independent Colab processes. flock is released
         // automatically by the OS if a process exits or crashes.
         #[cfg(target_os = "linux")]
@@ -2548,18 +2625,38 @@ impl Model {
         };
 
         // A slower/older duplicate trainer must never overwrite a newer checkpoint.
-        if let Ok(file) = File::open(path) {
-            let mut reader = io::BufReader::new(file);
-            let mut header = String::new();
-            if reader.read_line(&mut header).is_ok() {
-                let fields: Vec<&str> = header.split_whitespace().collect();
-                if fields.len() >= 3 && fields[0] == VERSION {
-                    if let Ok(existing_step) = fields[2].parse::<u64>() {
-                        if existing_step > self.t {
-                            return Ok(());
+        if !allow_older {
+            if let Ok(file) = File::open(path) {
+                let mut reader = io::BufReader::new(file);
+                let mut header = String::new();
+                if reader.read_line(&mut header).is_ok() {
+                    let fields: Vec<&str> = header.split_whitespace().collect();
+                    if fields.len() >= 3 && fields[0] == VERSION {
+                        if let Ok(existing_step) = fields[2].parse::<u64>() {
+                            if existing_step > self.t {
+                                return Err(io::Error::new(io::ErrorKind::Other,
+                                    format!("refusing to overwrite newer checkpoint step {} with older step {}", existing_step, self.t)));
+                            }
                         }
                     }
                 }
+            }
+        }
+
+        // A restore must preserve the active file under a unique, never-overwritten name.
+        if backup_existing && std::path::Path::new(path).is_file() {
+            let mut copied = false;
+            for i in 0..1000 {
+                let backup = format!("{}.restore_backup_{}", path, i);
+                if !std::path::Path::new(&backup).exists() {
+                    fs::copy(path, &backup)?;
+                    copied = true;
+                    break;
+                }
+            }
+            if !copied {
+                return Err(io::Error::new(io::ErrorKind::AlreadyExists,
+                    "no free checkpoint restore-backup slot"));
             }
         }
 
@@ -2576,12 +2673,46 @@ impl Model {
             }
         }
         f.into_inner().map_err(|e| e.into_error())?.sync_all()?;
-        fs::rename(&tmp, path)
+        atomic_replace_path(&tmp, path)
     }
 
-    fn save_report(&self) {
-        if let Err(e) = self.save(BRAIN) {
-            eprintln!("\nне могу сохранить {}: {}", BRAIN, e);
+    fn read_best_metric(path: &str) -> Option<f32> {
+        let value = fs::read_to_string(path).ok()?.trim().parse::<f32>().ok()?;
+        if value.is_finite() { Some(value) } else { None }
+    }
+
+    fn save_best_checkpoint(&self, path: &str, metric_path: &str, metric: f32) -> io::Result<bool> {
+        if !metric.is_finite() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "best validation metric is not finite"));
+        }
+        if let Some(previous) = Self::read_best_metric(metric_path) {
+            if metric >= previous - EARLY_STOP_MIN_DELTA {
+                return Ok(false);
+            }
+        }
+
+        // Keep one known-good previous-best copy; never overwrite that backup.
+        if std::path::Path::new(path).is_file() {
+            let backup = format!("{}.previous.bin", path);
+            if !std::path::Path::new(&backup).exists() {
+                fs::copy(path, &backup)?;
+            }
+        }
+        self.save_impl(path, true, false)?;
+
+        let tmp = format!("{}.tmp.{}", metric_path, std::process::id());
+        fs::write(&tmp, format!("{:.9}\n", metric))?;
+        atomic_replace_path(&tmp, metric_path)?;
+        Ok(true)
+    }
+
+    fn save_report(&self) -> bool {
+        match self.save(BRAIN) {
+            Ok(()) => true,
+            Err(e) => {
+                eprintln!("\nне могу сохранить {}: {}", BRAIN, e);
+                false
+            }
         }
     }
 
@@ -3689,6 +3820,37 @@ mod tests {
     #[test] fn workspace_path_guard() { assert!(t_workspace_path_guard()); }
     #[test] fn kv_cache_equivalence() { assert!(t_kv_cache_equivalence()); }
     #[test] fn attention() { assert!(t_attention()); }
+    #[test] fn api_requires_loopback_host_and_rejects_origin() {
+        assert!(local_request_headers_allowed("POST /health HTTP/1.1\r\nHost: 127.0.0.1:8000\r\n\r\n"));
+        assert!(local_request_headers_allowed("GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n"));
+        assert!(!local_request_headers_allowed("POST /health HTTP/1.1\r\nHost: evil.example\r\n\r\n"));
+        assert!(!local_request_headers_allowed("POST /health HTTP/1.1\r\nHost: evil.localhost\r\n\r\n"));
+        assert!(!local_request_headers_allowed("POST /health HTTP/1.1\r\nHost: 127.0.0.1:8000\r\nOrigin: https://evil.example\r\n\r\n"));
+        assert!(!local_request_headers_allowed("POST /health HTTP/1.1\r\nHost: 127.0.0.1:8000\r\nOrigin: http://localhost:8000\r\n\r\n"));
+        assert!(!local_request_headers_allowed("POST /health HTTP/1.1\r\n\r\n"));
+    }
+
+    #[test]
+    #[ignore = "writes and copies a full-size (~600 MB) V6 checkpoint; run manually when disk space allows"]
+    fn checkpoint_refuses_older_step_but_explicit_restore_backs_up_current_file() {
+        let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("vertyshka-checkpoint-{}-{}", std::process::id(), nonce));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("brain_v6_test.bin").to_string_lossy().to_string();
+        let mut model = Model::new();
+        model.t = 10;
+        model.loss = 1.0;
+        model.save(&path).unwrap();
+        model.t = 5;
+        assert!(model.save(&path).is_err(), "older step must not overwrite newer checkpoint");
+        model.save_restored(&path).unwrap();
+        let file = File::open(&path).unwrap();
+        let mut header = String::new();
+        io::BufReader::new(file).read_line(&mut header).unwrap();
+        assert_eq!(header.split_whitespace().nth(2), Some("5"));
+        assert!(std::path::Path::new(&format!("{}.restore_backup_0", path)).is_file());
+        let _ = fs::remove_dir_all(&dir);
+    }
     #[cfg(cuda)]
     #[test]
     fn cuda_attention_backend_matches_cpu_reference() {
@@ -4060,6 +4222,45 @@ fn api_chat(model: &mut Model, body: &str) -> Result<String, String> {
     ))
 }
 
+fn local_host_allowed(authority: &str) -> bool {
+    let authority = authority.trim();
+    if authority.is_empty() || authority.contains('@') || authority.contains('/') ||
+        authority.contains('\\') || authority.contains('?') || authority.contains('#') {
+        return false;
+    }
+    let parts: Vec<&str> = authority.split(':').collect();
+    if parts.len() > 2 { return false; }
+    let host = parts[0];
+    if let Some(port) = parts.get(1) {
+        if port.is_empty() || !port.chars().all(|c| c.is_ascii_digit()) {
+            return false;
+        }
+        match port.parse::<u16>() {
+            Ok(value) if value > 0 => {}
+            _ => return false,
+        }
+    }
+    host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1"
+}
+
+/// Browser Origin headers are rejected entirely: this API is intended for local
+/// native clients, not websites. Host is checked to prevent DNS-rebinding access.
+fn local_request_headers_allowed(headers: &str) -> bool {
+    let mut host: Option<&str> = None;
+    for line in headers.lines().skip(1) {
+        let Some((name, value)) = line.split_once(':') else { continue; };
+        let name = name.trim();
+        if name.eq_ignore_ascii_case("origin") {
+            return false;
+        }
+        if name.eq_ignore_ascii_case("host") {
+            if host.is_some() { return false; }
+            host = Some(value.trim());
+        }
+    }
+    host.map(local_host_allowed).unwrap_or(false)
+}
+
 fn write_http(stream: &mut std::net::TcpStream, status: &str, body: &str) -> io::Result<()> {
     write!(stream, "HTTP/1.1 {}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
         status, body.as_bytes().len(), body)?;
@@ -4122,6 +4323,10 @@ fn api_server(model: &mut Model, port: u16) {
             None => { let _ = write_http(&mut stream, "400 Bad Request", "{\"error\":\"invalid HTTP request\"}"); continue; }
         };
         let headers = String::from_utf8_lossy(&request[..header_end]);
+        if !local_request_headers_allowed(&headers) {
+            let _ = write_http(&mut stream, "403 Forbidden", "{\"error\":\"request Host/Origin is not local\"}");
+            continue;
+        }
         let request_line = headers.lines().next().unwrap_or("");
         let mut request_parts = request_line.split_whitespace();
         let method = request_parts.next().unwrap_or("");
@@ -4173,17 +4378,24 @@ fn latest_sft_backup() -> Option<String> {
     None
 }
 
-fn backup_brain() {
+fn backup_brain() -> bool {
     for i in 0..100 {
         let name = if i == 0 { "brain.old".to_string() } else { format!("brain.old{}", i) };
-        if fs::metadata(&name).is_err() {
+        if !std::path::Path::new(&name).exists() {
             match fs::rename(BRAIN, &name) {
-                Ok(()) => println!("{} от другой модели, переименован в {}", BRAIN, name),
-                Err(e) => println!("не могу переименовать {}: {}", BRAIN, e),
+                Ok(()) => {
+                    println!("{} от другой модели, сохранён как {}", BRAIN, name);
+                    return true;
+                }
+                Err(e) => {
+                    eprintln!("не могу сохранить резервную копию {}: {}", BRAIN, e);
+                    return false;
+                }
             }
-            return;
         }
     }
+    eprintln!("не удалось создать резервную копию: заняты все 100 backup-слотов");
+    false
 }
 
 fn gui_event(name: &str) {
@@ -4596,7 +4808,10 @@ fn main() {
             eprintln!("ОШИБКА: найден {}, но он несовместим/повреждён или не совпадает с токенизатором. Существующий файл оставлен нетронутым; проверь tokens_v5.txt и vocab_v5.txt.", BRAIN);
             return;
         }
-        backup_brain();
+        if !backup_brain() {
+            eprintln!("Запуск отменён: существующий checkpoint не удалось безопасно сохранить.");
+            return;
+        }
         println!("Checkpoint {} несовместим или повреждён. Старая копия сохранена; создана новая модель.", BRAIN);
     } else {
         println!("Checkpoint {} не найден. Будет создан новый checkpoint после первых шагов.", BRAIN);
@@ -4670,9 +4885,13 @@ fn main() {
                 match latest_sft_backup() {
                     Some(path) => {
                         if model.load(&path) {
-                            model.save_report();
-                            changed = false;
-                            println!("SFT отменён. Восстановлены веса из {}", path);
+                            match model.save_restored(BRAIN) {
+                                Ok(()) => {
+                                    changed = false;
+                                    println!("SFT отменён. Веса восстановлены из {} и сохранены в {}", path, BRAIN);
+                                }
+                                Err(e) => println!("SFT backup загружен в память, но активный checkpoint не заменён: {}", e),
+                            }
                         } else {
                             println!("Не удалось загрузить SFT backup {}", path);
                         }
@@ -4785,9 +5004,12 @@ fn main() {
                 println!("параметров: {}, шагов: {}, loss: {:.4}", TOTAL, model.t, model.loss);
             }
             "/сохранить" | "сохранить" | "save" => {
-                model.save_report();
-                changed = false;
-                println!("веса сохранены в {}", BRAIN);
+                if model.save_report() {
+                    changed = false;
+                    println!("веса сохранены в {}", BRAIN);
+                } else {
+                    println!("не удалось подтвердить сохранение; смотри ошибку выше");
+                }
             }
             "стоп" | "stop" => {
                 println!("команда остановки получена. Если обучение шло, веса уже сохранены.");
