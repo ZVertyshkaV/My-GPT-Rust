@@ -214,8 +214,13 @@ __global__ void causal_softmax_kernel(float* scores, int rows, int seq, float sc
         __syncthreads();
     }
     sum = scratch[0];
-    for (int j = tid; j < valid; j += blockDim.x)
-        scores[base+j] = expf(scores[base+j] * scale - mx) / sum;
+    // Causal masking must write the entire row: masked future positions are
+    // consumed by the following P*V GEMM and must be exactly zero, not stale QK scores.
+    for (int j = tid; j < seq; j += blockDim.x) {
+        scores[base+j] = (j < valid)
+            ? expf(scores[base+j] * scale - mx) / sum
+            : 0.0f;
+    }
 }
 
 __global__ void attention_softmax_backward_kernel(const float* prob,
