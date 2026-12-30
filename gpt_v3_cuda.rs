@@ -5665,6 +5665,65 @@ fn main() {
         println!("Checkpoint {} не найден. Будет создан новый checkpoint после первых шагов.", BRAIN);
     }
 
+    // Non-interactive assistant-only SFT entry point for Colab/automation.
+    // The existing interactive "sft <jsonl> <steps>" command remains unchanged.
+    if let Some(pos) = args.iter().position(|a| a == "--sft") {
+        if model.t == 0 {
+            eprintln!("COLAB_SFT_FAILED: базовый checkpoint не обучен; сначала выполни raw pretraining.");
+            std::process::exit(2);
+        }
+        let path = args.get(pos + 1)
+            .filter(|value| !value.starts_with("--"))
+            .map(String::as_str)
+            .unwrap_or("sft.jsonl");
+        let steps = match args.get(pos + 2).and_then(|value| value.parse::<usize>().ok()) {
+            Some(n) if n > 0 => n,
+            Some(_) => {
+                eprintln!("COLAB_SFT_FAILED: число шагов должно быть положительным.");
+                std::process::exit(2);
+            }
+            None => 1000,
+        };
+        STOP_TRAINING.store(false, Ordering::Relaxed);
+        println!(
+            "COLAB_SFT_START: global {} -> target {} ({} SFT steps), dataset {}",
+            model.t,
+            model.t.saturating_add(steps as u64),
+            steps,
+            path
+        );
+        let data = match load_sft_data(path) {
+            Some(data) => data,
+            None => {
+                eprintln!("COLAB_SFT_FAILED: JSONL dataset не удалось загрузить.");
+                std::process::exit(2);
+            }
+        };
+        let backup = match backup_sft_base() {
+            Ok(path) => path,
+            Err(e) => {
+                eprintln!("COLAB_SFT_FAILED: не удалось сохранить исходные веса: {}", e);
+                std::process::exit(2);
+            }
+        };
+        println!("SFT_BASE_BACKUP: {}", backup);
+        let saved = model.train(&data, steps);
+        if !saved || gpu::execution_failed() {
+            eprintln!("COLAB_SFT_FAILED: ошибка обучения/сохранения; global step {}.", model.t);
+            std::process::exit(2);
+        }
+        if STOP_TRAINING.load(Ordering::Relaxed) {
+            println!(
+                "COLAB_SFT_STOPPED: global step {} / {}",
+                model.t,
+                model.t.saturating_add(0)
+            );
+        } else {
+            println!("COLAB_SFT_DONE: global step {}", model.t);
+        }
+        return;
+    }
+
     if let Some(pos) = args.iter().position(|a| a == "--train-to") {
         let target = match args.get(pos + 1).and_then(|v| v.parse::<usize>().ok()) {
             Some(v) if v > 0 => v,
