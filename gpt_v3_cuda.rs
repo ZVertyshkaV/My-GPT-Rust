@@ -1698,13 +1698,12 @@ fn rmsnorm(gamma: &[f32], x: &[f32], hat: &mut [f32], rstd: &mut [f32], y: &mut 
     }
     let rows_per_worker = (rows + workers - 1) / workers;
     std::thread::scope(|scope| {
-        for (row_start, ((x_part, hat_part), (rstd_part, y_part))) in
-            x[..rows * dim].chunks(rows_per_worker * dim)
-                .zip(hat[..rows * dim].chunks_mut(rows_per_worker * dim)
-                    .zip(rstd[..rows].chunks_mut(rows_per_worker))
-                    .zip(y[..rows * dim].chunks_mut(rows_per_worker * dim)))
-                .enumerate() {
-            let _ = row_start;
+        let x_chunks = x[..rows * dim].chunks(rows_per_worker * dim);
+        let hat_chunks = hat[..rows * dim].chunks_mut(rows_per_worker * dim);
+        let rstd_chunks = rstd[..rows].chunks_mut(rows_per_worker);
+        let y_chunks = y[..rows * dim].chunks_mut(rows_per_worker * dim);
+        for (x_part, (hat_part, (rstd_part, y_part))) in
+            x_chunks.zip(hat_chunks.zip(rstd_chunks.zip(y_chunks))) {
             scope.spawn(move || {
                 for (local_row, (xr, (hr, yr))) in x_part.chunks_exact(dim)
                     .zip(hat_part.chunks_exact_mut(dim).zip(y_part.chunks_exact_mut(dim))).enumerate() {
