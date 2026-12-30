@@ -13,8 +13,9 @@ Runtime + cuBLAS DLL. Windows-сборка требует nvcc из CUDA Toolkit
 -------------------------------
 После успешного запуска workflow открой GitHub → Actions → "Vertyshka_AI
 Windows x64 build" → последний успешный запуск → Artifacts → скачай один из
-артефактов Vertyshka_AI-Windows-x64-POCKET или Vertyshka_AI-Windows-x64-FULL.
-Распакуй архив целиком в отдельную папку и запусти
+артефактов Vertyshka_AI-Windows-x64-POCKET, Vertyshka_AI-Windows-x64-FULL
+или Vertyshka_AI-Windows-x64-100M. 100M — отдельный профиль с 13 слоями,
+D=768, F=2048 и checkpoint brain_v7_100m.bin. Распакуй архив целиком в отдельную папку и запусти
 Start_Vertyshka_AI.ps1 из PowerShell 7. В архив входит один Vertyshka_AI.exe со встроенным движком, словари и
 PowerShell-скрипты; checkpoint и учебные корпуса не включены. Нужен CUDA
 Toolkit с cuBLAS, доступный через CUDA_PATH или PATH.
@@ -29,9 +30,13 @@ Toolkit с cuBLAS, доступный через CUDA_PATH или PATH.
 
     .\build_desktop.ps1
 
-Собрать FULL и запустить:
+Собрать FULL 50M и запустить:
 
     .\build_desktop.ps1 -Full
+
+Собрать отдельную FULL 100M и запустить:
+
+    .\build_desktop.ps1 -Model100M
 
 Запустить готовую сборку; при отсутствии exe или несовпадении режима будет
 автоматическая пересборка:
@@ -42,9 +47,13 @@ Toolkit с cuBLAS, доступный через CUDA_PATH или PATH.
 
     .\Start_Vertyshka_AI.ps1 -Rebuild
 
-Запуск FULL:
+Запуск FULL 50M:
 
     .\Start_Vertyshka_AI.ps1 -Full
+
+Запуск отдельной FULL 100M:
+
+    .\Start_Vertyshka_AI.ps1 -Model100M
 
 Ни один BAT/CMD-лаунчер не требуется. Сборку выполняют PowerShell-скрипты.
 
@@ -58,7 +67,10 @@ Toolkit с cuBLAS, доступный через CUDA_PATH или PATH.
 - Словари vocab_v5.txt и tokens_v5.txt.
 - Для raw обучения: UTF-8 rus_corpus.txt и rust_corpus.txt.
 - Для диалогового SFT: локальный sft.jsonl в формате messages JSONL. Шаблон примера: sft.example.jsonl (скопируй в sft.jsonl и расширь).
-- Checkpoint не входит в Git: brain_v6.bin (POCKET) или brain_v6_full.bin (FULL).
+- Checkpoint не входит в Git: brain_v6.bin (POCKET), brain_v6_full.bin (FULL 50M)
+  или brain_v7_100m.bin (FULL 100M). Для первого Windows 100M запуска нужен
+  brain_v6_full.bin (50M FULL): GUI безопасно переносит веса в новый checkpoint,
+  сбрасывает Adam state и не меняет исходный 50M файл.
 
 SFT и чат
 ---------
@@ -105,8 +117,8 @@ function schemas; запросы обслуживаются последоват
 
 Ограничение проверки
 --------------------
-Исходники и PowerShell-скрипты находятся в GitHub, но итоговый Windows EXE
-нужно скомпилировать на самом ПК: требуется Windows x64, Rust MSVC, C# compiler
-и установленный CUDA Toolkit. Из этой Linux-среды я не запускал компилятор
-Windows и не могу подтвердить работу на GTX 1650. После локальной сборки
-убедись, что в логе движка показано имя NVIDIA GPU.
+Windows CI собирает три отдельные конфигурации: POCKET, FULL 50M и FULL 100M.
+Фактическую работу на пользовательской GTX 1650 нужно подтвердить отдельно.
+GTX 1650 (4 GB) не имеет Tensor Cores и будет использовать FP32 SGEMM; для
+локального Windows ПК рекомендуется POCKET/FULL 50M. Профиль 100M рассчитан
+прежде всего на Colab T4 и может не поместиться в доступную память GTX 1650.
