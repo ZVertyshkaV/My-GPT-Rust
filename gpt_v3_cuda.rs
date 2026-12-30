@@ -572,6 +572,7 @@ mod gpu {
     pub fn global_attention_backward(_: &[f32], _: &[f32], _: &[f32], _: &[f32], _: &[f32], _: &mut [f32], _: &mut [f32], _: &mut [f32], _: usize, _: usize, _: f32) -> bool { false }
     pub fn mm(_: Op, _: &[f32], _: &[f32], _: &mut [f32], _: usize, _: usize, _: usize) -> bool { false }
     pub fn linear_back(_: &[f32], _: &mut [f32], _: &[f32], _: &[f32], _: &mut [f32], _: usize, _: usize) -> bool { false }
+    pub fn ffn_forward(_: &[f32], _: &[f32], _: &[f32], _: &[f32], _: &mut [f32], _: &mut [f32], _: &mut [f32], _: &mut [f32], _: &mut [f32], _: &mut [f32], _: &mut [f32], _: usize, _: f32) -> bool { false }
 }
 
 #[cfg(cuda)]
@@ -663,10 +664,13 @@ mod gpu {
     type VkAttentionSoftmaxBack = unsafe extern "C" fn(*const f32, *const f32, *mut f32, i32, i32, f32) -> i32;
     type VkAttentionSoftmaxBackDevice = unsafe extern "C" fn(*const f32, *const f32, *mut f32, i32, i32, f32, H) -> i32;
     type VkRmsNorm = unsafe extern "C" fn(*const f32, *const f32, *mut f32, *mut f32, *mut f32, i32, i32, f32) -> i32;
+    type VkRmsNormDevice = unsafe extern "C" fn(*const f32, *const f32, *mut f32, *mut f32, *mut f32, i32, i32, f32, H) -> i32;
+    type VkSplitGateUpDevice = unsafe extern "C" fn(*const f32, *mut f32, *mut f32, i32, i32, H) -> i32;
     type VkRmsNormBack = unsafe extern "C" fn(*const f32, *const f32, *const f32, *const f32, *const f32, *mut f32, *mut f32, i32, i32) -> i32;
     type VkRope = unsafe extern "C" fn(*mut f32, *const f32, i32, i32, i32, f32) -> i32;
     type VkCrossEntropy = unsafe extern "C" fn(*const f32, *const i32, *const f32, *mut f32, *mut f32, i32, i32, f32, f32) -> i32;
     type VkSwiGluForward = unsafe extern "C" fn(*const f32, *const f32, *mut f32, usize, f32) -> i32;
+    type VkSwiGluForwardDevice = unsafe extern "C" fn(*const f32, *const f32, *mut f32, usize, f32, H) -> i32;
     type VkSwiGluBackward = unsafe extern "C" fn(*const f32, *const f32, *const f32, *mut f32, *mut f32, usize, f32) -> i32;
     type VkLocalAttentionForward = unsafe extern "C" fn(*const f32, *const f32, *const f32, *mut f32, *mut f32, i32, i32, i32, i32, i32, i32, f32) -> i32;
     type VkLocalAttentionBackward = unsafe extern "C" fn(*const f32, *const f32, *const f32, *const f32, *const f32, *mut f32, *mut f32, *mut f32, i32, i32, i32, i32, i32, i32, f32) -> i32;
@@ -678,10 +682,13 @@ mod gpu {
         attention_softmax_backward: VkAttentionSoftmaxBack,
         attention_softmax_backward_device: VkAttentionSoftmaxBackDevice,
         rmsnorm: VkRmsNorm,
+        rmsnorm_device: VkRmsNormDevice,
+        split_gate_up_device: VkSplitGateUpDevice,
         rmsnorm_back: VkRmsNormBack,
         rope: VkRope,
         cross_entropy: VkCrossEntropy,
         swiglu_forward: VkSwiGluForward,
+        swiglu_forward_device: VkSwiGluForwardDevice,
         swiglu_backward: VkSwiGluBackward,
         local_attention_forward: VkLocalAttentionForward,
         local_attention_backward: VkLocalAttentionBackward,
@@ -694,10 +701,13 @@ mod gpu {
                 attention_softmax_backward: symbol(module, b"vk_attention_softmax_backward\0")?,
                 attention_softmax_backward_device: symbol(module, b"vk_attention_softmax_backward_device\0")?,
                 rmsnorm: symbol(module, b"vk_rmsnorm\0")?,
+                rmsnorm_device: symbol(module, b"vk_rmsnorm_device\0")?,
+                split_gate_up_device: symbol(module, b"vk_split_gate_up_device\0")?,
                 rmsnorm_back: symbol(module, b"vk_rmsnorm_back\0")?,
                 rope: symbol(module, b"vk_rope\0")?,
                 cross_entropy: symbol(module, b"vk_cross_entropy\0")?,
                 swiglu_forward: symbol(module, b"vk_swiglu_forward\0")?,
+                swiglu_forward_device: symbol(module, b"vk_swiglu_forward_device\0")?,
                 swiglu_backward: symbol(module, b"vk_swiglu_backward\0")?,
                 local_attention_forward: symbol(module, b"vk_local_attention_forward\0")?,
                 local_attention_backward: symbol(module, b"vk_local_attention_backward\0")?,
@@ -726,6 +736,7 @@ mod gpu {
         c: H,
         attn_probs: H,
         attn_scores: H,
+        norm_rstd: H,
         weights: H,
         host_weights_ptr: usize,
         host_weights_len: usize,
@@ -928,11 +939,20 @@ mod gpu {
                     return Err(format!("не удалось выделить буфер attention scores: {}", e));
                 }
             };
-            let weights = match alloc(cuda_malloc, super::TOTAL, "model weights") {
+            let norm_rstd = match alloc(cuda_malloc, super::BLOCK, "FFN RMSNorm inverse RMS") {
                 Ok(v) => v,
                 Err(e) => {
                     let _ = cuda_free(a); let _ = cuda_free(b); let _ = cuda_free(c);
                     let _ = cuda_free(attn_probs); let _ = cuda_free(attn_scores);
+                    let _ = cuda_stream_destroy(stream); let _ = cublas_destroy(handle);
+                    return Err(format!("не удалось выделить FFN RMSNorm buffer: {}", e));
+                }
+            };
+            let weights = match alloc(cuda_malloc, super::TOTAL, "model weights") {
+                Ok(v) => v,
+                Err(e) => {
+                    let _ = cuda_free(a); let _ = cuda_free(b); let _ = cuda_free(c);
+                    let _ = cuda_free(attn_probs); let _ = cuda_free(attn_scores); let _ = cuda_free(norm_rstd);
                     let _ = cuda_stream_destroy(stream); let _ = cublas_destroy(handle);
                     return Err(format!("не удалось разместить веса модели на GPU ({} МиБ): {}", super::TOTAL * 4 / (1024 * 1024), e));
                 }
@@ -943,7 +963,7 @@ mod gpu {
                 cuda_free, cuda_memcpy_async, cuda_set_device,
                 cuda_stream_synchronize, cuda_stream_destroy, cublas_destroy, cublas_sgemm,
                 cublas_gemm_ex, tensor_cores_enabled,
-                handle, stream, a, b, c, attn_probs, attn_scores, weights,
+                handle, stream, a, b, c, attn_probs, attn_scores, norm_rstd, weights,
                 host_weights_ptr: 0, host_weights_len: 0, weights_valid: false,
                 out: vec![0.0; MAX],
                 out2: vec![0.0; MAX],
@@ -1217,6 +1237,17 @@ mod gpu {
         g.host_weights_len = p.len();
         g.weights_valid = true;
         true
+    }
+
+    unsafe fn cached_weight_slice(g: &Gpu, host_slice: &[f32]) -> Option<H> {
+        if !g.weights_valid { return None; }
+        let base = g.host_weights_ptr;
+        let start = host_slice.as_ptr() as usize;
+        let bytes = host_slice.len().checked_mul(4)?;
+        if start < base { return None; }
+        let offset = start - base;
+        if offset.checked_add(bytes)? > g.host_weights_len.checked_mul(4)? { return None; }
+        Some((g.weights as *mut u8).add(offset) as H)
     }
 
     /// Вызывается после изменения параметров оптимизатором.
@@ -1569,6 +1600,97 @@ mod gpu {
         true
     }
 
+    /// Fused FFN forward: RMSNorm -> gate/up GEMM -> SwiGLU -> down GEMM.
+    /// Intermediates stay resident on the GPU; only activations required by backward are downloaded.
+    pub fn ffn_forward(gamma: &[f32], x: &[f32], gate_w: &[f32], down_w: &[f32],
+        hat: &mut [f32], rstd: &mut [f32], norm_out: &mut [f32],
+        gate: &mut [f32], up: &mut [f32], act: &mut [f32], output: &mut [f32],
+        rows: usize, clamp: f32) -> bool {
+        let (Some(n), Some(nf), Some(packed), Some(gate_weight_len), Some(down_weight_len)) = (
+            rows.checked_mul(super::D), rows.checked_mul(super::F),
+            rows.checked_mul(2 * super::F), (2 * super::F).checked_mul(super::D),
+            super::D.checked_mul(super::F)) else { return false; };
+        let work = rows.checked_mul(super::D).and_then(|v| v.checked_mul(super::F)).unwrap_or(usize::MAX);
+        if rows == 0 || rows > super::BLOCK || gamma.len() < super::D || x.len() < n
+            || gate_w.len() < gate_weight_len || down_w.len() < down_weight_len
+            || hat.len() < n || rstd.len() < rows || norm_out.len() < n
+            || gate.len() < nf || up.len() < nf || act.len() < nf || output.len() < n
+            || n > MAX || packed > MAX || n > MAX_ATTN || nf > MAX_ATTN
+            || rows > i32::MAX as usize || work < 250_000 {
+            return false;
+        }
+        let Some(workers) = get() else { return false; };
+        let Some(lock) = workers.first() else { return false; };
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let g = &mut *guard;
+        let Some(kernels) = g.kernels else {
+            mark_cuda_failure("FFN fused forward требует native CUDA kernels");
+            return false;
+        };
+        let (Some(gamma_device), Some(gate_weight_device), Some(down_weight_device)) = unsafe {
+            (cached_weight_slice(g, &gamma[..super::D]),
+             cached_weight_slice(g, &gate_w[..gate_weight_len]),
+             cached_weight_slice(g, &down_w[..down_weight_len]))
+        } else {
+            mark_cuda_failure("FFN fused forward не нашёл актуальные веса в VRAM");
+            return false;
+        };
+        let (a_device, b_device, c_device, hat_device, act_device, rstd_device) =
+            (g.a, g.b, g.c, g.attn_scores, g.attn_probs, g.norm_rstd);
+        let started = std::time::Instant::now();
+        let result_status = unsafe {
+            (|| -> Result<(), String> {
+                status((g.cuda_memcpy_async)(a_device, x.as_ptr().cast(), n * 4,
+                    CUDA_MEMCPY_HOST_TO_DEVICE, g.stream), "FFN input H2D")?;
+                let kernel_started = std::time::Instant::now();
+                status((kernels.rmsnorm_device)(a_device.cast(), gamma_device.cast(),
+                    hat_device.cast(), rstd_device.cast(), b_device.cast(),
+                    rows as i32, super::D as i32, super::NORM_EPS, g.stream), "FFN RMSNorm device")?;
+                status((kernels.split_gate_up_device)(c_device.cast(), a_device.cast(),
+                    (a_device as *mut f32).add(nf), rows as i32, super::F as i32, g.stream),
+                    "FFN split gate/up device")?;
+                KERNEL_NANOS.fetch_add(kernel_started.elapsed().as_nanos().min(u64::MAX as u128) as u64, Ordering::Relaxed);
+
+                launch_gemm(g, Op::Abt, b_device, gate_weight_device, c_device,
+                    rows, 2 * super::F, super::D)?;
+                // The split is queued after gate/up GEMM. Save raw gate/up for backward before overwriting A.
+                status((g.cuda_memcpy_async)(gate.as_mut_ptr().cast(), a_device.cast(), nf * 4,
+                    CUDA_MEMCPY_DEVICE_TO_HOST, g.stream), "FFN gate cache D2H")?;
+                status((g.cuda_memcpy_async)(up.as_mut_ptr().cast(),
+                    (a_device as *mut f32).add(nf).cast(), nf * 4,
+                    CUDA_MEMCPY_DEVICE_TO_HOST, g.stream), "FFN up cache D2H")?;
+                status((kernels.swiglu_forward_device)(a_device.cast(),
+                    (a_device as *mut f32).add(nf).cast(), act_device.cast(), nf, clamp, g.stream),
+                    "FFN SwiGLU device")?;
+                launch_gemm(g, Op::Abt, act_device, down_weight_device, c_device,
+                    rows, super::D, super::F)?;
+
+                // Backward needs all of these host-side cache values; download them together at the end.
+                status((g.cuda_memcpy_async)(hat.as_mut_ptr().cast(), hat_device.cast(), n * 4,
+                    CUDA_MEMCPY_DEVICE_TO_HOST, g.stream), "FFN RMSNorm hat D2H")?;
+                status((g.cuda_memcpy_async)(rstd.as_mut_ptr().cast(), rstd_device.cast(), rows * 4,
+                    CUDA_MEMCPY_DEVICE_TO_HOST, g.stream), "FFN RMSNorm rstd D2H")?;
+                status((g.cuda_memcpy_async)(norm_out.as_mut_ptr().cast(), b_device.cast(), n * 4,
+                    CUDA_MEMCPY_DEVICE_TO_HOST, g.stream), "FFN normalized input D2H")?;
+                status((g.cuda_memcpy_async)(act.as_mut_ptr().cast(), act_device.cast(), nf * 4,
+                    CUDA_MEMCPY_DEVICE_TO_HOST, g.stream), "FFN SwiGLU activation D2H")?;
+                status((g.cuda_memcpy_async)(output.as_mut_ptr().cast(), c_device.cast(), n * 4,
+                    CUDA_MEMCPY_DEVICE_TO_HOST, g.stream), "FFN down projection D2H")?;
+                status((g.cuda_stream_synchronize)(g.stream), "FFN pipeline stream synchronize")?;
+                Ok(())
+            })()
+        };
+        if let Err(e) = result_status {
+            unsafe { let _ = (g.cuda_stream_synchronize)(g.stream); }
+            mark_cuda_failure(&format!("FFN fused forward pipeline: {}", e));
+            eprintln!("CUDA FFN pipeline: {}", e);
+            return false;
+        }
+        GEMM_COUNT.fetch_add(2, Ordering::Relaxed);
+        GEMM_NANOS.fetch_add(started.elapsed().as_nanos().min(u64::MAX as u128) as u64, Ordering::Relaxed);
+        true
+    }
+
     impl Drop for Gpu {
         fn drop(&mut self) {
             unsafe {
@@ -1579,6 +1701,7 @@ mod gpu {
                 let _ = (self.cuda_free)(self.c);
                 let _ = (self.cuda_free)(self.attn_probs);
                 let _ = (self.cuda_free)(self.attn_scores);
+                let _ = (self.cuda_free)(self.norm_rstd);
                 let _ = (self.cuda_free)(self.weights);
                 if !self._kernel_module.is_null() { free_library(self._kernel_module); }
                 // CUDA runtime/cuBLAS modules live for process lifetime.
@@ -2288,23 +2411,30 @@ fn forward(p: &[f32], w: &mut Work) {
         }
         axpy(1.0, &w.attn[..n], &mut w.x[..n]);
 
-        // Clamped SwiGLU
-        rmsnorm(&p[o.norm2..o.norm2 + D], &w.x[..n], &mut c.hat2, &mut c.rstd2, &mut c.n2);
-        // gate and up projections are adjacent; fuse into one 2F-wide GEMM.
-        linear(&p[o.gate..o.gate + 2 * F * D], &c.n2[..n],
-            &mut w.logits[..t * 2 * F], D, 2 * F);
-        for i in 0..t {
-            let row = &w.logits[i * 2 * F..(i + 1) * 2 * F];
-            c.gate[i * F..(i + 1) * F].copy_from_slice(&row[..F]);
-            c.up[i * F..(i + 1) * F].copy_from_slice(&row[F..]);
-        }
-        if !gpu::swiglu_forward(&c.gate[..t * F], &c.up[..t * F], &mut c.act[..t * F], CLAMP) {
-            for i in 0..t * F {
-                let g = c.gate[i].clamp(-CLAMP, CLAMP);
-                c.act[i] = g * sigmoid(g) * c.up[i].clamp(-CLAMP, CLAMP);
+        // Clamped SwiGLU. The fused CUDA path keeps normalized input, gate/up, and activations in VRAM.
+        let ffn_gpu = gpu::ffn_forward(
+            &p[o.norm2..o.norm2 + D], &w.x[..n],
+            &p[o.gate..o.gate + 2 * F * D], &p[o.down..o.down + D * F],
+            &mut c.hat2[..n], &mut c.rstd2[..t], &mut c.n2[..n],
+            &mut c.gate[..t * F], &mut c.up[..t * F], &mut c.act[..t * F],
+            &mut w.tmp[..n], t, CLAMP);
+        if !ffn_gpu {
+            rmsnorm(&p[o.norm2..o.norm2 + D], &w.x[..n], &mut c.hat2, &mut c.rstd2, &mut c.n2);
+            linear(&p[o.gate..o.gate + 2 * F * D], &c.n2[..n],
+                &mut w.logits[..t * 2 * F], D, 2 * F);
+            for i in 0..t {
+                let row = &w.logits[i * 2 * F..(i + 1) * 2 * F];
+                c.gate[i * F..(i + 1) * F].copy_from_slice(&row[..F]);
+                c.up[i * F..(i + 1) * F].copy_from_slice(&row[F..]);
             }
+            if !gpu::swiglu_forward(&c.gate[..t * F], &c.up[..t * F], &mut c.act[..t * F], CLAMP) {
+                for i in 0..t * F {
+                    let g = c.gate[i].clamp(-CLAMP, CLAMP);
+                    c.act[i] = g * sigmoid(g) * c.up[i].clamp(-CLAMP, CLAMP);
+                }
+            }
+            linear(&p[o.down..o.down + D * F], &c.act[..t * F], &mut w.tmp[..n], F, D);
         }
-        linear(&p[o.down..o.down + D * F], &c.act[..t * F], &mut w.tmp[..n], F, D);
         axpy(1.0, &w.tmp[..n], &mut w.x[..n]);
     }
     rmsnorm(&p[LNF..LNF + D], &w.x[..n], &mut w.hat, &mut w.rstd, &mut w.lnf);
