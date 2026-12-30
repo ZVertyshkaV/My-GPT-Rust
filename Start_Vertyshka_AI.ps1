@@ -1,5 +1,6 @@
 param(
     [switch]$Full,
+    [switch]$Model100M,
     [switch]$Rebuild
 )
 
@@ -66,9 +67,11 @@ $builtMode = ''
 if (Test-Path -LiteralPath $modeFile) {
     $builtMode = (Get-Content -LiteralPath $modeFile -Raw).Trim().ToUpperInvariant()
 }
-if ($Full) {
+if ($Model100M) {
+    $requestedMode = '100M'
+} elseif ($Full) {
     $requestedMode = 'FULL'
-} elseif ($builtMode -in @('POCKET', 'FULL')) {
+} elseif ($builtMode -in @('POCKET', 'FULL', '100M')) {
     # Respect the package/build mode when no explicit switch was supplied.
     $requestedMode = $builtMode
 } else {
@@ -84,7 +87,8 @@ if ($mustBuild) {
     }
 
     $buildArgs = @{ NoLaunch = $true }
-    if ($requestedMode -eq 'FULL') { $buildArgs.Full = $true }
+    if ($requestedMode -in @('FULL', '100M')) { $buildArgs.Full = $true }
+    if ($requestedMode -eq '100M') { $buildArgs.Model100M = $true }
 
     Write-Host "Собираю Vertyshka_AI ($requestedMode) через PowerShell..." -ForegroundColor Cyan
     & $build @buildArgs
@@ -100,11 +104,10 @@ if (-not (Test-Path -LiteralPath $kernelDll)) {
     throw 'Рядом с приложением отсутствует vert_cuda_kernels.dll. Пересобери пакет с CUDA Toolkit.'
 }
 
-$startArgs = @()
-if ($Full) { $startArgs += '-full' }
-
 Write-Host "Запускаю $exe [$requestedMode]" -ForegroundColor Green
-if ($requestedMode -eq 'FULL') {
+if ($requestedMode -eq '100M') {
+    Start-Process -FilePath $exe -WorkingDirectory $PSScriptRoot -ArgumentList '-100m'
+} elseif ($requestedMode -eq 'FULL') {
     Start-Process -FilePath $exe -WorkingDirectory $PSScriptRoot -ArgumentList '-full'
 } else {
     Start-Process -FilePath $exe -WorkingDirectory $PSScriptRoot
