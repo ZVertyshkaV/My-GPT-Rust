@@ -1682,10 +1682,10 @@ fn attention_forward(q: &[f32], k: &[f32], v: &[f32], att: &mut [f32], ao: &mut 
         scores.fill(0.0);
         // Stack the Q heads that share K: one cuBLAS launch replaces two per-head launches.
         let qk_gpu = !is_local(layer)
-            && gpu::mm(gpu::Op::Abt, &q_pair, &kh, &mut scores, pair_tokens, t, HD);
+            && gpu::mm(gpu::Op::Abt, &q_pair, &kh, scores, pair_tokens, t, HD);
         // Keep causal row softmax on the GPU: up to millions of exp/reduction
         // operations per global-attention pass must not run in scalar Rust loops.
-        let softmax_gpu = qk_gpu && gpu::causal_softmax(&mut scores, pair_tokens, t, scale);
+        let softmax_gpu = qk_gpu && gpu::causal_softmax(scores, pair_tokens, t, scale);
         probs.fill(0.0);
         for pair in 0..pair_heads {
             let h = kv * pair_heads + pair;
@@ -1725,7 +1725,7 @@ fn attention_forward(q: &[f32], k: &[f32], v: &[f32], att: &mut [f32], ao: &mut 
         result.fill(0.0);
         // The two probability matrices are stacked and multiplied by their shared V matrix.
         let pv_gpu = !is_local(layer)
-            && gpu::mm(gpu::Op::Ab, &probs, &vh, &mut result, pair_tokens, HD, t);
+            && gpu::mm(gpu::Op::Ab, &probs, &vh, result, pair_tokens, HD, t);
         if !pv_gpu {
             for pair in 0..pair_heads {
                 let pair_base = pair * t * t;
@@ -1798,14 +1798,14 @@ fn attention_backward(q: &[f32], k: &[f32], v: &[f32], att: &[f32], dout: &[f32]
         dscore_pair.fill(0.0);
         // Sum dV contributions from both Q heads in one GEMM.
         let dv_gpu = use_gpu
-            && gpu::mm(gpu::Op::Atb, &prob_pair, &out_pair, &mut dval, t, HD, pair_tokens);
+            && gpu::mm(gpu::Op::Atb, &prob_pair, &out_pair, dval, t, HD, pair_tokens);
         // Stack both dO matrices against their shared V matrix.
         let ds_gpu = use_gpu
-            && gpu::mm(gpu::Op::Abt, &out_pair, &v_head, &mut dscore_pair, pair_tokens, t, HD);
+            && gpu::mm(gpu::Op::Abt, &out_pair, &v_head, dscore_pair, pair_tokens, t, HD);
 
         if dv_gpu && ds_gpu {
             ds_pair.fill(0.0);
-            if !gpu::attention_softmax_backward(&prob_pair, &dscore_pair, &mut ds_pair,
+            if !gpu::attention_softmax_backward(&prob_pair, &dscore_pair, ds_pair,
                 pair_tokens, t, scale) {
                 for pair in 0..pair_heads {
                     let pair_base = pair * t * t;
@@ -1827,10 +1827,10 @@ fn attention_backward(q: &[f32], k: &[f32], v: &[f32], att: &[f32], dout: &[f32]
             dk_group.fill(0.0);
             // dQ is separate per Q head; dK contributions are summed for the shared KV head.
             let dq_gpu = gpu::mm(
-                gpu::Op::Ab, &ds_pair, &k_head, &mut dq_pair, pair_tokens, HD, t
+                gpu::Op::Ab, &ds_pair, &k_head, dq_pair, pair_tokens, HD, t
             );
             let dk_gpu = gpu::mm(
-                gpu::Op::Atb, &ds_pair, &q_pair, &mut dk_group, t, HD, pair_tokens
+                gpu::Op::Atb, &ds_pair, &q_pair, dk_group, t, HD, pair_tokens
             );
             if dq_gpu && dk_gpu {
                 for pair in 0..pair_heads {
@@ -3574,7 +3574,8 @@ fn t_attention() -> bool {
     let width = attention_width(layer);
     let mut att = zeros(N_HEAD * BLOCK * width);
     let mut ao = zeros(t * D);
-    attention_forward(&q, &k, &v, &mut att, &mut ao, t, layer, scale);
+    let mut attention_scratch = AttentionScratch::default();
+    attention_forward(&q, &k, &v, &mut att, &mut ao, t, layer, scale, &mut attention_scratch);
 
     // Independent CPU reference for forward attention.
     let mut ref_att = zeros(N_HEAD * BLOCK * width);
@@ -3616,7 +3617,7 @@ fn t_attention() -> bool {
     let mut dq = zeros(t * D);
     let mut dk = zeros(t * KV);
     let mut dv = zeros(t * KV);
-    attention_backward(&q, &k, &v, &att, &dout, &mut dq, &mut dk, &mut dv, t, layer, scale);
+    attention_backward(&q, &k, &v, &att, &dout, &mut dq, &mut dk, &mut dv, t, layer, scale, &mut attention_scratch);
 
     // Independent CPU reference for attention gradients.
     let mut ref_dq = zeros(t * D);
@@ -3978,7 +3979,8 @@ mod tests {
         let v: Vec<f32> = (0..t * KV).map(|i| ((i * 11 % 83) as f32 * 0.009).sin()).collect();
         let mut att = zeros(N_HEAD * t * attention_width(layer));
         let mut ao = zeros(t * D);
-        attention_forward(&q, &k, &v, &mut att, &mut ao, t, layer, scale);
+        let mut attention_scratch = AttentionScratch::default();
+        attention_forward(&q, &k, &v, &mut att, &mut ao, t, layer, scale, &mut attention_scratch);
 
         // Independent CPU reference for GPU QK^T and P*V results.
         let width = attention_width(layer);
@@ -4014,7 +4016,7 @@ mod tests {
         let mut dq = zeros(t * D);
         let mut dk = zeros(t * KV);
         let mut dv = zeros(t * KV);
-        attention_backward(&q, &k, &v, &att, &dout, &mut dq, &mut dk, &mut dv, t, layer, scale);
+        attention_backward(&q, &k, &v, &att, &dout, &mut dq, &mut dk, &mut dv, t, layer, scale, &mut attention_scratch);
 
         let mut ref_dq = zeros(t * D);
         let mut ref_dk = zeros(t * KV);
