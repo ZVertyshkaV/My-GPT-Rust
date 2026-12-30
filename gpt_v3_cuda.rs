@@ -533,6 +533,7 @@ mod gpu {
     pub fn gemm_seconds() -> f32 { 0.0 }
     pub fn kernel_seconds() -> f32 { 0.0 }
     pub fn kernels_available() -> bool { false }
+    pub fn strict_cuda() -> bool { false }
     pub fn clear_execution_failed() {}
     pub fn execution_failed() -> bool { false }
     pub fn causal_softmax(_: &mut [f32], _: usize, _: usize, _: f32) -> bool { false }
@@ -717,10 +718,11 @@ mod gpu {
     static KERNEL_NANOS: AtomicU64 = AtomicU64::new(0);
     static GPU_EXECUTION_FAILED: AtomicBool = AtomicBool::new(false);
 
-    fn strict_cuda() -> bool {
+    pub fn strict_cuda() -> bool {
+        // CUDA builds are strict by default. Only an explicit value of "0" opts out.
         std::env::var("VERTYSHKA_REQUIRE_CUDA_KERNELS")
-            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-            .unwrap_or(false)
+            .map(|v| v.trim() != "0")
+            .unwrap_or(true)
     }
 
     fn mark_cuda_failure(reason: &str) {
@@ -896,12 +898,21 @@ mod gpu {
     fn get() -> Option<&'static [Mutex<Gpu>]> {
         GPU.get_or_init(|| {
             if std::env::var("CPU").map(|v| v == "1" || v.eq_ignore_ascii_case("true")).unwrap_or(false) {
+                if strict_cuda() {
+                    GPU_EXECUTION_FAILED.store(true, Ordering::Relaxed);
+                    eprintln!("CUDA strict mode: переменная CPU=1 запрещает GPU; CPU fallback отключён.");
+                }
                 return None;
             }
             match unsafe { init() } {
                 Ok(g) => Some(g),
                 Err(e) => {
-                    eprintln!("CUDA недоступна ({}), использую CPU", e);
+                    if strict_cuda() {
+                        GPU_EXECUTION_FAILED.store(true, Ordering::Relaxed);
+                        eprintln!("CUDA strict mode: инициализация GPU завершилась ошибкой: {}. CPU fallback запрещён.", e);
+                    } else {
+                        eprintln!("CUDA недоступна ({}), использую CPU", e);
+                    }
                     None
                 }
             }
@@ -4779,14 +4790,14 @@ fn main() {
     println!("BPE: словарь {} (спец 6 + байты 256 + merges {})", VOCAB, bpe().merges.len());
     match gpu::name() {
         Some(n) => println!("CUDA/cuBLAS GPU: {}", n),
-        None if cfg!(cuda) => {
-            eprintln!("ОШИБКА: CUDA-сборка не смогла открыть NVIDIA GPU. На CPU тихо не переключаюсь. Проверь драйвер, CUDA Toolkit/cuBLAS и переменную CPU.");
+        None if cfg!(cuda) && gpu::strict_cuda() => {
+            eprintln!("ОШИБКА: CUDA strict mode включён, но NVIDIA GPU не инициализирована. Обучение остановлено; CPU fallback запрещён.");
             return;
         }
+        None if cfg!(cuda) => println!("CUDA strict mode отключён через VERTYSHKA_REQUIRE_CUDA_KERNELS=0: разрешён CPU fallback."),
         None => println!("CUDA не собрана: работаю на CPU"),
     }
-    if std::env::var("VERTYSHKA_REQUIRE_CUDA_KERNELS").map(|v| v == "1" || v.eq_ignore_ascii_case("true")).unwrap_or(false)
-        && !gpu::kernels_available() {
+    if gpu::strict_cuda() && !gpu::kernels_available() {
         eprintln!("ОШИБКА: native CUDA kernels обязательны, но не загружены. Обучение не запущено; проверь nvcc и VERTYSHKA_CUDA_KERNELS.");
         return;
     }
