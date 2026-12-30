@@ -59,6 +59,6 @@ jobs:
           python -m pip install numpy
           python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
       - name: Compile all Python scripts
-        run: python -m py_compile auto.py gemini_data.py learn_links.py prepare_data.py train.py tests/test_train_resume.py
+        run: python -m py_compile auto.py gemini_data.py learn_links.py prepare_data.py train.py tests/test_train_resume.py tests/test_prepare_data_safety.py
       - name: Test PyTorch checkpoint resume and early-stop restore
-        run: python -m unittest -v tests.test_train_resume
+        run: python -m unittest -v tests.test_train_resume tests.test_prepare_data_safety
