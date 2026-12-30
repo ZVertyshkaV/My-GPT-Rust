@@ -1,6 +1,9 @@
 ﻿param(
-    [switch]$Full
+    [switch]$Full,
+    [switch]$Model100M
 )
+
+if ($Model100M) { $Full = $true }
 
 $ErrorActionPreference = 'Stop'
 Set-Location -LiteralPath $PSScriptRoot
@@ -129,7 +132,12 @@ Write-Host "Найден ${selectedVersion}: $selectedBin" -ForegroundColor Cyan
 $rustArgs = @('-O', '--edition', '2021', '-C', 'target-cpu=native', '--cfg', 'cuda')
 if ($Full) {
     $rustArgs += @('--cfg', 'full')
-    Write-Host 'Режим FULL: включены локальные окна и Gated Attention; экспорт GGUF отключён.' -ForegroundColor Yellow
+    if ($Model100M) {
+        $rustArgs += @('--cfg', 'model_100m')
+        Write-Host 'Режим 100M FULL: 13 слоёв, D=768, F=2048; checkpoint brain_v7_100m.bin.' -ForegroundColor Yellow
+    } else {
+        Write-Host 'Режим FULL 50M: включены локальные окна и Gated Attention.' -ForegroundColor Yellow
+    }
 } else {
     Write-Host 'Режим POCKET: совместимая базовая архитектура; доступен экспорт GGUF.' -ForegroundColor Cyan
 }
