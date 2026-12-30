@@ -36,3 +36,9 @@ vertyshka-build-mode.txt
 
 sft.jsonl
 workspace/
+
+# Local data collection workspaces and scraped link corpora (never commit these).
+data_repos/
+web_corpus.txt
+web_done.txt
+links.txt
