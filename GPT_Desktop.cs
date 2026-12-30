@@ -916,7 +916,7 @@ namespace GPTDesktop
             else if (name == "TRAIN_END")
             {
                 trainingActive = false;
-                if (trainingProgress != null) trainingProgress.Value = 1000;
+                SetProgress(1000); // clamp to ProgressBar.Minimum..Maximum (default maximum is 100)
                 SetTrainingInfo("Сессия обучения завершена. Checkpoint сохранён движком.", Green);
                 RefreshFiles();
             }
