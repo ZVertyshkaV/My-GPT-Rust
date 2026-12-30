@@ -1646,14 +1646,14 @@ mod gpu {
                 status((kernels.rmsnorm_device)(a_device.cast(), gamma_device.cast(),
                     hat_device.cast(), rstd_device.cast(), b_device.cast(),
                     rows as i32, super::D as i32, super::NORM_EPS, g.stream), "FFN RMSNorm device")?;
-                status((kernels.split_gate_up_device)(c_device.cast(), a_device.cast(),
-                    (a_device as *mut f32).add(nf), rows as i32, super::F as i32, g.stream),
-                    "FFN split gate/up device")?;
-                KERNEL_NANOS.fetch_add(kernel_started.elapsed().as_nanos().min(u64::MAX as u128) as u64, Ordering::Relaxed);
 
                 launch_gemm(g, Op::Abt, b_device, gate_weight_device, c_device,
                     rows, 2 * super::F, super::D)?;
-                // The split is queued after gate/up GEMM. Save raw gate/up for backward before overwriting A.
+                // Split only after gate/up GEMM has written C. A has been consumed by RMSNorm.
+                status((kernels.split_gate_up_device)(c_device.cast(), a_device.cast(),
+                    (a_device as *mut f32).add(nf), rows as i32, super::F as i32, g.stream),
+                    "FFN split gate/up device")?;
+                // Save raw gate/up for backward before overwriting A with later activations.
                 status((g.cuda_memcpy_async)(gate.as_mut_ptr().cast(), a_device.cast(), nf * 4,
                     CUDA_MEMCPY_DEVICE_TO_HOST, g.stream), "FFN gate cache D2H")?;
                 status((g.cuda_memcpy_async)(up.as_mut_ptr().cast(),
@@ -1662,6 +1662,7 @@ mod gpu {
                 status((kernels.swiglu_forward_device)(a_device.cast(),
                     (a_device as *mut f32).add(nf).cast(), act_device.cast(), nf, clamp, g.stream),
                     "FFN SwiGLU device")?;
+                KERNEL_NANOS.fetch_add(kernel_started.elapsed().as_nanos().min(u64::MAX as u128) as u64, Ordering::Relaxed);
                 launch_gemm(g, Op::Abt, act_device, down_weight_device, c_device,
                     rows, super::D, super::F)?;
 
