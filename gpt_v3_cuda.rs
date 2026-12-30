@@ -2978,7 +2978,7 @@ impl Model {
                 "v6 import is supported only by the 100M FULL build"));
         }
         let data = fs::read(path)?;
-        let newline = data.iter().position(|&b| b == b'\\n')
+        let newline = data.iter().position(|&b| b == b'\n')
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "checkpoint header is missing"))?;
         let header = std::str::from_utf8(&data[..newline])
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "checkpoint header is not UTF-8"))?;
@@ -4557,7 +4557,7 @@ fn t_workspace_path_guard() -> bool {
 
 fn t_parameter_count() -> bool {
     if MODEL_100M {
-        !POCKET && TOTAL == 99_634_176 && V6_TOTAL == 50_342_784
+        !POCKET && TOTAL == 99_634_176 && V6_TOTAL == 50_342_784 && V6_TOTAL == 50_342_784
     } else if POCKET {
         TOTAL == 49_163_136
     } else {
