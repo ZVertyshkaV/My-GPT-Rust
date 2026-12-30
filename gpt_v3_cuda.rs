@@ -5373,6 +5373,80 @@ fn cuda_kernel_self_test() -> Result<(), String> {
     cuda_check_close("SwiGLU dGate", &dgate, &ref_dgate, 1e-4)?;
     cuda_check_close("SwiGLU dUp", &dup, &ref_dup, 1e-4)?;
 
+    // Global GQA attention must keep QK -> causal softmax -> PV and backward
+    // dV/dScore/softmax/dQ/dK on the GPU. Compare both directions with CPU reference.
+    let ga_t = 64usize;
+    let ga_rows = (N_HEAD / N_KV) * ga_t;
+    let ga_scale = 1.0 / (HD as f32).sqrt();
+    let ga_q: Vec<f32> = (0..ga_rows * HD)
+        .map(|i| ((i * 13 % 97) as f32 * 0.011).sin() * 0.8).collect();
+    let ga_k: Vec<f32> = (0..ga_t * HD)
+        .map(|i| ((i * 7 % 89) as f32 * 0.013).cos() * 0.7).collect();
+    let ga_v: Vec<f32> = (0..ga_t * HD)
+        .map(|i| ((i * 11 % 83) as f32 * 0.009).sin() * 0.6).collect();
+    let mut ga_prob = zeros(ga_rows * ga_t);
+    let mut ga_out = zeros(ga_rows * HD);
+    if !gpu::global_attention_forward(&ga_q, &ga_k, &ga_v,
+        &mut ga_prob, &mut ga_out, ga_rows, ga_t, ga_scale) {
+        return Err("CUDA global attention forward VRAM pipeline не запустился".to_string());
+    }
+    let mut ga_ref_prob = zeros(ga_rows * ga_t);
+    let mut ga_ref_out = zeros(ga_rows * HD);
+    for row in 0..ga_rows {
+        let valid = row % ga_t + 1;
+        let score_base = row * ga_t;
+        for j in 0..valid {
+            ga_ref_prob[score_base + j] = dot(
+                &ga_q[row * HD..(row + 1) * HD],
+                &ga_k[j * HD..(j + 1) * HD],
+            ) * ga_scale;
+        }
+        softmax(&mut ga_ref_prob[score_base..score_base + valid]);
+        for j in 0..valid {
+            axpy(ga_ref_prob[score_base + j],
+                &ga_v[j * HD..(j + 1) * HD],
+                &mut ga_ref_out[row * HD..(row + 1) * HD]);
+        }
+    }
+    cuda_check_close("global attention probabilities", &ga_prob, &ga_ref_prob, 3e-4)?;
+    cuda_check_close("global attention output", &ga_out, &ga_ref_out, 5e-4)?;
+
+    let ga_dout: Vec<f32> = (0..ga_rows * HD)
+        .map(|i| ((i * 5 % 71) as f32 * 0.019).cos() * 0.4).collect();
+    let mut ga_dq = zeros(ga_rows * HD);
+    let mut ga_dk = zeros(ga_t * HD);
+    let mut ga_dv = zeros(ga_t * HD);
+    if !gpu::global_attention_backward(&ga_q, &ga_k, &ga_v, &ga_prob,
+        &ga_dout, &mut ga_dq, &mut ga_dk, &mut ga_dv, ga_rows, ga_t, ga_scale) {
+        return Err("CUDA global attention backward VRAM pipeline не запустился".to_string());
+    }
+    let mut ga_ref_dq = zeros(ga_rows * HD);
+    let mut ga_ref_dk = zeros(ga_t * HD);
+    let mut ga_ref_dv = zeros(ga_t * HD);
+    for row in 0..ga_rows {
+        let valid = row % ga_t + 1;
+        let q_row = &ga_q[row * HD..(row + 1) * HD];
+        let dout_row = &ga_dout[row * HD..(row + 1) * HD];
+        let mut ga_dscore = vec![0.0f32; valid];
+        let mut ga_mean = 0.0f32;
+        for j in 0..valid {
+            ga_dscore[j] = dot(dout_row, &ga_v[j * HD..(j + 1) * HD]);
+            ga_mean += ga_ref_prob[row * ga_t + j] * ga_dscore[j];
+        }
+        for j in 0..valid {
+            let prob = ga_ref_prob[row * ga_t + j];
+            let ds = prob * (ga_dscore[j] - ga_mean) * ga_scale;
+            let kv_base = j * HD;
+            axpy(prob, dout_row, &mut ga_ref_dv[kv_base..kv_base + HD]);
+            axpy(ds, &ga_k[kv_base..kv_base + HD],
+                &mut ga_ref_dq[row * HD..(row + 1) * HD]);
+            axpy(ds, q_row, &mut ga_ref_dk[kv_base..kv_base + HD]);
+        }
+    }
+    cuda_check_close("global attention dQ", &ga_dq, &ga_ref_dq, 2e-3)?;
+    cuda_check_close("global attention dK", &ga_dk, &ga_ref_dk, 2e-3)?;
+    cuda_check_close("global attention dV", &ga_dv, &ga_ref_dv, 2e-3)?;
+
     // Local GQA attention forward/backward, which is the main previously CPU-only path.
     let (t, layer) = (40usize, 0usize);
     let scale = 1.0 / (HD as f32).sqrt();
