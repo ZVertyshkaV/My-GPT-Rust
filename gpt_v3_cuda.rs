@@ -1418,6 +1418,142 @@ mod gpu {
         true
     }
 
+    /// Global GQA forward pipeline: QK^T -> causal softmax -> P*V.
+    /// Intermediates stay in VRAM; only probabilities (for backward) and the result are downloaded.
+    pub fn global_attention_forward(q: &[f32], k: &[f32], v: &[f32],
+        probabilities: &mut [f32], result: &mut [f32], rows: usize, t: usize, scale: f32) -> bool {
+        let (Some(qn), Some(kn), Some(pn), Some(on)) =
+            (rows.checked_mul(super::HD), t.checked_mul(super::HD), rows.checked_mul(t), rows.checked_mul(super::HD))
+            else { return false; };
+        let work = rows.checked_mul(t).and_then(|x| x.checked_mul(super::HD)).unwrap_or(usize::MAX);
+        if rows == 0 || t == 0 || rows % t != 0 || q.len() < qn || k.len() < kn || v.len() < kn
+            || probabilities.len() < pn || result.len() < on || pn > MAX_ATTN || qn > MAX || kn > MAX
+            || on > MAX || rows > i32::MAX as usize || t > i32::MAX as usize || work < 250_000 {
+            return false;
+        }
+        let Some(workers) = get() else { return false; };
+        let Some(lock) = workers.first() else { return false; };
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let g = &mut *guard;
+        let Some(kernels) = g.kernels else {
+            mark_cuda_failure("global attention не получил native CUDA kernels");
+            return false;
+        };
+        let started = std::time::Instant::now();
+        let result_status = unsafe {
+            (|| -> Result<(), String> {
+                status((g.cuda_memcpy_async)(g.a, q.as_ptr().cast(), qn * 4,
+                    CUDA_MEMCPY_HOST_TO_DEVICE, g.stream), "attention Q H2D")?;
+                status((g.cuda_memcpy_async)(g.b, k.as_ptr().cast(), kn * 4,
+                    CUDA_MEMCPY_HOST_TO_DEVICE, g.stream), "attention K H2D")?;
+                launch_gemm(g, Op::Abt, g.a, g.b, g.c, rows, t, super::HD)?;
+                let kernel_started = std::time::Instant::now();
+                status((kernels.causal_softmax_device)(g.c.cast(), rows as i32, t as i32, scale, g.stream),
+                    "device causal softmax")?;
+                KERNEL_NANOS.fetch_add(kernel_started.elapsed().as_nanos().min(u64::MAX as u128) as u64, Ordering::Relaxed);
+
+                // Q has been consumed by QK. Reuse its allocation for PV output.
+                status((g.cuda_memcpy_async)(g.b, v.as_ptr().cast(), kn * 4,
+                    CUDA_MEMCPY_HOST_TO_DEVICE, g.stream), "attention V H2D")?;
+                launch_gemm(g, Op::Ab, g.c, g.b, g.a, rows, super::HD, t)?;
+                status((g.cuda_memcpy_async)(g.out2.as_mut_ptr().cast(), g.c.cast(), pn * 4,
+                    CUDA_MEMCPY_DEVICE_TO_HOST, g.stream), "attention probabilities D2H")?;
+                status((g.cuda_memcpy_async)(g.out.as_mut_ptr().cast(), g.a.cast(), on * 4,
+                    CUDA_MEMCPY_DEVICE_TO_HOST, g.stream), "attention output D2H")?;
+                status((g.cuda_stream_synchronize)(g.stream), "attention forward stream synchronize")?;
+                Ok(())
+            })()
+        };
+        if let Err(e) = result_status {
+            unsafe { let _ = (g.cuda_stream_synchronize)(g.stream); }
+            mark_cuda_failure(&format!("global attention forward pipeline: {}", e));
+            eprintln!("CUDA global attention forward: {}", e);
+            return false;
+        }
+        probabilities[..pn].copy_from_slice(&g.out2[..pn]);
+        result[..on].copy_from_slice(&g.out[..on]);
+        GEMM_COUNT.fetch_add(2, Ordering::Relaxed);
+        GEMM_NANOS.fetch_add(started.elapsed().as_nanos().min(u64::MAX as u128) as u64, Ordering::Relaxed);
+        true
+    }
+
+    /// Global GQA backward pipeline: dV, dScore, softmax backward, dQ and dK.
+    /// dQ/dK/dV leave the GPU only after all matrix products are complete.
+    pub fn global_attention_backward(q: &[f32], k: &[f32], v: &[f32], probabilities: &[f32],
+        dout: &[f32], dq: &mut [f32], dk: &mut [f32], dv: &mut [f32], rows: usize, t: usize, scale: f32) -> bool {
+        let (Some(hidden), Some(head), Some(matrix)) =
+            (rows.checked_mul(super::HD), t.checked_mul(super::HD), rows.checked_mul(t))
+            else { return false; };
+        let work = rows.checked_mul(t).and_then(|x| x.checked_mul(super::HD)).unwrap_or(usize::MAX);
+        if rows == 0 || t == 0 || rows % t != 0 || q.len() < hidden || dout.len() < hidden
+            || k.len() < head || v.len() < head || probabilities.len() < matrix
+            || dq.len() < hidden || dk.len() < head || dv.len() < head
+            || matrix > MAX_ATTN || hidden > MAX || head > MAX || head.saturating_mul(2) > MAX
+            || rows > i32::MAX as usize || t > i32::MAX as usize || work < 250_000 {
+            return false;
+        }
+        let Some(workers) = get() else { return false; };
+        let Some(lock) = workers.first() else { return false; };
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let g = &mut *guard;
+        let Some(kernels) = g.kernels else {
+            mark_cuda_failure("global attention backward не получил native CUDA kernels");
+            return false;
+        };
+        let started = std::time::Instant::now();
+        let result_status = unsafe {
+            (|| -> Result<(), String> {
+                status((g.cuda_memcpy_async)(g.attn_probs, probabilities.as_ptr().cast(), matrix * 4,
+                    CUDA_MEMCPY_HOST_TO_DEVICE, g.stream), "attention probabilities H2D")?;
+                status((g.cuda_memcpy_async)(g.a, dout.as_ptr().cast(), hidden * 4,
+                    CUDA_MEMCPY_HOST_TO_DEVICE, g.stream), "attention dO H2D")?;
+                status((g.cuda_memcpy_async)(g.b, v.as_ptr().cast(), head * 4,
+                    CUDA_MEMCPY_HOST_TO_DEVICE, g.stream), "attention V H2D")?;
+
+                // dV = P^T dO.
+                launch_gemm(g, Op::Atb, g.attn_probs, g.a, g.c, t, super::HD, rows)?;
+                status((g.cuda_memcpy_async)(g.out2.as_mut_ptr().cast(), g.c.cast(), head * 4,
+                    CUDA_MEMCPY_DEVICE_TO_HOST, g.stream), "attention dV D2H")?;
+
+                // dScore = dO V^T, then ds = softmax_backward(P, dScore).
+                launch_gemm(g, Op::Abt, g.a, g.b, g.attn_scores, rows, t, super::HD)?;
+                let kernel_started = std::time::Instant::now();
+                status((kernels.attention_softmax_backward_device)(g.attn_probs.cast(), g.attn_scores.cast(),
+                    g.attn_scores.cast(), rows as i32, t as i32, scale, g.stream),
+                    "device attention softmax backward")?;
+                KERNEL_NANOS.fetch_add(kernel_started.elapsed().as_nanos().min(u64::MAX as u128) as u64, Ordering::Relaxed);
+
+                // dQ = ds K. V is no longer needed, so reuse B for K.
+                status((g.cuda_memcpy_async)(g.b, k.as_ptr().cast(), head * 4,
+                    CUDA_MEMCPY_HOST_TO_DEVICE, g.stream), "attention K H2D")?;
+                launch_gemm(g, Op::Ab, g.attn_scores, g.b, g.c, rows, super::HD, t)?;
+                status((g.cuda_memcpy_async)(g.out.as_mut_ptr().cast(), g.c.cast(), hidden * 4,
+                    CUDA_MEMCPY_DEVICE_TO_HOST, g.stream), "attention dQ D2H")?;
+
+                // dK = ds^T Q. dQ has already been queued for download; reuse C.
+                status((g.cuda_memcpy_async)(g.b, q.as_ptr().cast(), hidden * 4,
+                    CUDA_MEMCPY_HOST_TO_DEVICE, g.stream), "attention Q H2D")?;
+                launch_gemm(g, Op::Atb, g.attn_scores, g.b, g.c, t, super::HD, rows)?;
+                status((g.cuda_memcpy_async)(g.out2.as_mut_ptr().add(head).cast(), g.c.cast(), head * 4,
+                    CUDA_MEMCPY_DEVICE_TO_HOST, g.stream), "attention dK D2H")?;
+                status((g.cuda_stream_synchronize)(g.stream), "attention backward stream synchronize")?;
+                Ok(())
+            })()
+        };
+        if let Err(e) = result_status {
+            unsafe { let _ = (g.cuda_stream_synchronize)(g.stream); }
+            mark_cuda_failure(&format!("global attention backward pipeline: {}", e));
+            eprintln!("CUDA global attention backward: {}", e);
+            return false;
+        }
+        dq[..hidden].copy_from_slice(&g.out[..hidden]);
+        dv[..head].copy_from_slice(&g.out2[..head]);
+        dk[..head].copy_from_slice(&g.out2[head..head * 2]);
+        GEMM_COUNT.fetch_add(3, Ordering::Relaxed);
+        GEMM_NANOS.fetch_add(started.elapsed().as_nanos().min(u64::MAX as u128) as u64, Ordering::Relaxed);
+        true
+    }
+
     impl Drop for Gpu {
         fn drop(&mut self) {
             unsafe {
