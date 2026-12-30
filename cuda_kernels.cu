@@ -238,6 +238,9 @@ __global__ void attention_softmax_backward_kernel(const float* prob,
     float mean = scratch[0];
     for (int j = tid; j < valid; j += blockDim.x)
         ds[base+j] = prob[base+j] * (dscore[base+j] - mean) * scale;
+    // Causal future slots must not retain raw dScore values when ds aliases dScore.
+    for (int j = valid + tid; j < seq; j += blockDim.x)
+        ds[base+j] = 0.0f;
 }
 
 __global__ void swiglu_forward_kernel(const float* gate, const float* up,
