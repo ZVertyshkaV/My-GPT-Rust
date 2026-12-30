@@ -15,6 +15,35 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Parse all tracked PowerShell scripts
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $scriptPaths = @(git ls-files -- '*.ps1')
+          if ($LASTEXITCODE -ne 0) { throw 'Unable to list tracked PowerShell scripts.' }
+          if ($scriptPaths.Count -eq 0) { throw 'No tracked PowerShell scripts were found.' }
+          $parseFailed = $false
+          foreach ($scriptPath in $scriptPaths) {
+              $tokens = $null
+              $parseErrors = $null
+              $fullPath = Join-Path $PWD $scriptPath
+              [System.Management.Automation.Language.Parser]::ParseFile(
+                  $fullPath,
+                  [ref]$tokens,
+                  [ref]$parseErrors
+              ) | Out-Null
+              if ($parseErrors.Count -gt 0) {
+                  foreach ($parseError in $parseErrors) {
+                      Write-Host ("ERROR {0}:{1}:{2}: {3}" -f $scriptPath, $parseError.Extent.StartLineNumber, $parseError.Extent.StartColumnNumber, $parseError.Message)
+                  }
+                  $parseFailed = $true
+              } else {
+                  Write-Host "PowerShell syntax OK: $scriptPath"
+              }
+          }
+          if ($parseFailed) { throw 'PowerShell parser found syntax errors.' }
+
+
       - name: Install stable Rust
         uses: dtolnay/rust-toolchain@stable
 
