@@ -648,7 +648,9 @@ mod gpu {
     pub enum Op { Abt, Ab, Atb }
 
     type VkCausalSoftmax = unsafe extern "C" fn(*mut f32, i32, i32, f32) -> i32;
+    type VkCausalSoftmaxDevice = unsafe extern "C" fn(*mut f32, i32, i32, f32, H) -> i32;
     type VkAttentionSoftmaxBack = unsafe extern "C" fn(*const f32, *const f32, *mut f32, i32, i32, f32) -> i32;
+    type VkAttentionSoftmaxBackDevice = unsafe extern "C" fn(*const f32, *const f32, *mut f32, i32, i32, f32, H) -> i32;
     type VkRmsNorm = unsafe extern "C" fn(*const f32, *const f32, *mut f32, *mut f32, *mut f32, i32, i32, f32) -> i32;
     type VkRmsNormBack = unsafe extern "C" fn(*const f32, *const f32, *const f32, *const f32, *const f32, *mut f32, *mut f32, i32, i32) -> i32;
     type VkRope = unsafe extern "C" fn(*mut f32, *const f32, i32, i32, i32, f32) -> i32;
@@ -661,7 +663,9 @@ mod gpu {
     #[derive(Clone, Copy)]
     struct Kernels {
         causal_softmax: VkCausalSoftmax,
+        causal_softmax_device: VkCausalSoftmaxDevice,
         attention_softmax_backward: VkAttentionSoftmaxBack,
+        attention_softmax_backward_device: VkAttentionSoftmaxBackDevice,
         rmsnorm: VkRmsNorm,
         rmsnorm_back: VkRmsNormBack,
         rope: VkRope,
@@ -675,7 +679,9 @@ mod gpu {
         unsafe fn load(module: H) -> Result<Self, String> {
             Ok(Self {
                 causal_softmax: symbol(module, b"vk_causal_softmax\0")?,
+                causal_softmax_device: symbol(module, b"vk_causal_softmax_device\0")?,
                 attention_softmax_backward: symbol(module, b"vk_attention_softmax_backward\0")?,
+                attention_softmax_backward_device: symbol(module, b"vk_attention_softmax_backward_device\0")?,
                 rmsnorm: symbol(module, b"vk_rmsnorm\0")?,
                 rmsnorm_back: symbol(module, b"vk_rmsnorm_back\0")?,
                 rope: symbol(module, b"vk_rope\0")?,
@@ -707,6 +713,8 @@ mod gpu {
         a: H,
         b: H,
         c: H,
+        attn_probs: H,
+        attn_scores: H,
         weights: H,
         host_weights_ptr: usize,
         host_weights_len: usize,
@@ -718,6 +726,7 @@ mod gpu {
     unsafe impl Send for Gpu {}
 
     const MAX: usize = super::BLOCK * super::VOCAB; // 2048x8192 = 16 777 216 float32 (64 МиБ); покрывает logits и attention
+    const MAX_ATTN: usize = (super::N_HEAD / super::N_KV) * super::BLOCK * super::BLOCK;
     const CUDA_MEMCPY_HOST_TO_DEVICE: i32 = 1;
     const CUDA_MEMCPY_DEVICE_TO_HOST: i32 = 2;
     const CUBLAS_OP_N: i32 = 0;
@@ -892,10 +901,27 @@ mod gpu {
                 Ok(v) => v,
                 Err(e) => { let _ = cuda_free(a); let _ = cuda_free(b); let _ = cuda_stream_destroy(stream); let _ = cublas_destroy(handle); return Err(e); }
             };
+            let attn_probs = match alloc(cuda_malloc, MAX_ATTN, "global attention probabilities") {
+                Ok(v) => v,
+                Err(e) => {
+                    let _ = cuda_free(a); let _ = cuda_free(b); let _ = cuda_free(c);
+                    let _ = cuda_stream_destroy(stream); let _ = cublas_destroy(handle);
+                    return Err(format!("не удалось выделить буфер attention probabilities: {}", e));
+                }
+            };
+            let attn_scores = match alloc(cuda_malloc, MAX_ATTN, "global attention scores") {
+                Ok(v) => v,
+                Err(e) => {
+                    let _ = cuda_free(a); let _ = cuda_free(b); let _ = cuda_free(c);
+                    let _ = cuda_free(attn_probs); let _ = cuda_stream_destroy(stream); let _ = cublas_destroy(handle);
+                    return Err(format!("не удалось выделить буфер attention scores: {}", e));
+                }
+            };
             let weights = match alloc(cuda_malloc, super::TOTAL, "model weights") {
                 Ok(v) => v,
                 Err(e) => {
                     let _ = cuda_free(a); let _ = cuda_free(b); let _ = cuda_free(c);
+                    let _ = cuda_free(attn_probs); let _ = cuda_free(attn_scores);
                     let _ = cuda_stream_destroy(stream); let _ = cublas_destroy(handle);
                     return Err(format!("не удалось разместить веса модели на GPU ({} МиБ): {}", super::TOTAL * 4 / (1024 * 1024), e));
                 }
@@ -906,7 +932,7 @@ mod gpu {
                 cuda_free, cuda_memcpy_async, cuda_set_device,
                 cuda_stream_synchronize, cuda_stream_destroy, cublas_destroy, cublas_sgemm,
                 cublas_gemm_ex, tensor_cores_enabled,
-                handle, stream, a, b, c, weights,
+                handle, stream, a, b, c, attn_probs, attn_scores, weights,
                 host_weights_ptr: 0, host_weights_len: 0, weights_valid: false,
                 out: vec![0.0; MAX],
                 out2: vec![0.0; MAX],
@@ -1283,7 +1309,7 @@ mod gpu {
 
 
     /// Launch one cuBLAS GEMM using the row-major adapter shared by all operations.
-    unsafe fn launch_gemm(g: &mut Gpu, op: Op, b_device: H, output: H,
+    unsafe fn launch_gemm(g: &mut Gpu, op: Op, a_device: H, b_device: H, output: H,
         m: usize, n: usize, k: usize) -> Result<(), String> {
         let alpha = 1.0f32;
         let beta = 0.0f32;
@@ -1298,7 +1324,7 @@ mod gpu {
                 let code = (gemm_ex)(
                     g.handle, ta, tb, bm as i32, bn as i32, bk as i32,
                     &alpha, b_device.cast(), CUDA_R_32F, lda as i32,
-                    g.a.cast(), CUDA_R_32F, ldb as i32,
+                    a_device.cast(), CUDA_R_32F, ldb as i32,
                     &beta, output.cast(), CUDA_R_32F, ldc as i32,
                     CUBLAS_COMPUTE_32F_FAST_16F, CUBLAS_GEMM_DEFAULT,
                 );
@@ -1314,7 +1340,7 @@ mod gpu {
         }
         if !gemm_ok {
             status((g.cublas_sgemm)(g.handle, ta, tb, bm as i32, bn as i32, bk as i32,
-                &alpha, b_device.cast(), lda as i32, g.a.cast(), ldb as i32,
+                &alpha, b_device.cast(), lda as i32, a_device.cast(), ldb as i32,
                 &beta, output.cast(), ldc as i32), "cublasSgemm fallback")?;
         }
         Ok(())
@@ -1366,13 +1392,13 @@ mod gpu {
                 // dW = dY^T X. Copy C to a host staging vector before C is reused.
                 let first_output = g.c;
                 let x_device = g.b;
-                launch_gemm(g, Op::Atb, x_device, first_output, out, inp, t)?;
+                launch_gemm(g, Op::Atb, g.a, x_device, first_output, out, inp, t)?;
                 status((g.cuda_memcpy_async)(g.out2.as_mut_ptr().cast(), first_output,
                     w_need * 4, CUDA_MEMCPY_DEVICE_TO_HOST, g.stream), "cudaMemcpyAsync dW D2H")?;
 
                 // dX = dY W. The weight matrix comes from the persistent model buffer.
                 let second_output = g.c;
-                launch_gemm(g, Op::Ab, cached_w, second_output, t, inp, out)?;
+                launch_gemm(g, Op::Ab, g.a, cached_w, second_output, t, inp, out)?;
                 status((g.cuda_memcpy_async)(g.out.as_mut_ptr().cast(), second_output,
                     dx_need * 4, CUDA_MEMCPY_DEVICE_TO_HOST, g.stream), "cudaMemcpyAsync dX D2H")?;
                 status((g.cuda_stream_synchronize)(g.stream), "cudaStreamSynchronize linear backward pair")?;
@@ -1400,6 +1426,8 @@ mod gpu {
                 let _ = (self.cuda_free)(self.a);
                 let _ = (self.cuda_free)(self.b);
                 let _ = (self.cuda_free)(self.c);
+                let _ = (self.cuda_free)(self.attn_probs);
+                let _ = (self.cuda_free)(self.attn_scores);
                 let _ = (self.cuda_free)(self.weights);
                 if !self._kernel_module.is_null() { free_library(self._kernel_module); }
                 // CUDA runtime/cuBLAS modules live for process lifetime.
