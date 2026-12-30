@@ -812,7 +812,7 @@ mod gpu {
         // cuBLAS 11+ exposes GemmEx. Inputs/weights/outputs stay FP32 in memory;
         // FAST_16F lets T4 Tensor Cores use FP16 multiply with FP32 accumulation.
         // Fall back to the exact FP32 SGEMM path if the symbol/mode is unavailable.
-        let cublas_gemm_ex = symbol::<CublasGemmEx>(cublas_module, b"cublasGemmEx\\0").ok();
+        let cublas_gemm_ex = symbol::<CublasGemmEx>(cublas_module, b"cublasGemmEx\0").ok();
         // Compute capability alone is not enough: GTX 16xx are Turing but lack Tensor Cores.
         // Missing nvidia-smi or an unknown GPU name is handled conservatively as FP32 SGEMM.
         let gpu_name = std::process::Command::new("nvidia-smi")
