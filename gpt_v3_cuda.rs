@@ -131,6 +131,71 @@ const HEAD: usize = LNF + D;
 const MTP: usize = HEAD + VOCAB * D; // проекция MTP, выходная матрица общая с head
 const TOTAL: usize = MTP + D * D;
 
+// Exact v6 FULL layout used only by the explicit 50M -> 100M warm-start importer.
+const V6_D: usize = 768;
+const V6_F: usize = 1856;
+const V6_LAYERS: usize = 6;
+const V6_HD: usize = V6_D / 8;
+const V6_KV: usize = 4 * V6_HD;
+const V6_VOCAB: usize = 8192;
+const fn v6_layout(l: usize) -> Off {
+    let start = if l == 0 { V6_VOCAB * V6_D } else { v6_layout(l - 1).end };
+    let norm1 = start;
+    let qn = norm1 + V6_D;
+    let kn = qn + V6_HD;
+    let wq = kn + V6_HD;
+    let wk = wq + V6_D * V6_D;
+    let wv = if l == V6_LAYERS - 1 { wk } else { wk + V6_KV * V6_D };
+    let wg = wv + V6_KV * V6_D;
+    let wo = wg + if l % 3 == 2 { V6_D * V6_D } else { 0 };
+    let norm2 = wo + V6_D * V6_D;
+    let gate = norm2 + V6_D;
+    let up = gate + V6_F * V6_D;
+    let down = up + V6_F * V6_D;
+    Off { norm1, qn, kn, wq, wk, wv, wg, wo, norm2, gate, up, down, end: down + V6_D * V6_F }
+}
+const V6_LNF: usize = v6_layout(V6_LAYERS - 1).end;
+const V6_HEAD: usize = V6_LNF + V6_D;
+const V6_MTP: usize = V6_HEAD + V6_VOCAB * V6_D;
+const V6_TOTAL: usize = V6_MTP + V6_D * V6_D;
+
+fn copy_padded_vector(
+    source: &[f32], source_at: usize, target: &mut [f32], target_at: usize, count: usize,
+) -> io::Result<()> {
+    let source_end = source_at.checked_add(count)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "source vector offset overflow"))?;
+    let target_end = target_at.checked_add(count)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "target vector offset overflow"))?;
+    if source_end > source.len() || target_end > target.len() {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "vector range outside checkpoint layout"));
+    }
+    target[target_at..target_end].copy_from_slice(&source[source_at..source_end]);
+    Ok(())
+}
+
+fn copy_padded_matrix(
+    source: &[f32], source_at: usize, old_rows: usize, old_cols: usize,
+    target: &mut [f32], target_at: usize, new_rows: usize, new_cols: usize,
+) -> io::Result<()> {
+    if old_rows > new_rows || old_cols > new_cols {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "legacy matrix is larger than target matrix"));
+    }
+    let source_len = old_rows.checked_mul(old_cols)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "source matrix size overflow"))?;
+    let target_len = new_rows.checked_mul(new_cols)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "target matrix size overflow"))?;
+    if source_at.checked_add(source_len).filter(|&n| n <= source.len()).is_none()
+        || target_at.checked_add(target_len).filter(|&n| n <= target.len()).is_none() {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "matrix range outside checkpoint layout"));
+    }
+    for row in 0..old_rows {
+        let src = source_at + row * old_cols;
+        let dst = target_at + row * new_cols;
+        target[dst..dst + old_cols].copy_from_slice(&source[src..src + old_cols]);
+    }
+    Ok(())
+}
+
 // === RNG ===
 struct Rng(u64);
 impl Rng {
@@ -2904,6 +2969,100 @@ fn atomic_replace_path(tmp: &str, destination: &str) -> io::Result<()> {
 }
 
 impl Model {
+    /// Warm-start 100M FULL from a compatible v6 FULL checkpoint.
+    /// Old dimensions are copied into upper-left tensor blocks; new dimensions
+    /// and the two added layers retain fresh initialization. Adam state is reset.
+    fn import_v6_full_checkpoint(&mut self, path: &str) -> io::Result<(u64, f32)> {
+        if !MODEL_100M || POCKET {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput,
+                "v6 import is supported only by the 100M FULL build"));
+        }
+        let data = fs::read(path)?;
+        let newline = data.iter().position(|&b| b == b'\n')
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "checkpoint header is missing"))?;
+        let header = std::str::from_utf8(&data[..newline])
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "checkpoint header is not UTF-8"))?;
+        let fields: Vec<&str> = header.split_whitespace().collect();
+        if (fields.len() != 4 && fields.len() != 5)
+            || fields[0] != "v6f"
+            || fields[1].parse::<usize>() != Ok(V6_TOTAL) {
+            return Err(io::Error::new(io::ErrorKind::InvalidData,
+                "source is not a supported v6 FULL 50M checkpoint"));
+        }
+        if fields.len() == 5 && tokenizer_fingerprint().as_deref() != Some(fields[4]) {
+            return Err(io::Error::new(io::ErrorKind::InvalidData,
+                "v6 checkpoint MorphBPE fingerprint does not match the current tokenizer"));
+        }
+        if fields.len() == 4 {
+            eprintln!("WARNING: legacy v6 checkpoint has no tokenizer fingerprint; explicit import requested.");
+        }
+        let source_step = fields[2].parse::<u64>()
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid source optimizer step"))?;
+        let source_loss = fields[3].parse::<f32>()
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid source loss"))?;
+        if !source_loss.is_finite() {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "source loss is not finite"));
+        }
+        let body = &data[newline + 1..];
+        if body.len() != V6_TOTAL * 12 || body.len() % 4 != 0 {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "v6 checkpoint payload has an unexpected size"));
+        }
+        if body.chunks_exact(4).any(|b| {
+            !f32::from_le_bytes([b[0], b[1], b[2], b[3]]).is_finite()
+        }) {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "v6 checkpoint contains NaN or infinity"));
+        }
+        let source_weights: Vec<f32> = body[..V6_TOTAL * 4].chunks_exact(4)
+            .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            .collect();
+        if source_weights.len() != V6_TOTAL {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "could not decode v6 weights"));
+        }
+
+        copy_padded_matrix(&source_weights, 0, V6_VOCAB, V6_D,
+            &mut self.p, EMB, VOCAB, D)?;
+        for layer in 0..V6_LAYERS {
+            let old = v6_layout(layer);
+            let new = layout(layer);
+            copy_padded_vector(&source_weights, old.norm1, &mut self.p, new.norm1, V6_D)?;
+            copy_padded_vector(&source_weights, old.qn, &mut self.p, new.qn, V6_HD)?;
+            copy_padded_vector(&source_weights, old.kn, &mut self.p, new.kn, V6_HD)?;
+            copy_padded_matrix(&source_weights, old.wq, V6_D, V6_D,
+                &mut self.p, new.wq, D, D)?;
+            copy_padded_matrix(&source_weights, old.wk, V6_KV, V6_D,
+                &mut self.p, new.wk, KV, D)?;
+            // v6's final block shares K/V. v7 layer 5 has separate K and V,
+            // so initialize both new matrices from the old unified projection.
+            let old_v = if layer == V6_LAYERS - 1 { old.wk } else { old.wv };
+            copy_padded_matrix(&source_weights, old_v, V6_KV, V6_D,
+                &mut self.p, new.wv, KV, D)?;
+            if layer % 3 == 2 {
+                copy_padded_matrix(&source_weights, old.wg, V6_D, V6_D,
+                    &mut self.p, new.wg, D, D)?;
+            }
+            copy_padded_matrix(&source_weights, old.wo, V6_D, V6_D,
+                &mut self.p, new.wo, D, D)?;
+            copy_padded_vector(&source_weights, old.norm2, &mut self.p, new.norm2, V6_D)?;
+            copy_padded_matrix(&source_weights, old.gate, V6_F, V6_D,
+                &mut self.p, new.gate, F, D)?;
+            copy_padded_matrix(&source_weights, old.up, V6_F, V6_D,
+                &mut self.p, new.up, F, D)?;
+            copy_padded_matrix(&source_weights, old.down, V6_D, V6_F,
+                &mut self.p, new.down, D, F)?;
+        }
+        copy_padded_vector(&source_weights, V6_LNF, &mut self.p, LNF, V6_D)?;
+        copy_padded_matrix(&source_weights, V6_HEAD, V6_VOCAB, V6_D,
+            &mut self.p, HEAD, VOCAB, D)?;
+        copy_padded_matrix(&source_weights, V6_MTP, V6_D, V6_D,
+            &mut self.p, MTP, D, D)?;
+
+        self.m.fill(0.0);
+        self.v.fill(0.0);
+        self.t = 0;
+        self.loss = source_loss;
+        Ok((source_step, source_loss))
+    }
+
     fn new() -> Self {
         let mut rng = Rng::new();
         let mut p = zeros(TOTAL);
@@ -5659,20 +5818,53 @@ fn main() {
     let mut model = Model::new();
     let require_checkpoint = args.iter().any(|a| a == "--require-checkpoint");
     let checkpoint_exists = std::path::Path::new(BRAIN).is_file();
-    if model.load(BRAIN) {
-        println!("Загружен {} (шаг {})", BRAIN, model.t);
-    } else if checkpoint_exists {
-        if require_checkpoint {
-            eprintln!("ОШИБКА: найден {}, но он несовместим/повреждён или не совпадает с токенизатором. Существующий файл оставлен нетронутым; проверь tokens_v5.txt и vocab_v5.txt.", BRAIN);
+    let import_v6_at = args.iter().position(|a| a == "--import-v6-checkpoint");
+    let mut migrated_v6 = false;
+    if let Some(pos) = import_v6_at {
+        let Some(source_path) = args.get(pos + 1).filter(|value| !value.starts_with("--")) else {
+            eprintln!("ОШИБКА: после --import-v6-checkpoint укажи путь к brain_v6_full.bin.");
+            return;
+        };
+        if !MODEL_100M || POCKET {
+            eprintln!("ОШИБКА: --import-v6-checkpoint доступен только в сборке 100M FULL.");
             return;
         }
-        if !backup_brain() {
-            eprintln!("Запуск отменён: существующий checkpoint не удалось безопасно сохранить.");
+        if checkpoint_exists {
+            eprintln!("ОШИБКА: {} уже существует; импорт запрещён, чтобы не перезаписать 100M checkpoint.", BRAIN);
             return;
         }
-        println!("Checkpoint {} несовместим или повреждён. Старая копия сохранена; создана новая модель.", BRAIN);
-    } else {
-        println!("Checkpoint {} не найден. Будет создан новый checkpoint после первых шагов.", BRAIN);
+        match model.import_v6_full_checkpoint(source_path) {
+            Ok((old_step, old_loss)) => {
+                if let Err(e) = model.save(BRAIN) {
+                    eprintln!("ОШИБКА: перенос выполнен в памяти, но новый checkpoint не удалось сохранить: {}", e);
+                    return;
+                }
+                println!("CHECKPOINT_MIGRATION_DONE: v6 50M -> v7 100M; source_step={} source_loss={:.6}; target_step=0; Adam moments reset; saved={}",
+                    old_step, old_loss, BRAIN);
+                migrated_v6 = true;
+            }
+            Err(e) => {
+                eprintln!("CHECKPOINT_MIGRATION_FAILED: {}; source checkpoint left untouched; no training started.", e);
+                return;
+            }
+        }
+    }
+    if !migrated_v6 {
+        if model.load(BRAIN) {
+            println!("Загружен {} (шаг {})", BRAIN, model.t);
+        } else if checkpoint_exists {
+            if require_checkpoint {
+                eprintln!("ОШИБКА: найден {}, но он несовместим/повреждён или не совпадает с токенизатором. Существующий файл оставлен нетронутым; проверь tokens_v5.txt и vocab_v5.txt.", BRAIN);
+                return;
+            }
+            if !backup_brain() {
+                eprintln!("Запуск отменён: существующий checkpoint не удалось безопасно сохранить.");
+                return;
+            }
+            println!("Checkpoint {} несовместим или повреждён. Старая копия сохранена; создана новая модель.", BRAIN);
+        } else {
+            println!("Checkpoint {} не найден. Будет создан новый checkpoint после первых шагов.", BRAIN);
+        }
     }
 
     // Non-interactive assistant-only SFT entry point for Colab/automation.
