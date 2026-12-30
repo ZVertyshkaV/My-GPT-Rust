@@ -107,6 +107,15 @@ jobs:
           .\gpt_tests_full.exe
           if ($LASTEXITCODE -ne 0) { throw 'FULL CPU tests failed.' }
 
+      - name: Compile and run 100M FULL CPU tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          rustc -O --edition 2021 --cfg full --cfg model_100m --test .\gpt_v3_cuda.rs -o .\gpt_tests_100m.exe
+          if ($LASTEXITCODE -ne 0) { throw '100M FULL test compilation failed.' }
+          .\gpt_tests_100m.exe
+          if ($LASTEXITCODE -ne 0) { throw '100M FULL CPU tests failed.' }
+
       - name: Build and package POCKET and FULL CUDA engines
         shell: pwsh
         run: |
