@@ -1,7 +1,10 @@
 param(
     [switch]$Full,
+    [switch]$Model100M,
     [switch]$NoLaunch
 )
+
+if ($Model100M) { $Full = $true }
 
 $ErrorActionPreference = 'Stop'
 Set-Location -LiteralPath $PSScriptRoot
@@ -9,6 +12,7 @@ Set-Location -LiteralPath $PSScriptRoot
 Write-Host 'Шаг 1/2: собираю модель CUDA/cuBLAS...' -ForegroundColor Cyan
 $buildArgs = @{}
 if ($Full) { $buildArgs.Full = $true }
+if ($Model100M) { $buildArgs.Model100M = $true }
 & (Join-Path $PSScriptRoot 'build_cuda.ps1') @buildArgs
 if ($LASTEXITCODE -ne 0 -or -not (Test-Path (Join-Path $PSScriptRoot 'gpt_cuda.exe'))) {
     throw 'Не удалось собрать gpt_cuda.exe. Исправь ошибку CUDA/Rust выше.'
@@ -52,7 +56,7 @@ if ($LASTEXITCODE -ne 0 -or -not (Test-Path $guiExe)) {
 # gpt_cuda.exe is a build intermediate; the Rust engine is embedded in the GUI.
 Remove-Item -LiteralPath (Join-Path $PSScriptRoot 'gpt_cuda.exe') -Force -ErrorAction SilentlyContinue
 
-$buildMode = if ($Full) { 'FULL' } else { 'POCKET' }
+$buildMode = if ($Model100M) { '100M' } elseif ($Full) { 'FULL' } else { 'POCKET' }
 Set-Content -LiteralPath (Join-Path $PSScriptRoot 'vertyshka-build-mode.txt') -Value $buildMode -Encoding Ascii
 
 Write-Host ''
