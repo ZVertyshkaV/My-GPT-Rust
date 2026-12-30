@@ -13,6 +13,7 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 RUST_REPOS = [
@@ -77,7 +78,7 @@ def clone(repo: str, work_dir: Path) -> Path | None:
     # Clone into a unique staging path. A failed/interrupted clone never damages
     # an existing checkout, and only this process's staging directory is removed.
     staging = work_dir / (
-        f".{target.name}.pending-{os.getpid()}-{__import__('time').time_ns()}"
+        f".{target.name}.pending-{os.getpid()}-{time.time_ns()}"
     )
     print(f"Скачиваю {repo} в отдельную папку {target.name} ...", flush=True)
     try:
