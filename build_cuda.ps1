@@ -140,33 +140,3 @@ if ($LASTEXITCODE -ne 0) {
 }
 Write-Host "Готово: $output" -ForegroundColor Green
 Write-Host 'Запуск: .\gpt_cuda.exe' -ForegroundColor Green
-) {
-    throw 'VERTYSHKA_CUDA_ARCH должен иметь формат sm_75.'
-}
-Write-Host "Собираю native CUDA kernels ($cudaArch): $kernelOutput" -ForegroundColor Cyan
-& $nvcc -O3 -std=c++14 "-arch=$cudaArch" --shared -cudart static -Xcompiler '/MD' $kernelSource -o $kernelOutput
-if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $kernelOutput) -or (Get-Item -LiteralPath $kernelOutput).Length -eq 0) {
-    throw 'Не удалось собрать vert_cuda_kernels.dll.'
-}
-Write-Host "Native CUDA kernels готовы: $kernelOutput" -ForegroundColor Green
-
-# DLL CUDA и их зависимости должны быть доступны и при запуске gpt_cuda.exe.
-$env:PATH = "$selectedBin;$env:PATH"
-Remove-Item Env:CPU -ErrorAction SilentlyContinue
-
-Write-Host "Rust: $(& rustc --version)" -ForegroundColor Cyan
-Write-Host "Найден ${selectedVersion}: $selectedBin" -ForegroundColor Cyan
-$rustArgs = @('-O', '--edition', '2021', '-C', 'target-cpu=native', '--cfg', 'cuda')
-if ($Full) {
-    $rustArgs += @('--cfg', 'full')
-    Write-Host 'Режим FULL: включены локальные окна и Gated Attention; экспорт GGUF отключён.' -ForegroundColor Yellow
-} else {
-    Write-Host 'Режим POCKET: совместимая базовая архитектура; доступен экспорт GGUF.' -ForegroundColor Cyan
-}
-Write-Host 'Собираю CUDA/cuBLAS-версию...' -ForegroundColor Cyan
-& rustc @rustArgs $source -o $output
-if ($LASTEXITCODE -ne 0) {
-    throw "Сборка завершилась с кодом $LASTEXITCODE. Выше находится ошибка rustc."
-}
-Write-Host "Готово: $output" -ForegroundColor Green
-Write-Host 'Запуск: .\gpt_cuda.exe' -ForegroundColor Green
