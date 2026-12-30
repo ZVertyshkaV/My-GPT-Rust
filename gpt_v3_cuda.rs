@@ -2992,6 +2992,8 @@ impl Model {
         let mut workers: Vec<Work> = (0..BATCH).map(|_| Work::new(true)).collect();
         let mut total = zeros(TOTAL);
         let mut clock = Instant::now();
+        let diagnostic_interval = std::env::var("VERTYSHKA_DIAGNOSTICS_EVERY")
+            .ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(1).max(1);
         let best_path = if set.sft {
             format!("{}.sft_best.bin", BRAIN)
         } else {
@@ -3036,7 +3038,9 @@ impl Model {
                 eprintln!("\nОбучение остановлено. Сохраняю веса...");
                 break;
             }
-            eprintln!("STEP_BEGIN: local {}/{} (global next {})", step, steps, self.t.saturating_add(1));
+            if step == 1 || step % diagnostic_interval == 0 {
+                eprintln!("STEP_BEGIN: local {}/{} (global next {})", step, steps, self.t.saturating_add(1));
+            }
             // Sampling depends on the global step, so resuming does not replay the initial windows.
             let mut sample_rng = Rng(self.t.wrapping_add(0x9e3779b97f4a7c15).max(1));
             let mut turn = ((self.t % MEMORY_EVERY as u64) as usize * BATCH * ACCUM_STEPS) % MEMORY_EVERY;
@@ -3132,8 +3136,10 @@ impl Model {
                 backprop_seconds, stages.forward, stages.attention_forward, stages.ffn_forward, stages.backward,
                 stages.attention_backward, stages.cross_entropy, gemm_seconds, kernel_seconds,
                 backprop_cpu_estimate, gemm_calls, optimizer_seconds, optimizer_threads(TOTAL));
-            eprintln!("GPU_IO: H2D {:.1} MiB | D2H {:.1} MiB | stream_sync {} | weight_uploads {} | linear_CPU_fallbacks {}",
-                h2d_mib, d2h_mib, stream_syncs, weight_uploads, linear_fallbacks);
+            if step == 1 || step % diagnostic_interval == 0 || step == steps {
+                eprintln!("GPU_IO: H2D {:.1} MiB | D2H {:.1} MiB | stream_sync {} | weight_uploads {} | linear_CPU_fallbacks {}",
+                    h2d_mib, d2h_mib, stream_syncs, weight_uploads, linear_fallbacks);
+            }
             if step % CHECKPOINT_EVERY == 0 {
                 if !self.save_report() { return false; }
                 eprintln!("checkpoint: {} (global step {})", BRAIN, self.t);
