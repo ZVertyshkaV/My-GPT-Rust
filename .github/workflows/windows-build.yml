@@ -116,19 +116,20 @@ jobs:
           .\gpt_tests_100m.exe
           if ($LASTEXITCODE -ne 0) { throw '100M FULL CPU tests failed.' }
 
-      - name: Build and package POCKET and FULL CUDA engines
+      - name: Build and package POCKET, FULL 50M and FULL 100M CUDA engines
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $dist = Join-Path $PWD 'dist'
           New-Item -ItemType Directory -Force -Path $dist | Out-Null
 
-          foreach ($mode in @('POCKET', 'FULL')) {
+          foreach ($mode in @('POCKET', 'FULL', '100M')) {
               $package = Join-Path $dist "Vertyshka_AI-Windows-x64-$mode"
               New-Item -ItemType Directory -Force -Path $package | Out-Null
 
               $rustArgs = @('-O', '--edition', '2021', '-C', 'target-cpu=x86-64', '--cfg', 'cuda')
-              if ($mode -eq 'FULL') { $rustArgs += @('--cfg', 'full') }
+              if ($mode -in @('FULL', '100M')) { $rustArgs += @('--cfg', 'full') }
+              if ($mode -eq '100M') { $rustArgs += @('--cfg', 'model_100m') }
               $enginePath = Join-Path $package 'gpt_cuda.exe'
               & rustc @rustArgs .\gpt_v3_cuda.rs -o $enginePath
               if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $enginePath)) {
@@ -202,5 +203,13 @@ jobs:
         with:
           name: Vertyshka_AI-Windows-x64-FULL
           path: dist/Vertyshka_AI-Windows-x64-FULL.zip
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload 100M FULL package
+        uses: actions/upload-artifact@v4
+        with:
+          name: Vertyshka_AI-Windows-x64-100M
+          path: dist/Vertyshka_AI-Windows-x64-100M.zip
           if-no-files-found: error
           retention-days: 30
