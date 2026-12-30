@@ -1148,8 +1148,10 @@ namespace GPTDesktop
             }
             else
             {
-                checkpointInfo.Text = "Checkpoint пока не найден. Новый будет создан после первых шагов обучения.";
-                checkpointInfo.ForeColor = TextMuted;
+                checkpointInfo.Text = model100m
+                    ? "100M checkpoint не найден. Для первого переноса нужен brain_v6_full.bin (50M FULL)."
+                    : "Checkpoint пока не найден. Новый будет создан после первых шагов обучения.";
+                checkpointInfo.ForeColor = model100m ? Color.FromArgb(226, 179, 111) : TextMuted;
             }
         }
 
@@ -1307,8 +1309,22 @@ namespace GPTDesktop
                 try
                 {
                     File.WriteAllBytes(temporary, engineBytes);
-                    if (File.Exists(target)) File.Delete(target);
-                    File.Move(temporary, target);
+                    // Verify the fully-written temporary executable before replacing
+                    // a previously cached engine. Keep the old file if validation or
+                    // the atomic replacement fails.
+                    using (FileStream staged = File.OpenRead(temporary))
+                    using (SHA256 stagedHash = SHA256.Create())
+                    {
+                        byte[] digest = stagedHash.ComputeHash(staged);
+                        StringBuilder stagedHex = new StringBuilder(digest.Length * 2);
+                        foreach (byte value in digest) stagedHex.Append(value.ToString("x2"));
+                        if (!String.Equals(stagedHex.ToString(), hash, StringComparison.OrdinalIgnoreCase))
+                            throw new IOException("Хэш временного Rust-движка не совпадает с ресурсом приложения.");
+                    }
+                    if (File.Exists(target))
+                        File.Replace(temporary, target, null);
+                    else
+                        File.Move(temporary, target);
                 }
                 finally { try { if (File.Exists(temporary)) File.Delete(temporary); } catch { } }
             }
@@ -1403,9 +1419,23 @@ namespace GPTDesktop
             }
             catch { }
             if (model100m) full = true;
-            Application.EnableVisualStyles();
-            Application.SetCompatibleTextRenderingDefault(false);
-            Application.Run(new MainForm(full, model100m));
+            bool createdNewInstance;
+            using (Mutex instance = new Mutex(true, "Local\\Vertyshka_AI_GUI", out createdNewInstance))
+            {
+                if (!createdNewInstance)
+                {
+                    MessageBox.Show(
+                        "Vertyshka_AI уже запущена. Второй экземпляр не запущен, чтобы не создавать конкурирующие trainer-процессы.",
+                        "Vertyshka_AI",
+                        MessageBoxButtons.OK,
+                        MessageBoxIcon.Information
+                    );
+                    return;
+                }
+                Application.EnableVisualStyles();
+                Application.SetCompatibleTextRenderingDefault(false);
+                Application.Run(new MainForm(full, model100m));
+            }
         }
     }
 }
