@@ -1,0 +1,129 @@
+{
+  "schema_version": 1,
+  "generated_at": "2026-12-30",
+  "purpose": "Source allowlist and per-item review rules for Vertyshka_AI corpora.",
+  "default_policy": "deny_until_verified",
+  "target_catalog": {
+    "books_total": 1000,
+    "note": "Target count only. This file is not a claim that 1000 books have been downloaded or approved.",
+    "planned_categories": [
+      {
+        "name": "Russian_and_translated_classics",
+        "target": 400
+      },
+      {
+        "name": "history_philosophy_social_sciences",
+        "target": 150
+      },
+      {
+        "name": "math_science_computing_textbooks",
+        "target": 150
+      },
+      {
+        "name": "computer_science_and_software_engineering",
+        "target": 150
+      },
+      {
+        "name": "language_reference_and_encyclopedic",
+        "target": 100
+      },
+      {
+        "name": "logic_methodology_and_critical_thinking",
+        "target": 50
+      }
+    ]
+  },
+  "sources": [
+    {
+      "id": "wikSource",
+      "name": "Wikisource",
+      "url": "https://wikisource.org/",
+      "status": "conditional_per_work",
+      "license_policy": "Accept only a specific work marked public domain or carrying a compatible explicit license; verify status under Estonian/applicable law rather than relying only on the platform's US-law designation.",
+      "attribution": "Record author, edition, source page URL, license template and access date.",
+      "notes": "A transcription does not create a new copyright in an already public-domain original, but modern introductions, annotations and translations may be separately protected."
+    },
+    {
+      "id": "project_gutenberg",
+      "name": "Project Gutenberg",
+      "url": "https://www.gutenberg.org/",
+      "status": "conditional_per_ebook",
+      "license_policy": "Check the ebook header, embedded Project Gutenberg license and public-domain status in Estonia. Use official mirrors for bulk retrieval; do not automate bulk downloads from the main site.",
+      "attribution": "Retain ebook ID, title, author, header/license text and retrieval source.",
+      "notes": "Project Gutenberg warns that its US public-domain classification does not guarantee public-domain status outside the United States."
+    },
+    {
+      "id": "openstax",
+      "name": "OpenStax",
+      "url": "https://openstax.org/",
+      "status": "noncommercial_only_separate_shard",
+      "license_policy": "CC BY-NC-SA 4.0. Include only if the project use remains noncommercial and attribution/share-alike requirements can be met. Keep this shard separable from permissive sources.",
+      "attribution": "Book title, authors, OpenStax credit, link to the source version and CC BY-NC-SA 4.0.",
+      "notes": "Do not combine into a general unrestricted dataset without an explicit licensing decision."
+    },
+    {
+      "id": "rust_official_projects",
+      "name": "Official Rust projects and documentation",
+      "url": "https://rust-lang.org/policies/licenses/",
+      "status": "per_repository_license_check",
+      "license_policy": "Rust official projects are generally MIT and/or Apache-2.0, but inspect the specific repository LICENSE, NOTICE, vendored code and individual assets before ingestion.",
+      "attribution": "Repository URL, commit SHA, license identifiers, copyright notices and notices files.",
+      "notes": "Do not assume every third-party dependency or every file shares the repository's primary license."
+    },
+    {
+      "id": "openassistant_oasst1",
+      "name": "OpenAssistant OASST1",
+      "url": "https://huggingface.co/datasets/OpenAssistant/oasst1",
+      "status": "approved_subject_to_version_and_privacy_review",
+      "license_policy": "Dataset card identifies Apache-2.0. Pin dataset revision and retain license file; filter personal data and review language/quality labels.",
+      "attribution": "OpenAssistant OASST1, pinned revision, license and dataset citation.",
+      "notes": "Multilingual corpus includes Russian. Split by conversation tree so related messages do not leak across train and validation."
+    },
+    {
+      "id": "swe_bench",
+      "name": "SWE-bench",
+      "url": "https://github.com/SWE-bench/SWE-bench",
+      "status": "conditional_per_repository",
+      "license_policy": "Dataset repository states MIT; check each referenced source repository, issue text, patch, fixture and dependency before redistributing or training on extracted content.",
+      "attribution": "Benchmark version, item ID, source repository/commit and all applicable licenses.",
+      "notes": "Keep the public benchmark's evaluation set out of training. Use a held-out evaluation copy."
+    },
+    {
+      "id": "arxiv",
+      "name": "arXiv",
+      "url": "https://arxiv.org/help/license",
+      "status": "conditional_per_paper_version",
+      "license_policy": "Inspect the license selected for each specific paper and version. Free access to read/download is not blanket permission to reuse all content for every purpose.",
+      "attribution": "arXiv ID, version, authors, selected license and source URL.",
+      "notes": "Exclude papers with unclear or incompatible rights."
+    },
+    {
+      "id": "toolbench",
+      "name": "ToolBench",
+      "url": "https://github.com/OpenBMB/ToolBench",
+      "status": "hold_until_underlying_api_rights_review",
+      "license_policy": "The dataset repository states Apache-2.0, but this alone does not settle terms for scraped third-party API documentation, data and API responses. Review provenance and third-party terms before ingestion.",
+      "attribution": "Dataset revision, record ID, API provider and terms for every imported component.",
+      "notes": "Prefer self-authored tool schemas and mock APIs when underlying provenance is unclear."
+    },
+    {
+      "id": "existing_ruslit",
+      "name": "Existing d0rj/RusLit source in prepare_data.py",
+      "url": "https://github.com/d0rj/RusLit",
+      "status": "hold_license_audit_required",
+      "license_policy": "Do not include until repository license and per-file rights/attribution are verified.",
+      "attribution": "Repository revision, license files and source-level records.",
+      "notes": "Current builder downloads .txt files without a per-file license gate."
+    }
+  ],
+  "ingest_requirements": [
+    "Default deny; every source and work must have an explicit status.",
+    "Store a machine-readable record per work/file with license, jurisdiction basis, source URL, retrieval date and SHA-256.",
+    "For public-domain works, record author death year and document the applicable term calculation; check joint authorship, anonymous works, publication status, translations and editions.",
+    "Preserve attribution and NOTICE files.",
+    "Remove secrets and unnecessary personal data.",
+    "Run exact and near-duplicate detection before tokenization.",
+    "Split train/validation/test by book, conversation tree, repository or source group, not randomly by adjacent paragraphs.",
+    "Keep noncommercial/share-alike content in a separately switchable shard."
+  ]
+}
