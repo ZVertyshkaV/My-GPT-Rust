@@ -2982,16 +2982,15 @@ impl Model {
         if domains == 0 { None } else { Some(total / domains as f32) }
     }
 
-    fn train(&mut self, set: &Data, steps: usize) {
+    fn train(&mut self, set: &Data, steps: usize) -> bool {
         gpu::clear_execution_failed();
         let data = &set.train;
         if data.is_empty() {
             println!("нет данных для обучения");
-            return;
+            return false;
         }
         let mut workers: Vec<Work> = (0..BATCH).map(|_| Work::new(true)).collect();
         let mut total = zeros(TOTAL);
-        let mut turn = 0usize;
         let mut clock = Instant::now();
         let best_path = if set.sft {
             format!("{}.sft_best.bin", BRAIN)
@@ -3038,6 +3037,9 @@ impl Model {
                 break;
             }
             eprintln!("STEP_BEGIN: local {}/{} (global next {})", step, steps, self.t.saturating_add(1));
+            // Sampling depends on the global step, so resuming does not replay the initial windows.
+            let mut sample_rng = Rng(self.t.wrapping_add(0x9e3779b97f4a7c15).max(1));
+            let mut turn = ((self.t % MEMORY_EVERY as u64) as usize * BATCH * ACCUM_STEPS) % MEMORY_EVERY;
             total.fill(0.0);
             let mut loss = 0.0;
             let mut backprop_seconds = 0.0f32;
@@ -3066,13 +3068,13 @@ impl Model {
                     let d = &data[src];
                     if let Some(mask) = set.train_masks.get(src).and_then(|m| m.as_deref()) {
                         let supervised = &set.sft_positions;
-                        if supervised.is_empty() { eprintln!("SFT: в датасете нет assistant target tokens"); return; }
-                        let anchor = supervised[(self.rng.next() as usize) % supervised.len()] as usize;
+                        if supervised.is_empty() { eprintln!("SFT: в датасете нет assistant target tokens"); return false; }
+                        let anchor = supervised[(sample_rng.next() as usize) % supervised.len()] as usize;
                         let max_start = d.len() - BLOCK - 1;
                         let start = anchor.saturating_sub(BLOCK / 2).min(max_start);
                         fill_window_masked(w, d, Some(mask), start);
                     } else {
-                        let start = (self.rng.next() % (d.len() - BLOCK) as u64) as usize;
+                        let start = (sample_rng.next() % (d.len() - BLOCK) as u64) as usize;
                         fill_window(w, d, start);
                     }
                 }
@@ -3084,7 +3086,7 @@ impl Model {
                     if gpu::execution_failed() {
                         eprintln!("\nCUDA операция завершилась ошибкой в строгом GPU-режиме. Optimizer step отменён; сохраняю последний корректный global step {}.", self.t);
                         self.save_report();
-                        return;
+                        return false;
                     }
                     optimizer_axpy(1.0 / (BATCH * ACCUM_STEPS) as f32, &w.grad, &mut total);
                     loss += w.loss / (BATCH * ACCUM_STEPS) as f32;
@@ -3092,7 +3094,8 @@ impl Model {
             }
             if !loss.is_finite() || !optimizer_all_finite(&total) {
                 eprintln!("\nloss взорвался, уменьши LR (веса после этого шага не менялись)");
-                break;
+                self.save_report();
+                return false;
             }
             self.t += 1;
             // Pretraining использует глобальный график; SFT — отдельный меньший LR
@@ -3132,9 +3135,8 @@ impl Model {
             eprintln!("GPU_IO: H2D {:.1} MiB | D2H {:.1} MiB | stream_sync {} | weight_uploads {} | linear_CPU_fallbacks {}",
                 h2d_mib, d2h_mib, stream_syncs, weight_uploads, linear_fallbacks);
             if step % CHECKPOINT_EVERY == 0 {
-                if self.save_report() {
-                    eprintln!("checkpoint: {} (global step {})", BRAIN, self.t);
-                }
+                if !self.save_report() { return false; }
+                eprintln!("checkpoint: {} (global step {})", BRAIN, self.t);
             }
             let validation_due = if set.sft { step % 200 == 0 } else { self.t % 200 == 0 };
             if validation_due {
@@ -3142,7 +3144,7 @@ impl Model {
                 if gpu::execution_failed() {
                     eprintln!("\nCUDA ошибка во время validation. Останавливаю тренировку и сохраняю последний корректный checkpoint global step {}.", self.t);
                     self.save_report();
-                    return;
+                    return false;
                 }
                 if let Some(current) = val_loss {
                     if best_val.map_or(true, |best| current < best - EARLY_STOP_MIN_DELTA) {
@@ -3185,7 +3187,7 @@ impl Model {
         }
         eprintln!();
         if !set.val.is_empty() { self.validate(&mut workers[0], &set.val, &set.val_masks); }
-        self.save_report();
+        self.save_report()
     }
 
     // === GENERATE ===
@@ -4535,6 +4537,7 @@ mod tests {
     }
     #[cfg(cuda)]
     #[test]
+    #[ignore = "requires an initialized CUDA/cuBLAS device; run explicitly on GPU"]
     fn cuda_attention_backend_matches_cpu_reference() {
         let before = gpu::gemm_count();
 
@@ -5671,12 +5674,16 @@ fn main() {
             Some(data) => data,
             None => { eprintln!("ОШИБКА: не удалось загрузить оба учебных корпуса."); return; }
         };
-        model.train(&data, steps);
-        if gpu::execution_failed() {
-            eprintln!("COLAB_AUTOTRAIN_FAILED: CUDA runtime error; последний корректный checkpoint сохранён на global step {}.", model.t);
+        let saved = model.train(&data, steps);
+        if !saved || gpu::execution_failed() {
+            eprintln!("COLAB_AUTOTRAIN_FAILED: ошибка обучения или сохранения; текущий global step {}. Проверь журнал checkpoint.", model.t);
             std::process::exit(2);
         }
-        println!("COLAB_AUTOTRAIN_DONE: global step {} / {}", model.t, target);
+        if STOP_TRAINING.load(Ordering::Relaxed) {
+            println!("COLAB_AUTOTRAIN_STOPPED: global step {} / {}", model.t, target);
+        } else {
+            println!("COLAB_AUTOTRAIN_DONE: global step {} / {}", model.t, target);
+        }
         return;
     }
     print_help();
