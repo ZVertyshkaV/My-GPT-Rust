@@ -2026,6 +2026,7 @@ impl AttentionScratch {
 struct StageTimings {
     forward: f64,
     attention_forward: f64,
+    ffn_forward: f64,
     backward: f64,
     attention_backward: f64,
     cross_entropy: f64,
@@ -2035,6 +2036,7 @@ impl StageTimings {
     fn reset(&mut self) {
         self.forward = 0.0;
         self.attention_forward = 0.0;
+        self.ffn_forward = 0.0;
         self.backward = 0.0;
         self.attention_backward = 0.0;
         self.cross_entropy = 0.0;
@@ -2413,6 +2415,7 @@ fn forward(p: &[f32], w: &mut Work) {
         axpy(1.0, &w.attn[..n], &mut w.x[..n]);
 
         // Clamped SwiGLU. The fused CUDA path keeps normalized input, gate/up, and activations in VRAM.
+        let ffn_started = Instant::now();
         let ffn_gpu = gpu::ffn_forward(
             &p[o.norm2..o.norm2 + D], &w.x[..n],
             &p[o.gate..o.gate + 2 * F * D], &p[o.down..o.down + D * F],
@@ -2437,6 +2440,7 @@ fn forward(p: &[f32], w: &mut Work) {
             linear(&p[o.down..o.down + D * F], &c.act[..t * F], &mut w.tmp[..n], F, D);
         }
         axpy(1.0, &w.tmp[..n], &mut w.x[..n]);
+        w.stage_timings.ffn_forward += ffn_started.elapsed().as_secs_f64();
     }
     rmsnorm(&p[LNF..LNF + D], &w.x[..n], &mut w.hat, &mut w.rstd, &mut w.lnf);
     linear(&p[HEAD..HEAD + VOCAB * D], &w.lnf[..n], &mut w.logits[..t * VOCAB], D, VOCAB);
@@ -3082,9 +3086,9 @@ impl Model {
             let kernel_seconds = (gpu::kernel_seconds() - kernel_seconds_before).max(0.0);
             let backprop_cpu_estimate = (backprop_seconds - gemm_seconds - kernel_seconds).max(0.0);
             let stages = &workers[0].stage_timings;
-            eprintln!("step {}/{} (global {}) loss {:.4} grad_norm {:.3e}  {:.1} с/шаг  {:.0} токенов/с  backprop {:.2} с (forward {:.2}; attention fwd {:.2}; backward {:.2}; attention bwd {:.2}; CE {:.2}; GEMM+sync {:.2}; CUDA kernels {:.2}; CPU/прочее ~{:.2}; {} GEMM)  Adam+decay {:.2} с  CPU threads={}",
+            eprintln!("step {}/{} (global {}) loss {:.4} grad_norm {:.3e}  {:.1} с/шаг  {:.0} токенов/с  backprop {:.2} с (forward {:.2}; attention fwd {:.2}; FFN {:.2}; backward {:.2}; attention bwd {:.2}; CE {:.2}; GEMM+sync {:.2}; CUDA kernels {:.2}; CPU/прочее ~{:.2}; {} GEMM)  Adam+decay {:.2} с  CPU threads={}",
                 step, steps, self.t, loss, grad_norm, step_seconds, tokens_per_second,
-                backprop_seconds, stages.forward, stages.attention_forward, stages.backward,
+                backprop_seconds, stages.forward, stages.attention_forward, stages.ffn_forward, stages.backward,
                 stages.attention_backward, stages.cross_entropy, gemm_seconds, kernel_seconds,
                 backprop_cpu_estimate, gemm_calls, optimizer_seconds, optimizer_threads(TOTAL));
             if step % CHECKPOINT_EVERY == 0 {
