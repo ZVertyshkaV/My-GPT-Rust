@@ -114,6 +114,114 @@
       "license_policy": "Do not include until repository license and per-file rights/attribution are verified.",
       "attribution": "Repository revision, license files and source-level records.",
       "notes": "Current builder downloads .txt files without a per-file license gate."
+    },
+    {
+      "id": "fineweb2",
+      "name": "HuggingFaceFW/FineWeb2",
+      "url": "https://huggingface.co/datasets/HuggingFaceFW/fineweb-2",
+      "status": "priority_candidate_language_filtered",
+      "license_policy": "Dataset card states ODC-BY 1.0 and coverage of 1000+ languages. Select the Russian language config only, pin a revision, preserve source metadata and attribution. Since documents originate from Common Crawl, still honor source-level rights/requests and applicable terms.",
+      "attribution": "FineWeb2; pinned revision/config, document/source identifiers, ODC-BY 1.0, retrieval date.",
+      "notes": "First candidate for Russian/multilingual continued pretraining. Do not fetch the complete dataset; select a bounded Russian shard and deduplicate."
+    },
+    {
+      "id": "dclm_baseline",
+      "name": "mlfoundations/DCLM-Baseline-1.0",
+      "url": "https://huggingface.co/datasets/mlfoundations/dclm-baseline-1.0",
+      "status": "english_research_only_conditional",
+      "license_policy": "Dataset card lists CC BY 4.0, but its card frames it as a research baseline, warns about Common Crawl biases, and says it is not intended for production-ready use or domain-specific code/math. The corpus is English and multi-terabyte; use only a small, reviewed sample if research use is appropriate.",
+      "attribution": "DCLM-Baseline-1.0; pinned revision, document IDs, CC BY 4.0, retrieval date.",
+      "notes": "Not a priority for Russian or Rust specialization. The currently listed HF repository is about 7.2 TB; never mirror it wholesale into Colab."
+    },
+    {
+      "id": "dolma",
+      "name": "allenai/Dolma",
+      "url": "https://huggingface.co/datasets/allenai/dolma",
+      "status": "conditional_source_terms_review",
+      "license_policy": "Dataset card states ODC-BY; the maintainers also state that users remain bound by license agreements and terms of the original data sources. Review each included source/record and removal policy before ingestion.",
+      "attribution": "Dolma version, shard/source metadata, ODC-BY 1.0, original-source notices and retrieval date.",
+      "notes": "Large and predominantly English. Select only suitable small shards, not the full multi-terabyte release."
+    },
+    {
+      "id": "the_stack_v2",
+      "name": "bigcode/The-Stack-v2",
+      "url": "https://huggingface.co/datasets/bigcode/the-stack-v2",
+      "status": "gated_agreement_and_per_repo_license_required",
+      "license_policy": "Bulk download requires an agreement with Software Heritage and INRIA. Records come from repositories with varied original licenses; comply with each repository license and attribution requirements and preserve provenance. Dataset card requires acceptance of its terms.",
+      "attribution": "Repository URL, commit/revision, original repository license, The Stack v2 record/provenance ID and required notices.",
+      "notes": "Potential Rust/code source, but not a one-click unrestricted dataset. Prefer the existing small, individually reviewed Rust repositories until bulk access and provenance handling are arranged."
+    },
+    {
+      "id": "finemath",
+      "name": "HuggingFaceTB/FineMath",
+      "url": "https://huggingface.co/datasets/HuggingFaceTB/finemath",
+      "status": "priority_candidate_separate_shard",
+      "license_policy": "Dataset card lists ODC-BY. Filter by language and inspect source metadata; do not assume every upstream web document has a blanket license just because the dataset package is labelled ODC-BY.",
+      "attribution": "FineMath version, subset, document IDs, ODC-BY 1.0 and retrieval date.",
+      "notes": "Strong topical fit for math/step-by-step explanations; likely English-heavy. Start with a small shard and keep separate from the Russian corpus."
+    },
+    {
+      "id": "smollm_corpus",
+      "name": "HuggingFaceTB/SmolLM-Corpus",
+      "url": "https://huggingface.co/datasets/HuggingFaceTB/smollm-corpus",
+      "status": "conditional_english_educational_shard",
+      "license_policy": "Dataset card lists ODC-BY. Current subsets include Cosmopedia v2 and FineWeb-Edu-dedup; inspect subset-level provenance and preserve upstream seed/source references. Synthetic generated text can contain errors.",
+      "attribution": "SmolLM-Corpus subset, revision, sample IDs, ODC-BY 1.0 and retrieval date.",
+      "notes": "Listed language is English. Use as a small educational supplement, not as the Russian base corpus; verify synthetic answers before supervised use."
+    },
+    {
+      "id": "redpajama_v2",
+      "name": "togethercomputer/RedPajama-Data-V2",
+      "url": "https://huggingface.co/datasets/togethercomputer/RedPajama-Data-V2",
+      "status": "conditional_common_crawl_terms_review",
+      "license_policy": "The dataset card directs users to Common Crawl Foundation Terms of Use for the data; only the loader/processing code is Apache-2.0. Treat the crawled content as not Apache-licensed and review source terms/provenance. Its listed language coverage is mainly English and several European languages, not a Russian-first source.",
+      "attribution": "RedPajama-Data-V2 version, source snapshot/URL metadata, retrieval date and applicable Common Crawl/source terms.",
+      "notes": "Do not label the corpus Apache-2.0. Use only after source rights review."
+    },
+    {
+      "id": "the_pile",
+      "name": "EleutherAI/The-Pile",
+      "url": "https://huggingface.co/datasets/EleutherAI/pile",
+      "status": "hold_per_component_license_review",
+      "license_policy": "The Pile is an aggregation of 22 component datasets and explicitly refers users to the license of each subset. There is no single blanket license that clears every component.",
+      "attribution": "Component dataset name, version, original license, source URL and all attribution/notice requirements.",
+      "notes": "Do not download the aggregate and train indiscriminately. Select components individually after legal and quality review."
+    },
+    {
+      "id": "bookcorpusopen",
+      "name": "BookCorpusOpen",
+      "url": "https://huggingface.co/datasets/bookcorpusopen",
+      "status": "hold_until_per_book_rights_verified",
+      "license_policy": "Do not assume that the word 'Open' means all books are public domain or openly licensed. Verify title/author/edition rights per work and applicable jurisdiction before any retrieval or training.",
+      "attribution": "Per-book bibliographic record, exact edition, rights basis, source URL and retrieval date.",
+      "notes": "Do not use as a blanket 11,000-book download."
+    },
+    {
+      "id": "common_crawl",
+      "name": "Common Crawl",
+      "url": "https://commoncrawl.org/terms-of-use",
+      "status": "hold_until_content_source_policy_defined",
+      "license_policy": "Common Crawl Terms of Use say crawled content may be subject to separate terms from the owners of the crawled websites. Access to the crawl is not a blanket license for every page.",
+      "attribution": "WARC record ID, URL, crawl snapshot, source owner/license if known, retrieval date and removal status.",
+      "notes": "Use as a source of discovery only after a source-level policy and filtering pipeline exist; do not treat the whole crawl as public domain."
+    },
+    {
+      "id": "openwebtext",
+      "name": "OpenWebText",
+      "url": "https://huggingface.co/datasets/Skylion007/openwebtext",
+      "status": "hold_license_and_source_provenance_review",
+      "license_policy": "Review dataset card, crawl provenance, original webpage rights and takedown rules. Do not infer a blanket copyright license from public availability.",
+      "attribution": "Pinned revision, source URL/record metadata, license/rights assessment and retrieval date.",
+      "notes": "Mostly English and not a priority for Russian-first training."
+    },
+    {
+      "id": "opensubtitles",
+      "name": "OpenSubtitles",
+      "url": "https://opus.nlpl.eu/OpenSubtitles-v2018.php",
+      "status": "hold_copyright_and_terms_review",
+      "license_policy": "Subtitle texts may be copyrighted translations/transcriptions. Verify the specific release, source terms, and legal basis before use; public download alone is not blanket reuse permission.",
+      "attribution": "Corpus version, language pair, source ID, copyright/terms assessment and retrieval date.",
+      "notes": "Potential conversational style source, but not automatically cleared."
     }
   ],
   "ingest_requirements": [
@@ -125,5 +233,16 @@
     "Run exact and near-duplicate detection before tokenization.",
     "Split train/validation/test by book, conversation tree, repository or source group, not randomly by adjacent paragraphs.",
     "Keep noncommercial/share-alike content in a separately switchable shard."
+  ],
+  "recommendation_order": [
+    "fineweb2: start with a bounded Russian-language split after provenance and license review",
+    "oasst1: instruction/SFT seed; preserve conversation-tree split and privacy filtering",
+    "per-repository permissively licensed Rust code: compiler/tests/docs with repository-level provenance",
+    "finemath: small math shard, only after language/rights review",
+    "smollm_corpus: optional English educational supplement; synthetic text needs quality checks",
+    "do not ingest DCLM, Dolma, The Pile, RedPajama, The Stack v2, BookCorpusOpen or Common Crawl wholesale"
+  ],
+  "notes": [
+    "Source review updated 2026-12-30 using current dataset cards and terms. Dataset-level license labels do not automatically clear every upstream text/code record. The ingest pipeline must preserve per-record provenance and may exclude any record without an acceptable rights basis."
   ]
 }
