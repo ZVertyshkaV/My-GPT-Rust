@@ -156,7 +156,8 @@ jobs:
               if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $guiPath)) {
                   throw "$mode Vertyshka_AI.exe build with embedded engine failed."
               }
-              Remove-Item -LiteralPath $enginePath -Force
+              # Keep the standalone CLI engine beside the GUI so users can run
+              # gpt_cuda.exe --cuda-self-test on their own GPU without rebuilding.
 
               $files = @(
                   'GPT_Desktop.cs',
