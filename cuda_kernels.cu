@@ -542,4 +542,26 @@ extern "C" VERTYSHKA_EXPORT int vk_local_attention_backward(const float* q,const
     return finish();
 }
 
+// Device-pointer variants used by the cuBLAS attention pipeline. All launches are
+// queued on the caller's stream; no host staging or synchronization is performed.
+extern "C" VERTYSHKA_EXPORT int vk_causal_softmax_device(
+    float* device_scores, int rows, int seq, float scale, void* stream_ptr) {
+    if (!device_scores || rows <= 0 || seq <= 0 || !stream_ptr)
+        return (int)cudaErrorInvalidValue;
+    cudaStream_t caller_stream = reinterpret_cast<cudaStream_t>(stream_ptr);
+    causal_softmax_kernel<<<rows, THREADS, 0, caller_stream>>>(device_scores, rows, seq, scale);
+    return (int)cudaGetLastError();
+}
+
+extern "C" VERTYSHKA_EXPORT int vk_attention_softmax_backward_device(
+    const float* device_prob, const float* device_dscore, float* device_ds,
+    int rows, int seq, float scale, void* stream_ptr) {
+    if (!device_prob || !device_dscore || !device_ds || rows <= 0 || seq <= 0 || !stream_ptr)
+        return (int)cudaErrorInvalidValue;
+    cudaStream_t caller_stream = reinterpret_cast<cudaStream_t>(stream_ptr);
+    attention_softmax_backward_kernel<<<rows, THREADS, 0, caller_stream>>>(
+        device_prob, device_dscore, device_ds, rows, seq, scale);
+    return (int)cudaGetLastError();
+}
+
 extern "C" VERTYSHKA_EXPORT int vk_cuda_kernels_version() { return 1; }
