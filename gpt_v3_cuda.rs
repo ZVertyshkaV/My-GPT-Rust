@@ -4557,12 +4557,24 @@ fn t_workspace_path_guard() -> bool {
 
 fn t_parameter_count() -> bool {
     if MODEL_100M {
-        !POCKET && TOTAL == 99_634_176
+        !POCKET && TOTAL == 99_634_176 && V6_TOTAL == 50_342_784
     } else if POCKET {
         TOTAL == 49_163_136
     } else {
         TOTAL == 50_342_784
     }
+}
+fn t_padded_matrix_copy() -> bool {
+    let source = vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
+    let mut target = vec![-1.0; 12];
+    if copy_padded_matrix(&source, 0, 2, 3, &mut target, 0, 3, 4).is_err() {
+        return false;
+    }
+    target == vec![
+        1.0, 2.0, 3.0, -1.0,
+        4.0, 5.0, 6.0, -1.0,
+        -1.0, -1.0, -1.0, -1.0,
+    ]
 }
 fn t_morph() -> bool {
     crosses_morpheme("дел".as_bytes(), "ать".as_bytes()) && !crosses_morpheme("а".as_bytes(), "т".as_bytes())
@@ -4631,9 +4643,9 @@ fn t_model() -> bool {
 }
 
 fn self_test() -> bool {
-    let tests: [(&str, fn() -> bool); 16] = [
+    let tests: [(&str, fn() -> bool); 17] = [
         ("tokenizer", t_tokenizer), ("generation tokens", t_generation_tokens),
-        ("parameter count", t_parameter_count), ("morph", t_morph),
+        ("parameter count", t_parameter_count), ("50M->100M padding copy", t_padded_matrix_copy), ("morph", t_morph),
         ("rmsnorm", t_rmsnorm), ("rope", t_rope), ("softmax", t_softmax),
         ("adam", t_adam), ("parallel Adam (large vector)", t_adam_parallel), ("assistant loss mask", t_masked_loss), ("SFT JSONL parser", t_sft_json_parser),
         ("SFT role mask loader", t_sft_loader_role_mask),
@@ -4657,6 +4669,7 @@ mod tests {
     #[test] fn tokenizer() { assert!(t_tokenizer()); }
     #[test] fn generation_tokens() { assert!(t_generation_tokens()); }
     #[test] fn parameter_count() { assert!(t_parameter_count()); }
+    #[test] fn padded_matrix_copy_for_checkpoint_migration() { assert!(t_padded_matrix_copy()); }
     #[test] fn morph() { assert!(t_morph()); }
     #[test] fn rms() { assert!(t_rmsnorm()); }
     #[test] fn rotation() { assert!(t_rope()); }
