@@ -68,6 +68,19 @@ const BPE_BYTES: u64 = 8 * 1024 * 1024; // сколько корпуса чит�
 const SPECIAL: usize = 6;
 const BYTE_BASE: usize = SPECIAL;
 const MERGE_BASE: usize = BYTE_BASE + 256;
+
+/// Tensor Core execution is enabled only for positively identified capable GPUs.
+/// GTX 16xx (including GTX 1650) and unknown models use exact FP32 SGEMM.
+fn supports_tensor_cores(gpu_name: &str) -> bool {
+    let name = gpu_name.to_ascii_lowercase();
+    if name.contains("gtx 16") || name.contains("gtx16") || name.contains("1650") {
+        return false;
+    }
+    ["rtx", "tesla t4", "tesla v100", "a10", "a100", "a30", "a40",
+     "l4", "l40", "h100", "h200", "b100", "b200"]
+        .iter()
+        .any(|known| name.contains(known))
+}
 const MAX_SOURCE_BYTES: u64 = 500 * 1024 * 1024;
 const MAX_TRAIN_TOKENS: usize = 150_000_000; // по 2 байта на токен, до 300 МБ ОЗУ на корпус
 
@@ -799,8 +812,19 @@ mod gpu {
         // cuBLAS 11+ exposes GemmEx. Inputs/weights/outputs stay FP32 in memory;
         // FAST_16F lets T4 Tensor Cores use FP16 multiply with FP32 accumulation.
         // Fall back to the exact FP32 SGEMM path if the symbol/mode is unavailable.
-        let cublas_gemm_ex = symbol::<CublasGemmEx>(cublas_module, b"cublasGemmEx\0").ok();
+        let cublas_gemm_ex = symbol::<CublasGemmEx>(cublas_module, b"cublasGemmEx\\0").ok();
+        // Compute capability alone is not enough: GTX 16xx are Turing but lack Tensor Cores.
+        // Missing nvidia-smi or an unknown GPU name is handled conservatively as FP32 SGEMM.
+        let gpu_name = std::process::Command::new("nvidia-smi")
+            .args(["--query-gpu=name", "--format=csv,noheader"])
+            .output()
+            .ok()
+            .filter(|output| output.status.success())
+            .and_then(|output| String::from_utf8(output.stdout).ok())
+            .and_then(|names| names.lines().next().map(str::trim).filter(|name| !name.is_empty()).map(str::to_owned));
+        let tensor_core_device = gpu_name.as_deref().map(super::supports_tensor_cores).unwrap_or(false);
         let tensor_cores_enabled = cublas_gemm_ex.is_some()
+            && tensor_core_device
             && !std::env::var("VERTYSHKA_FP32_ONLY")
                 .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
                 .unwrap_or(false);
@@ -3891,6 +3915,14 @@ mod tests {
     #[test] fn rms() { assert!(t_rmsnorm()); }
     #[test] fn rotation() { assert!(t_rope()); }
     #[test] fn soft() { assert!(t_softmax()); }
+    #[test] fn gtx_16xx_disables_tensor_cores() {
+        assert!(!supports_tensor_cores("NVIDIA GeForce GTX 1650"));
+        assert!(!supports_tensor_cores("NVIDIA GeForce GTX 1660 Ti"));
+        assert!(supports_tensor_cores("NVIDIA GeForce RTX 2060"));
+        assert!(supports_tensor_cores("Tesla T4"));
+        assert!(!supports_tensor_cores("Unknown CUDA GPU"));
+    }
+
     #[test] fn adam_step() { assert!(t_adam()); }
     #[test] fn adam_parallel_large_vector() { assert!(t_adam_parallel()); }
     #[test] fn assistant_loss_mask() { assert!(t_masked_loss()); }
