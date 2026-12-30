@@ -481,15 +481,6 @@ fn axpy(a: f32, x: &[f32], y: &mut [f32]) {
 const OPTIMIZER_PARALLEL_THRESHOLD: usize = 262_144;
 const OPTIMIZER_MAX_THREADS: usize = 8;
 
-const CPU_PARALLEL_MIN_UNITS: usize = 128;
-const CPU_PARALLEL_MAX_THREADS: usize = 8;
-
-fn cpu_parallel_workers(units: usize) -> usize {
-    if units < CPU_PARALLEL_MIN_UNITS { return 1; }
-    let available = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
-    available.min(CPU_PARALLEL_MAX_THREADS).min(units / CPU_PARALLEL_MIN_UNITS).max(1)
-}
-
 fn optimizer_threads(len: usize) -> usize {
     if len < OPTIMIZER_PARALLEL_THRESHOLD { return 1; }
     let available = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
@@ -1088,55 +1079,503 @@ mod gpu {
         ok
     }
 
-    pub fn cross_entropy_masked(logits: &[f32], targets: &[usize], dl: &mut [f32], mask: &[f32], weight: f32) -> f32 {
-    let t = targets.len();
-    if let Some(loss) = gpu::cross_entropy_masked(logits, targets, dl, mask, weight) { return loss; }
-    dl.fill(0.0);
-    let active: f32 = mask.iter().take(t).map(|&m| m.clamp(0.0, 1.0)).sum();
-    if active <= 0.0 { return 0.0; }
-
-    let compute_rows = |start: usize, logits_part: &[f32], targets_part: &[usize],
-                        mask_part: &[f32], dl_part: &mut [f32]| -> f32 {
-        let rows = targets_part.len();
-        let mut loss = 0.0f32;
+    pub fn cross_entropy_masked(logits: &[f32], targets: &[usize], dl: &mut [f32],
+        mask: &[f32], weight: f32) -> Option<f32> {
+        let rows = targets.len();
+        let vocab = super::VOCAB;
+        if rows == 0 || logits.len() < rows * vocab || dl.len() < rows * vocab || mask.len() < rows {
+            return None;
+        }
+        let mut target_i32 = Vec::with_capacity(rows);
+        let mut masks = Vec::with_capacity(rows);
         for i in 0..rows {
-            let m = mask_part[i].clamp(0.0, 1.0);
-            if m == 0.0 { continue; }
-            let lg = &logits_part[i * VOCAB..(i + 1) * VOCAB];
-            let d = &mut dl_part[i * VOCAB..(i + 1) * VOCAB];
-            let y = targets_part[i];
-            if y >= VOCAB { continue; }
-            let mx = lg.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-            let mut sum = 0.0f32;
-            for (dv, &v) in d.iter_mut().zip(lg) { *dv = (v - mx).exp(); sum += *dv; }
-            if !(sum > 0.0) || !sum.is_finite() { return f32::INFINITY; }
-            loss += m * (sum.ln() - (lg[y] - mx));
-            let scale = weight * m / (sum * active);
-            d.iter_mut().for_each(|v| *v *= scale);
-            d[y] -= weight * m / active;
+            let y = targets[i];
+            let m = mask[i].clamp(0.0, 1.0);
+            target_i32.push(if y < vocab { y as i32 } else { 0 });
+            masks.push(if y < vocab { m } else { 0.0 });
         }
-        let _ = start;
-        loss
-    };
-
-    let workers = cpu_parallel_workers(t);
-    if workers <= 1 {
-        return compute_rows(0, &logits[..t * VOCAB], targets, &mask[..t], &mut dl[..t * VOCAB]) / active;
+        let active: f32 = masks.iter().sum();
+        if active <= 0.0 {
+            dl[..rows*vocab].fill(0.0);
+            return Some(0.0);
+        }
+        let mut row_loss = vec![0.0f32; rows];
+        let ok = with_kernels(|k| unsafe {
+            (k.cross_entropy)(logits.as_ptr(), target_i32.as_ptr(), masks.as_ptr(),
+                dl.as_mut_ptr(), row_loss.as_mut_ptr(), rows as i32, vocab as i32,
+                active, weight) == 0
+        });
+        if !ok || row_loss.iter().any(|v| !v.is_finite()) { return None; }
+        let loss: f32 = row_loss.iter().sum();
+        if !loss.is_finite() { None } else { Some(loss / active) }
     }
-    let rows_per_worker = (t + workers - 1) / workers;
-    let total_loss = std::thread::scope(|scope| {
-        let mut handles = Vec::new();
-        for (chunk_index, dl_part) in dl[..t * VOCAB].chunks_mut(rows_per_worker * VOCAB).enumerate() {
-            let start = chunk_index * rows_per_worker;
-            let rows = dl_part.len() / VOCAB;
-            let logit_part = &logits[start * VOCAB..(start + rows) * VOCAB];
-            let targets_part = &targets[start..start + rows];
-            let mask_part = &mask[start..start + rows];
-            handles.push(scope.spawn(move || compute_rows(start, logit_part, targets_part, mask_part, dl_part)));
+
+    pub fn swiglu_forward(gate: &[f32], up: &[f32], act: &mut [f32], clamp: f32) -> bool {
+        let n = gate.len().min(up.len()).min(act.len());
+        with_kernels(|k| unsafe {
+            (k.swiglu_forward)(gate.as_ptr(), up.as_ptr(), act.as_mut_ptr(), n, clamp) == 0
+        })
+    }
+
+    pub fn swiglu_backward(dact: &[f32], gate: &[f32], up: &[f32],
+        dgate: &mut [f32], dup: &mut [f32], clamp: f32) -> bool {
+        let n = dact.len().min(gate.len()).min(up.len()).min(dgate.len()).min(dup.len());
+        with_kernels(|k| unsafe {
+            (k.swiglu_backward)(dact.as_ptr(), gate.as_ptr(), up.as_ptr(),
+                dgate.as_mut_ptr(), dup.as_mut_ptr(), n, clamp) == 0
+        })
+    }
+
+    pub fn local_attention_forward(q: &[f32], k: &[f32], v: &[f32], att: &mut [f32],
+        ao: &mut [f32], t: usize, scale: f32) -> bool {
+        if t == 0 || t > super::BLOCK { return false; }
+        with_kernels(|kernels| unsafe {
+            (kernels.local_attention_forward)(q.as_ptr(), k.as_ptr(), v.as_ptr(),
+                att.as_mut_ptr(), ao.as_mut_ptr(), t as i32, super::N_HEAD as i32,
+                super::N_KV as i32, super::HD as i32, super::BLOCK as i32,
+                super::WINDOW as i32, scale) == 0
+        })
+    }
+
+    pub fn local_attention_backward(q: &[f32], k: &[f32], v: &[f32], att: &[f32],
+        dout: &[f32], dq: &mut [f32], dk: &mut [f32], dv: &mut [f32],
+        t: usize, scale: f32) -> bool {
+        if t == 0 || t > super::BLOCK { return false; }
+        let mut dq_out = vec![0.0f32; dq.len()];
+        let mut dk_out = vec![0.0f32; dk.len()];
+        let mut dv_out = vec![0.0f32; dv.len()];
+        let ok = with_kernels(|kernels| unsafe {
+            (kernels.local_attention_backward)(q.as_ptr(), k.as_ptr(), v.as_ptr(),
+                att.as_ptr(), dout.as_ptr(), dq_out.as_mut_ptr(), dk_out.as_mut_ptr(), dv_out.as_mut_ptr(),
+                t as i32, super::N_HEAD as i32, super::N_KV as i32, super::HD as i32,
+                super::BLOCK as i32, super::WINDOW as i32, scale) == 0
+        });
+        if ok {
+            dq.copy_from_slice(&dq_out);
+            dk.copy_from_slice(&dk_out);
+            dv.copy_from_slice(&dv_out);
         }
-        handles.into_iter().map(|h| h.join().unwrap_or(f32::INFINITY)).sum::<f32>()
-    });
-    total_loss / active
+        ok
+    }
+
+    pub fn set_worker(index: usize) {
+        WORKER.with(|w| w.set(index));
+        if let Some(workers) = get() {
+            let idx = index % workers.len().max(1);
+            if let Some(g) = workers.get(idx) {
+                let g = g.lock().unwrap_or_else(|e| e.into_inner());
+                unsafe { let _ = (g.cuda_set_device)(0); }
+            }
+        }
+    }
+
+    pub fn name() -> Option<String> {
+        get().and_then(|workers| workers.first().map(|g| g.lock().unwrap_or_else(|e| e.into_inner()).name.clone()))
+    }
+
+    pub fn gemm_count() -> u64 {
+        GEMM_COUNT.load(Ordering::Relaxed)
+    }
+
+    pub fn gemm_seconds() -> f32 {
+        GEMM_NANOS.load(Ordering::Relaxed) as f64 as f32 / 1_000_000_000.0
+    }
+
+    /// Копирует весь checkpoint на устройство один раз после обновления Adam.
+    /// Далее матричные слои читают веса напрямую из VRAM, не пересылая их при каждом GEMM.
+    pub fn sync_weights(p: &[f32]) -> bool {
+        if p.len() != super::TOTAL { return false; }
+        let Some(workers) = get() else { return false };
+        let Some(lock) = workers.first() else { return false };
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let g = &mut *guard;
+        let ptr = p.as_ptr() as usize;
+        if g.weights_valid && g.host_weights_ptr == ptr && g.host_weights_len == p.len() {
+            return true;
+        }
+        let result = unsafe {
+            status((g.cuda_memcpy_async)(g.weights, p.as_ptr().cast(), p.len() * 4,
+                CUDA_MEMCPY_HOST_TO_DEVICE, g.stream), "cudaMemcpyAsync model weights")
+                .and_then(|_| status((g.cuda_stream_synchronize)(g.stream), "cudaStreamSynchronize weights"))
+        };
+        if let Err(e) = result {
+            mark_cuda_failure(&format!("загрузка весов на GPU: {}", e));
+            eprintln!("не удалось загрузить веса на GPU: {}", e);
+            g.weights_valid = false;
+            return false;
+        }
+        g.host_weights_ptr = ptr;
+        g.host_weights_len = p.len();
+        g.weights_valid = true;
+        true
+    }
+
+    /// Вызывается после изменения параметров оптимизатором.
+    pub fn invalidate_weights() {
+        if let Some(workers) = get() {
+            if let Some(lock) = workers.first() {
+                let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+                g.weights_valid = false;
+            }
+        }
+    }
+
+    /// Вычисляет матрицы на NVIDIA cuBLAS; входные матрицы передаются по мере необходимости.
+    /// Матрица весов, если она является срезом p, берётся непосредственно из VRAM.
+    pub fn mm(op: Op, a: &[f32], b: &[f32], out: &mut [f32], m: usize, n: usize, k: usize) -> bool {
+        let Some(out_len) = m.checked_mul(n) else { return false };
+        let (a_need, b_need) = match op {
+            Op::Abt => (m.checked_mul(k), n.checked_mul(k)),
+            Op::Ab  => (m.checked_mul(k), k.checked_mul(n)),
+            Op::Atb => (k.checked_mul(m), k.checked_mul(n)),
+        };
+        let (Some(a_need), Some(b_need)) = (a_need, b_need) else { return false };
+        let work = out_len.checked_mul(k).unwrap_or(usize::MAX);
+        if a_need > MAX || b_need > MAX || out_len > MAX || a.len() < a_need || b.len() < b_need || out.len() < out_len
+            || m == 0 || n == 0 || k == 0 || work < 250_000
+            || m > i32::MAX as usize || n > i32::MAX as usize || k > i32::MAX as usize {
+            return false;
+        }
+        let Some(workers) = get() else { return false };
+        let idx = WORKER.with(|w| w.get() % workers.len().max(1));
+        let Some(lock) = workers.get(idx) else { return false };
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let g = &mut *guard;
+        let alpha = 1.0f32;
+        let beta = 0.0f32;
+        let (ta, tb, bm, bn, bk, lda, bp, ldb, ldc) = match op {
+            // C^T = B * A^T; B and A are row-major in host memory.
+            Op::Abt => (CUBLAS_OP_T, CUBLAS_OP_N, n, m, k, k, g.a, k, n),
+            // C^T = B^T * A^T.
+            Op::Ab  => (CUBLAS_OP_N, CUBLAS_OP_N, n, m, k, n, g.a, k, n),
+            // C^T = B^T * A.
+            Op::Atb => (CUBLAS_OP_N, CUBLAS_OP_T, n, m, k, n, g.a, m, n),
+        };
+        // Если B — срез основного вектора параметров, используем копию модели в VRAM.
+        let b_start = b.as_ptr() as usize;
+        let b_bytes = b_need * 4;
+        let cached_b = if g.weights_valid && b_start >= g.host_weights_ptr {
+            let offset = b_start - g.host_weights_ptr;
+            if offset.checked_add(b_bytes).map_or(false, |end| end <= g.host_weights_len * 4) {
+                Some(unsafe { (g.weights as *mut u8).add(offset) as H })
+            } else { None }
+        } else { None };
+        let gemm_started = std::time::Instant::now();
+        let result = unsafe {
+            (|| -> Result<(), String> {
+                status((g.cuda_memcpy_async)(g.a, a.as_ptr().cast(), a_need * 4, CUDA_MEMCPY_HOST_TO_DEVICE, g.stream), "cudaMemcpyAsync A H2D")?;
+                if cached_b.is_none() {
+                    status((g.cuda_memcpy_async)(g.b, b.as_ptr().cast(), b_need * 4, CUDA_MEMCPY_HOST_TO_DEVICE, g.stream), "cudaMemcpyAsync B H2D")?;
+                }
+                let b_device = cached_b.unwrap_or(g.b);
+                let mut gemm_ok = false;
+                if g.tensor_cores_enabled {
+                    if let Some(gemm_ex) = g.cublas_gemm_ex {
+                        let code = (gemm_ex)(
+                            g.handle, ta, tb, bm as i32, bn as i32, bk as i32,
+                            &alpha, b_device.cast(), CUDA_R_32F, lda as i32,
+                            bp.cast(), CUDA_R_32F, ldb as i32,
+                            &beta, g.c.cast(), CUDA_R_32F, ldc as i32,
+                            CUBLAS_COMPUTE_32F_FAST_16F, CUBLAS_GEMM_DEFAULT,
+                        );
+                        if code == 0 {
+                            gemm_ok = true;
+                        } else {
+                            g.tensor_cores_enabled = false;
+                            eprintln!("cuBLAS Tensor Core GemmEx вернул код {}; переключаюсь на точный FP32 SGEMM", code);
+                        }
+                    } else {
+                        g.tensor_cores_enabled = false;
+                    }
+                }
+                if !gemm_ok {
+                    status((g.cublas_sgemm)(g.handle, ta, tb, bm as i32, bn as i32, bk as i32,
+                        &alpha, b_device.cast(), lda as i32, bp.cast(), ldb as i32, &beta, g.c.cast(), ldc as i32),
+                        "cublasSgemm fallback")?;
+                }
+                status((g.cuda_memcpy_async)(g.out.as_mut_ptr().cast(), g.c, out_len * 4, CUDA_MEMCPY_DEVICE_TO_HOST, g.stream), "cudaMemcpyAsync C D2H")?;
+                status((g.cuda_stream_synchronize)(g.stream), "cudaStreamSynchronize")?;
+                Ok(())
+            })()
+        };
+        if let Err(e) = result {
+            mark_cuda_failure(&format!("cuBLAS GEMM: {}", e));
+            eprintln!("\n{}; этот матричный блок досчитаю на CPU", e);
+            return false;
+        }
+        for (dst, &value) in out.iter_mut().zip(g.out[..out_len].iter()) { *dst += value; }
+        GEMM_COUNT.fetch_add(1, Ordering::Relaxed);
+        GEMM_NANOS.fetch_add(gemm_started.elapsed().as_nanos().min(u64::MAX as u128) as u64, Ordering::Relaxed);
+        true
+    }
+
+
+    /// Launch one cuBLAS GEMM using the row-major adapter shared by all operations.
+    unsafe fn launch_gemm(g: &mut Gpu, op: Op, a_device: H, b_device: H, output: H,
+        m: usize, n: usize, k: usize) -> Result<(), String> {
+        let alpha = 1.0f32;
+        let beta = 0.0f32;
+        let (ta, tb, bm, bn, bk, lda, ldb, ldc) = match op {
+            Op::Abt => (CUBLAS_OP_T, CUBLAS_OP_N, n, m, k, k, k, n),
+            Op::Ab  => (CUBLAS_OP_N, CUBLAS_OP_N, n, m, k, n, k, n),
+            Op::Atb => (CUBLAS_OP_N, CUBLAS_OP_T, n, m, k, n, m, n),
+        };
+        let mut gemm_ok = false;
+        if g.tensor_cores_enabled {
+            if let Some(gemm_ex) = g.cublas_gemm_ex {
+                let code = (gemm_ex)(
+                    g.handle, ta, tb, bm as i32, bn as i32, bk as i32,
+                    &alpha, b_device.cast(), CUDA_R_32F, lda as i32,
+                    a_device.cast(), CUDA_R_32F, ldb as i32,
+                    &beta, output.cast(), CUDA_R_32F, ldc as i32,
+                    CUBLAS_COMPUTE_32F_FAST_16F, CUBLAS_GEMM_DEFAULT,
+                );
+                if code == 0 {
+                    gemm_ok = true;
+                } else {
+                    g.tensor_cores_enabled = false;
+                    eprintln!("cuBLAS Tensor Core GemmEx вернул код {}; переключаюсь на точный FP32 SGEMM", code);
+                }
+            } else {
+                g.tensor_cores_enabled = false;
+            }
+        }
+        if !gemm_ok {
+            status((g.cublas_sgemm)(g.handle, ta, tb, bm as i32, bn as i32, bk as i32,
+                &alpha, b_device.cast(), lda as i32, a_device.cast(), ldb as i32,
+                &beta, output.cast(), ldc as i32), "cublasSgemm fallback")?;
+        }
+        Ok(())
+    }
+
+    /// Run dW = dY^T X and dX = dY W with one upload of dY and one stream sync.
+    /// Both outputs are staged separately so failure never partially mutates gradients.
+    pub fn linear_back(w: &[f32], gw: &mut [f32], x: &[f32], dy: &[f32],
+        dx: &mut [f32], inp: usize, out: usize) -> bool {
+        if inp == 0 || out == 0 || x.len() % inp != 0 { return false; }
+        let t = x.len() / inp;
+        let (Some(x_need), Some(dy_need), Some(w_need), Some(dx_need)) =
+            (t.checked_mul(inp), t.checked_mul(out), out.checked_mul(inp), t.checked_mul(inp))
+            else { return false; };
+        let work = w_need.checked_mul(t).unwrap_or(usize::MAX);
+        if t == 0 || x_need > MAX || dy_need > MAX || w_need > MAX || dx_need > MAX
+            || x.len() < x_need || dy.len() < dy_need || w.len() < w_need
+            || gw.len() < w_need || dx.len() < dx_need || work < 250_000
+            || t > i32::MAX as usize || inp > i32::MAX as usize || out > i32::MAX as usize {
+            return false;
+        }
+        let Some(workers) = get() else { return false; };
+        let Some(lock) = workers.first() else { return false; };
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let g = &mut *guard;
+
+        // W must be a slice of the model vector already cached on the device.
+        let w_start = w.as_ptr() as usize;
+        let w_bytes = w_need * 4;
+        let cached_w = if g.weights_valid && w_start >= g.host_weights_ptr {
+            let offset = w_start - g.host_weights_ptr;
+            if offset.checked_add(w_bytes).map_or(false, |end| end <= g.host_weights_len * 4) {
+                Some(unsafe { (g.weights as *mut u8).add(offset) as H })
+            } else { None }
+        } else { None };
+        let Some(cached_w) = cached_w else {
+            mark_cuda_failure("linear backward не нашёл актуальную копию весов в VRAM");
+            return false;
+        };
+
+        let gemm_started = std::time::Instant::now();
+        let result = unsafe {
+            (|| -> Result<(), String> {
+                status((g.cuda_memcpy_async)(g.a, dy.as_ptr().cast(), dy_need * 4,
+                    CUDA_MEMCPY_HOST_TO_DEVICE, g.stream), "cudaMemcpyAsync dY H2D")?;
+                status((g.cuda_memcpy_async)(g.b, x.as_ptr().cast(), x_need * 4,
+                    CUDA_MEMCPY_HOST_TO_DEVICE, g.stream), "cudaMemcpyAsync X H2D")?;
+
+                // dW = dY^T X. Copy C to a host staging vector before C is reused.
+                let first_output = g.c;
+                let x_device = g.b;
+                let a_device = g.a;
+                launch_gemm(g, Op::Atb, a_device, x_device, first_output, out, inp, t)?;
+                status((g.cuda_memcpy_async)(g.out2.as_mut_ptr().cast(), first_output,
+                    w_need * 4, CUDA_MEMCPY_DEVICE_TO_HOST, g.stream), "cudaMemcpyAsync dW D2H")?;
+
+                // dX = dY W. The weight matrix comes from the persistent model buffer.
+                let second_output = g.c;
+                launch_gemm(g, Op::Ab, a_device, cached_w, second_output, t, inp, out)?;
+                status((g.cuda_memcpy_async)(g.out.as_mut_ptr().cast(), second_output,
+                    dx_need * 4, CUDA_MEMCPY_DEVICE_TO_HOST, g.stream), "cudaMemcpyAsync dX D2H")?;
+                status((g.cuda_stream_synchronize)(g.stream), "cudaStreamSynchronize linear backward pair")?;
+                Ok(())
+            })()
+        };
+        if let Err(e) = result {
+            unsafe { let _ = (g.cuda_stream_synchronize)(g.stream); }
+            mark_cuda_failure(&format!("cuBLAS linear backward: {}", e));
+            eprintln!("\\n{}; этот линейный backward-блок досчитаю на CPU", e);
+            return false;
+        }
+        for (dst, &value) in gw.iter_mut().zip(g.out2[..w_need].iter()) { *dst += value; }
+        for (dst, &value) in dx.iter_mut().zip(g.out[..dx_need].iter()) { *dst += value; }
+        GEMM_COUNT.fetch_add(2, Ordering::Relaxed);
+        GEMM_NANOS.fetch_add(gemm_started.elapsed().as_nanos().min(u64::MAX as u128) as u64, Ordering::Relaxed);
+        true
+    }
+
+    /// Global GQA forward pipeline: QK^T -> causal softmax -> P*V.
+    /// Intermediates stay in VRAM; only probabilities (for backward) and the result are downloaded.
+    pub fn global_attention_forward(q: &[f32], k: &[f32], v: &[f32],
+        probabilities: &mut [f32], result: &mut [f32], rows: usize, t: usize, scale: f32) -> bool {
+        let (Some(qn), Some(kn), Some(pn), Some(on)) =
+            (rows.checked_mul(super::HD), t.checked_mul(super::HD), rows.checked_mul(t), rows.checked_mul(super::HD))
+            else { return false; };
+        let work = rows.checked_mul(t).and_then(|x| x.checked_mul(super::HD)).unwrap_or(usize::MAX);
+        if rows == 0 || t == 0 || rows % t != 0 || q.len() < qn || k.len() < kn || v.len() < kn
+            || probabilities.len() < pn || result.len() < on || pn > MAX_ATTN || qn > MAX || kn > MAX
+            || on > MAX || rows > i32::MAX as usize || t > i32::MAX as usize || work < 250_000 {
+            return false;
+        }
+        let Some(workers) = get() else { return false; };
+        let Some(lock) = workers.first() else { return false; };
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let g = &mut *guard;
+        let Some(kernels) = g.kernels else {
+            mark_cuda_failure("global attention не получил native CUDA kernels");
+            return false;
+        };
+        let started = std::time::Instant::now();
+        let result_status = unsafe {
+            (|| -> Result<(), String> {
+                let (a_device, b_device, c_device) = (g.a, g.b, g.c);
+                status((g.cuda_memcpy_async)(a_device, q.as_ptr().cast(), qn * 4,
+                    CUDA_MEMCPY_HOST_TO_DEVICE, g.stream), "attention Q H2D")?;
+                status((g.cuda_memcpy_async)(b_device, k.as_ptr().cast(), kn * 4,
+                    CUDA_MEMCPY_HOST_TO_DEVICE, g.stream), "attention K H2D")?;
+                launch_gemm(g, Op::Abt, a_device, b_device, c_device, rows, t, super::HD)?;
+                let kernel_started = std::time::Instant::now();
+                status((kernels.causal_softmax_device)(g.c.cast(), rows as i32, t as i32, scale, g.stream),
+                    "device causal softmax")?;
+                KERNEL_NANOS.fetch_add(kernel_started.elapsed().as_nanos().min(u64::MAX as u128) as u64, Ordering::Relaxed);
+
+                // Q has been consumed by QK. Reuse its allocation for PV output.
+                status((g.cuda_memcpy_async)(b_device, v.as_ptr().cast(), kn * 4,
+                    CUDA_MEMCPY_HOST_TO_DEVICE, g.stream), "attention V H2D")?;
+                launch_gemm(g, Op::Ab, c_device, b_device, a_device, rows, super::HD, t)?;
+                status((g.cuda_memcpy_async)(g.out2.as_mut_ptr().cast(), c_device.cast(), pn * 4,
+                    CUDA_MEMCPY_DEVICE_TO_HOST, g.stream), "attention probabilities D2H")?;
+                status((g.cuda_memcpy_async)(g.out.as_mut_ptr().cast(), a_device.cast(), on * 4,
+                    CUDA_MEMCPY_DEVICE_TO_HOST, g.stream), "attention output D2H")?;
+                status((g.cuda_stream_synchronize)(g.stream), "attention forward stream synchronize")?;
+                Ok(())
+            })()
+        };
+        if let Err(e) = result_status {
+            unsafe { let _ = (g.cuda_stream_synchronize)(g.stream); }
+            mark_cuda_failure(&format!("global attention forward pipeline: {}", e));
+            eprintln!("CUDA global attention forward: {}", e);
+            return false;
+        }
+        probabilities[..pn].copy_from_slice(&g.out2[..pn]);
+        result[..on].copy_from_slice(&g.out[..on]);
+        GEMM_COUNT.fetch_add(2, Ordering::Relaxed);
+        GEMM_NANOS.fetch_add(started.elapsed().as_nanos().min(u64::MAX as u128) as u64, Ordering::Relaxed);
+        true
+    }
+
+    /// Global GQA backward pipeline: dV, dScore, softmax backward, dQ and dK.
+    /// dQ/dK/dV leave the GPU only after all matrix products are complete.
+    pub fn global_attention_backward(q: &[f32], k: &[f32], v: &[f32], probabilities: &[f32],
+        dout: &[f32], dq: &mut [f32], dk: &mut [f32], dv: &mut [f32], rows: usize, t: usize, scale: f32) -> bool {
+        let (Some(hidden), Some(head), Some(matrix)) =
+            (rows.checked_mul(super::HD), t.checked_mul(super::HD), rows.checked_mul(t))
+            else { return false; };
+        let work = rows.checked_mul(t).and_then(|x| x.checked_mul(super::HD)).unwrap_or(usize::MAX);
+        if rows == 0 || t == 0 || rows % t != 0 || q.len() < hidden || dout.len() < hidden
+            || k.len() < head || v.len() < head || probabilities.len() < matrix
+            || dq.len() < hidden || dk.len() < head || dv.len() < head
+            || matrix > MAX_ATTN || hidden > MAX || head > MAX || head.saturating_mul(2) > MAX
+            || rows > i32::MAX as usize || t > i32::MAX as usize || work < 250_000 {
+            return false;
+        }
+        let Some(workers) = get() else { return false; };
+        let Some(lock) = workers.first() else { return false; };
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let g = &mut *guard;
+        let Some(kernels) = g.kernels else {
+            mark_cuda_failure("global attention backward не получил native CUDA kernels");
+            return false;
+        };
+        let started = std::time::Instant::now();
+        let result_status = unsafe {
+            (|| -> Result<(), String> {
+                let (a_device, b_device, c_device, prob_device, score_device) =
+                    (g.a, g.b, g.c, g.attn_probs, g.attn_scores);
+                status((g.cuda_memcpy_async)(prob_device, probabilities.as_ptr().cast(), matrix * 4,
+                    CUDA_MEMCPY_HOST_TO_DEVICE, g.stream), "attention probabilities H2D")?;
+                status((g.cuda_memcpy_async)(a_device, dout.as_ptr().cast(), hidden * 4,
+                    CUDA_MEMCPY_HOST_TO_DEVICE, g.stream), "attention dO H2D")?;
+                status((g.cuda_memcpy_async)(b_device, v.as_ptr().cast(), head * 4,
+                    CUDA_MEMCPY_HOST_TO_DEVICE, g.stream), "attention V H2D")?;
+
+                // dV = P^T dO.
+                launch_gemm(g, Op::Atb, prob_device, a_device, c_device, t, super::HD, rows)?;
+                status((g.cuda_memcpy_async)(g.out2.as_mut_ptr().cast(), c_device.cast(), head * 4,
+                    CUDA_MEMCPY_DEVICE_TO_HOST, g.stream), "attention dV D2H")?;
+
+                // dScore = dO V^T, then ds = softmax_backward(P, dScore).
+                launch_gemm(g, Op::Abt, a_device, b_device, score_device, rows, t, super::HD)?;
+                let kernel_started = std::time::Instant::now();
+                status((kernels.attention_softmax_backward_device)(prob_device.cast(), score_device.cast(),
+                    score_device.cast(), rows as i32, t as i32, scale, g.stream),
+                    "device attention softmax backward")?;
+                KERNEL_NANOS.fetch_add(kernel_started.elapsed().as_nanos().min(u64::MAX as u128) as u64, Ordering::Relaxed);
+
+                // dQ = ds K. V is no longer needed, so reuse B for K.
+                status((g.cuda_memcpy_async)(b_device, k.as_ptr().cast(), head * 4,
+                    CUDA_MEMCPY_HOST_TO_DEVICE, g.stream), "attention K H2D")?;
+                launch_gemm(g, Op::Ab, score_device, b_device, c_device, rows, super::HD, t)?;
+                status((g.cuda_memcpy_async)(g.out.as_mut_ptr().cast(), c_device.cast(), hidden * 4,
+                    CUDA_MEMCPY_DEVICE_TO_HOST, g.stream), "attention dQ D2H")?;
+
+                // dK = ds^T Q. dQ has already been queued for download; reuse C.
+                status((g.cuda_memcpy_async)(b_device, q.as_ptr().cast(), hidden * 4,
+                    CUDA_MEMCPY_HOST_TO_DEVICE, g.stream), "attention Q H2D")?;
+                launch_gemm(g, Op::Atb, score_device, b_device, c_device, t, super::HD, rows)?;
+                status((g.cuda_memcpy_async)(g.out2.as_mut_ptr().add(head).cast(), c_device.cast(), head * 4,
+                    CUDA_MEMCPY_DEVICE_TO_HOST, g.stream), "attention dK D2H")?;
+                status((g.cuda_stream_synchronize)(g.stream), "attention backward stream synchronize")?;
+                Ok(())
+            })()
+        };
+        if let Err(e) = result_status {
+            unsafe { let _ = (g.cuda_stream_synchronize)(g.stream); }
+            mark_cuda_failure(&format!("global attention backward pipeline: {}", e));
+            eprintln!("CUDA global attention backward: {}", e);
+            return false;
+        }
+        dq[..hidden].copy_from_slice(&g.out[..hidden]);
+        dv[..head].copy_from_slice(&g.out2[..head]);
+        dk[..head].copy_from_slice(&g.out2[head..head * 2]);
+        GEMM_COUNT.fetch_add(3, Ordering::Relaxed);
+        GEMM_NANOS.fetch_add(started.elapsed().as_nanos().min(u64::MAX as u128) as u64, Ordering::Relaxed);
+        true
+    }
+
+    impl Drop for Gpu {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = (self.cublas_destroy)(self.handle);
+                let _ = (self.cuda_stream_destroy)(self.stream);
+                let _ = (self.cuda_free)(self.a);
+                let _ = (self.cuda_free)(self.b);
+                let _ = (self.cuda_free)(self.c);
+                let _ = (self.cuda_free)(self.attn_probs);
+                let _ = (self.cuda_free)(self.attn_scores);
+                let _ = (self.cuda_free)(self.weights);
+                if !self._kernel_module.is_null() { free_library(self._kernel_module); }
+                // CUDA runtime/cuBLAS modules live for process lifetime.
+            }
+        }
+    }
 }
 
 /// y = x W^T; x: t x inp, w: out x inp, y: t x out
@@ -1232,30 +1671,12 @@ fn rope(x: &mut [f32], table: &[(f32, f32)], sign: f32) {
 /// Поворачивает все головы во всех позициях (строка = heads * HD)
 fn rope_all(x: &mut [f32], table: &[(f32, f32)], heads: usize, sign: f32) {
     if gpu::rope(x, table, heads, HD, sign) { return; }
-    let row_width = heads * HD;
-    if row_width == 0 || x.len() % row_width != 0 { return; }
-    let rows = x.len() / row_width;
-    let workers = cpu_parallel_workers(rows);
-    if workers <= 1 {
-        for (pos, row) in x.chunks_exact_mut(row_width).enumerate() {
-            let tb = &table[pos * HD / 2..(pos + 1) * HD / 2];
-            for head in row.chunks_exact_mut(HD) { rope(head, tb, sign); }
+    for (pos, row) in x.chunks_exact_mut(heads * HD).enumerate() {
+        let tb = &table[pos * HD / 2..(pos + 1) * HD / 2];
+        for head in row.chunks_exact_mut(HD) {
+            rope(head, tb, sign);
         }
-        return;
     }
-    let rows_per_worker = (rows + workers - 1) / workers;
-    std::thread::scope(|scope| {
-        for (chunk_index, part) in x.chunks_mut(rows_per_worker * row_width).enumerate() {
-            let first_row = chunk_index * rows_per_worker;
-            scope.spawn(move || {
-                for (offset, row) in part.chunks_exact_mut(row_width).enumerate() {
-                    let pos = first_row + offset;
-                    let table_row = &table[pos * HD / 2..(pos + 1) * HD / 2];
-                    for head in row.chunks_exact_mut(HD) { rope(head, table_row, sign); }
-                }
-            });
-        }
-    });
 }
 
 /// Первая позиция, которую видит токен i в слое l.
