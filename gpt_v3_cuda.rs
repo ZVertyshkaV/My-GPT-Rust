@@ -1589,63 +1589,193 @@ mod gpu {
 
 /// y = x W^T; x: t x inp, w: out x inp, y: t x out
 fn linear(w: &[f32], x: &[f32], y: &mut [f32], inp: usize, out: usize) {
+    if inp == 0 || out == 0 { return; }
     y.fill(0.0);
-    if gpu::mm(gpu::Op::Abt, x, w, y, x.len() / inp, out, inp) {
+    let t = x.len() / inp;
+    if gpu::mm(gpu::Op::Abt, x, w, y, t, out, inp) { return; }
+    if t == 0 || x.len() < t * inp || y.len() < t * out || w.len() < out * inp { return; }
+
+    let work = t.saturating_mul(out).saturating_mul(inp);
+    let workers = cpu_parallel_workers(work, t);
+    if workers <= 1 {
+        for (xr, yr) in x[..t * inp].chunks_exact(inp).zip(y[..t * out].chunks_exact_mut(out)) {
+            for j in 0..out {
+                yr[j] = dot(&w[j * inp..(j + 1) * inp], xr);
+            }
+        }
         return;
     }
-    for (xr, yr) in x.chunks_exact(inp).zip(y.chunks_exact_mut(out)) {
-        for j in 0..out {
-            yr[j] = dot(&w[j * inp..(j + 1) * inp], xr);
+    let rows_per_worker = (t + workers - 1) / workers;
+    std::thread::scope(|scope| {
+        for (x_part, y_part) in x[..t * inp].chunks(rows_per_worker * inp)
+            .zip(y[..t * out].chunks_mut(rows_per_worker * out)) {
+            scope.spawn(move || {
+                for (xr, yr) in x_part.chunks_exact(inp).zip(y_part.chunks_exact_mut(out)) {
+                    for j in 0..out {
+                        yr[j] = dot(&w[j * inp..(j + 1) * inp], xr);
+                    }
+                }
+            });
         }
-    }
+    });
 }
-
 // === BACKWARD: линейный слой ===
 /// gw += dy^T x; dx += dy W
 fn linear_back(w: &[f32], gw: &mut [f32], x: &[f32], dy: &[f32], dx: &mut [f32], inp: usize, out: usize) {
-    if gpu::linear_back(w, gw, x, dy, dx, inp, out) {
+    if inp == 0 || out == 0 || x.len() % inp != 0 { return; }
+    let t = x.len() / inp;
+    if gpu::linear_back(w, gw, x, dy, dx, inp, out) { return; }
+    if t == 0 || x.len() < t * inp || dy.len() < t * out
+        || gw.len() < out * inp || dx.len() < t * inp || w.len() < out * inp {
         return;
     }
-    let t = x.len() / inp;
-    for ((xr, dyr), dxr) in x.chunks_exact(inp).zip(dy.chunks_exact(out)).zip(dx.chunks_exact_mut(inp)) {
-        for j in 0..out {
-            let g = dyr[j];
-            axpy(g, xr, &mut gw[j * inp..(j + 1) * inp]);
-            axpy(g, &w[j * inp..(j + 1) * inp], dxr);
-        }
-    }
-}
 
+    let work = t.saturating_mul(out).saturating_mul(inp);
+    let workers = cpu_parallel_workers(work, t.max(out));
+    if workers <= 1 {
+        for ((xr, dyr), dxr) in x[..t * inp].chunks_exact(inp)
+            .zip(dy[..t * out].chunks_exact(out)).zip(dx[..t * inp].chunks_exact_mut(inp)) {
+            for j in 0..out {
+                let g = dyr[j];
+                axpy(g, xr, &mut gw[j * inp..(j + 1) * inp]);
+                axpy(g, &w[j * inp..(j + 1) * inp], dxr);
+            }
+        }
+        return;
+    }
+
+    let out_rows_per_worker = (out + workers - 1) / workers;
+    let token_rows_per_worker = (t + workers - 1) / workers;
+    std::thread::scope(|scope| {
+        // dW: each thread owns a disjoint range of output-neuron rows.
+        for (chunk_index, gw_part) in gw[..out * inp].chunks_mut(out_rows_per_worker * inp).enumerate() {
+            let first_output = chunk_index * out_rows_per_worker;
+            scope.spawn(move || {
+                for (local_output, gw_row) in gw_part.chunks_exact_mut(inp).enumerate() {
+                    let j = first_output + local_output;
+                    for (xr, dyr) in x[..t * inp].chunks_exact(inp).zip(dy[..t * out].chunks_exact(out)) {
+                        axpy(dyr[j], xr, gw_row);
+                    }
+                }
+            });
+        }
+
+        // dX: each thread owns disjoint token rows; reads of W and dY are shared.
+        for (chunk_index, dx_part) in dx[..t * inp].chunks_mut(token_rows_per_worker * inp).enumerate() {
+            let first_token = chunk_index * token_rows_per_worker;
+            let x_part = &x[first_token * inp..first_token * inp + dx_part.len()];
+            let dy_part = &dy[first_token * out..first_token * out + (dx_part.len() / inp) * out];
+            scope.spawn(move || {
+                for ((xr, dyr), dxr) in x_part.chunks_exact(inp)
+                    .zip(dy_part.chunks_exact(out)).zip(dx_part.chunks_exact_mut(inp)) {
+                    for j in 0..out {
+                        axpy(dyr[j], &w[j * inp..(j + 1) * inp], dxr);
+                    }
+                    let _ = xr; // dX does not depend on X; paired only to keep the row partition explicit.
+                }
+            });
+        }
+    });
+}
 /// RMSNorm по строкам длины gamma.len(): hat = x / rms(x), y = hat * gamma
 fn rmsnorm(gamma: &[f32], x: &[f32], hat: &mut [f32], rstd: &mut [f32], y: &mut [f32]) {
     let dim = gamma.len();
+    if dim == 0 || x.len() % dim != 0 { return; }
     if gpu::rmsnorm(gamma, x, hat, rstd, y) { return; }
-    for (t, xr) in x.chunks_exact(dim).enumerate() {
-        rstd[t] = 1.0 / (dot(xr, xr) / dim as f32 + NORM_EPS).sqrt();
-        for d in 0..dim {
-            let i = t * dim + d;
-            hat[i] = xr[d] * rstd[t];
-            y[i] = hat[i] * gamma[d];
+    let rows = x.len() / dim;
+    if hat.len() < x.len() || y.len() < x.len() || rstd.len() < rows { return; }
+    let workers = cpu_parallel_workers(rows.saturating_mul(dim), rows);
+    if workers <= 1 {
+        for (row, xr) in x.chunks_exact(dim).enumerate() {
+            rstd[row] = 1.0 / (dot(xr, xr) / dim as f32 + NORM_EPS).sqrt();
+            for d in 0..dim {
+                let i = row * dim + d;
+                hat[i] = xr[d] * rstd[row];
+                y[i] = hat[i] * gamma[d];
+            }
         }
+        return;
     }
+    let rows_per_worker = (rows + workers - 1) / workers;
+    std::thread::scope(|scope| {
+        for (row_start, ((x_part, hat_part), (rstd_part, y_part))) in
+            x[..rows * dim].chunks(rows_per_worker * dim)
+                .zip(hat[..rows * dim].chunks_mut(rows_per_worker * dim)
+                    .zip(rstd[..rows].chunks_mut(rows_per_worker))
+                    .zip(y[..rows * dim].chunks_mut(rows_per_worker * dim)))
+                .enumerate() {
+            let _ = row_start;
+            scope.spawn(move || {
+                for (local_row, (xr, (hr, yr))) in x_part.chunks_exact(dim)
+                    .zip(hat_part.chunks_exact_mut(dim).zip(y_part.chunks_exact_mut(dim))).enumerate() {
+                    let inv = 1.0 / (dot(xr, xr) / dim as f32 + NORM_EPS).sqrt();
+                    rstd_part[local_row] = inv;
+                    for d in 0..dim {
+                        hr[d] = xr[d] * inv;
+                        yr[d] = hr[d] * gamma[d];
+                    }
+                }
+            });
+        }
+    });
 }
-
 /// dx += rstd * (dh - hat * mean(dh * hat)), dh = dy * gamma
 fn rmsnorm_back(gamma: &[f32], grad: &mut [f32], hat: &[f32], rstd: &[f32], dy: &[f32], dx: &mut [f32]) {
     let dim = gamma.len();
+    if dim == 0 || dy.len() % dim != 0 { return; }
     if gpu::rmsnorm_back(gamma, grad, hat, rstd, dy, dx) { return; }
-    let mut buf = [0.0f32; D];
-    for (t, (dyr, hr)) in dy.chunks_exact(dim).zip(hat.chunks_exact(dim)).enumerate() {
-        let dh = &mut buf[..dim];
-        for d in 0..dim {
-            grad[d] += dyr[d] * hr[d];
-            dh[d] = dyr[d] * gamma[d];
+    let rows = dy.len() / dim;
+    if grad.len() < dim || hat.len() < dy.len() || rstd.len() < rows || dx.len() < dy.len() { return; }
+    let workers = cpu_parallel_workers(rows.saturating_mul(dim), rows);
+    if workers <= 1 {
+        let mut buf = [0.0f32; D];
+        for (row, (dyr, hr)) in dy.chunks_exact(dim).zip(hat.chunks_exact(dim)).enumerate() {
+            let dh = &mut buf[..dim];
+            for d in 0..dim {
+                grad[d] += dyr[d] * hr[d];
+                dh[d] = dyr[d] * gamma[d];
+            }
+            let mean = dot(dh, hr) / dim as f32;
+            for d in 0..dim {
+                dx[row * dim + d] += rstd[row] * (dh[d] - hr[d] * mean);
+            }
         }
-        let m = dot(dh, hr) / dim as f32;
-        for d in 0..dim {
-            dx[t * dim + d] += rstd[t] * (dh[d] - hr[d] * m);
-        }
+        return;
     }
+
+    let rows_per_worker = (rows + workers - 1) / workers;
+    let partials = std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for (chunk_index, dx_part) in dx[..rows * dim].chunks_mut(rows_per_worker * dim).enumerate() {
+            let first_row = chunk_index * rows_per_worker;
+            let row_count = dx_part.len() / dim;
+            let dy_part = &dy[first_row * dim..(first_row + row_count) * dim];
+            let hat_part = &hat[first_row * dim..(first_row + row_count) * dim];
+            let rstd_part = &rstd[first_row..first_row + row_count];
+            handles.push(scope.spawn(move || {
+                let mut local_grad = vec![0.0f32; dim];
+                let mut buf = [0.0f32; D];
+                for (row, ((dyr, hr), dxr)) in dy_part.chunks_exact(dim)
+                    .zip(hat_part.chunks_exact(dim)).zip(dx_part.chunks_exact_mut(dim)).enumerate() {
+                    let dh = &mut buf[..dim];
+                    for d in 0..dim {
+                        local_grad[d] += dyr[d] * hr[d];
+                        dh[d] = dyr[d] * gamma[d];
+                    }
+                    let mean = dot(dh, hr) / dim as f32;
+                    for d in 0..dim {
+                        dxr[d] += rstd_part[row] * (dh[d] - hr[d] * mean);
+                    }
+                }
+                local_grad
+            }));
+        }
+        handles.into_iter().map(|h| h.join().unwrap_or_else(|_| vec![f32::NAN; dim])).collect::<Vec<_>>()
+    });
+    for local_grad in partials {
+        axpy(1.0, &local_grad, &mut grad[..dim]);
+    }
+}
 }
 
 /// Стандартный RoPE base остаётся неизменным при расширении контекста:
