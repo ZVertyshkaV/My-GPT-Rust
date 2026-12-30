@@ -5201,6 +5201,87 @@ fn cuda_kernel_self_test() -> Result<(), String> {
     cuda_check_close("fused linear dW", &gw_lin, &ref_gw_lin, 2e-3)?;
     cuda_check_close("fused linear dX", &dx_lin, &ref_dx_lin, 2e-3)?;
 
+    // Fused FFN forward keeps RMSNorm -> gate/up -> SwiGLU -> down in VRAM.
+    // Compare every cache needed by backward and the final output to a CPU reference.
+    let ffn_rows = 4usize;
+    let ffn_layout = layout(0);
+    for d in 0..D {
+        model_weights[ffn_layout.norm2 + d] = 0.85 + d as f32 * 0.0002;
+    }
+    for i in 0..(2 * F * D) {
+        model_weights[ffn_layout.gate + i] = ((i * 13 % 97) as f32 - 48.0) * 0.000018;
+    }
+    for i in 0..(D * F) {
+        model_weights[ffn_layout.down + i] = ((i * 17 % 89) as f32 - 44.0) * 0.000014;
+    }
+    gpu::invalidate_weights();
+    if !gpu::sync_weights(&model_weights) {
+        return Err("не удалось обновить синтетические FFN веса в VRAM".to_string());
+    }
+    let ffn_x: Vec<f32> = (0..ffn_rows * D)
+        .map(|i| ((i * 7 % 113) as f32 * 0.017).sin() * 0.7)
+        .collect();
+    let mut ffn_hat = zeros(ffn_rows * D);
+    let mut ffn_rstd = zeros(ffn_rows);
+    let mut ffn_norm = zeros(ffn_rows * D);
+    let mut ffn_gate = zeros(ffn_rows * F);
+    let mut ffn_up = zeros(ffn_rows * F);
+    let mut ffn_act = zeros(ffn_rows * F);
+    let mut ffn_output = zeros(ffn_rows * D);
+    if !gpu::ffn_forward(
+        &model_weights[ffn_layout.norm2..ffn_layout.norm2 + D],
+        &ffn_x,
+        &model_weights[ffn_layout.gate..ffn_layout.gate + 2 * F * D],
+        &model_weights[ffn_layout.down..ffn_layout.down + D * F],
+        &mut ffn_hat, &mut ffn_rstd, &mut ffn_norm,
+        &mut ffn_gate, &mut ffn_up, &mut ffn_act, &mut ffn_output,
+        ffn_rows, CLAMP) {
+        return Err("fused FFN device pipeline не запустился".to_string());
+    }
+
+    let ffn_gamma = &model_weights[ffn_layout.norm2..ffn_layout.norm2 + D];
+    let ffn_gate_w = &model_weights[ffn_layout.gate..ffn_layout.gate + 2 * F * D];
+    let ffn_down_w = &model_weights[ffn_layout.down..ffn_layout.down + D * F];
+    let mut ref_hat = zeros(ffn_rows * D);
+    let mut ref_rstd = zeros(ffn_rows);
+    let mut ref_norm = zeros(ffn_rows * D);
+    let mut ref_gate = zeros(ffn_rows * F);
+    let mut ref_up = zeros(ffn_rows * F);
+    let mut ref_act = zeros(ffn_rows * F);
+    let mut ref_output = zeros(ffn_rows * D);
+    for row in 0..ffn_rows {
+        let base = row * D;
+        let xr = &ffn_x[base..base + D];
+        let inv = 1.0 / (dot(xr, xr) / D as f32 + NORM_EPS).sqrt();
+        ref_rstd[row] = inv;
+        for d in 0..D {
+            ref_hat[base + d] = xr[d] * inv;
+            ref_norm[base + d] = ref_hat[base + d] * ffn_gamma[d];
+        }
+        let norm_row = &ref_norm[base..base + D];
+        let gate_base = row * F;
+        for j in 0..F {
+            ref_gate[gate_base + j] = dot(
+                &ffn_gate_w[j * D..(j + 1) * D], norm_row);
+            ref_up[gate_base + j] = dot(
+                &ffn_gate_w[(F + j) * D..(F + j + 1) * D], norm_row);
+            let g = ref_gate[gate_base + j].clamp(-CLAMP, CLAMP);
+            ref_act[gate_base + j] = g * sigmoid(g) * ref_up[gate_base + j].clamp(-CLAMP, CLAMP);
+        }
+        for d in 0..D {
+            ref_output[base + d] = dot(
+                &ffn_down_w[d * F..(d + 1) * F],
+                &ref_act[gate_base..gate_base + F]);
+        }
+    }
+    cuda_check_close("fused FFN RMSNorm hat", &ffn_hat, &ref_hat, 2e-4)?;
+    cuda_check_close("fused FFN RMSNorm rstd", &ffn_rstd, &ref_rstd, 2e-5)?;
+    cuda_check_close("fused FFN normalized input", &ffn_norm, &ref_norm, 2e-4)?;
+    cuda_check_close("fused FFN gate", &ffn_gate, &ref_gate, 2e-3)?;
+    cuda_check_close("fused FFN up", &ffn_up, &ref_up, 2e-3)?;
+    cuda_check_close("fused FFN SwiGLU activation", &ffn_act, &ref_act, 2e-3)?;
+    cuda_check_close("fused FFN down projection", &ffn_output, &ref_output, 3e-3)?;
+
     // RoPE, including the interleaved cosine/sine table ABI.
     let (rope_tokens, rope_heads) = (7usize, 3usize);
     let rope_tab = rope_table(rope_tokens);
