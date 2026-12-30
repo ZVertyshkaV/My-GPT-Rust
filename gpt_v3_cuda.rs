@@ -5697,14 +5697,18 @@ fn main() {
                 std::process::exit(2);
             }
         };
-        let backup = match backup_sft_base() {
-            Ok(path) => path,
-            Err(e) => {
-                eprintln!("COLAB_SFT_FAILED: не удалось сохранить исходные веса: {}", e);
-                std::process::exit(2);
-            }
-        };
-        println!("SFT_BASE_BACKUP: {}", backup);
+        if args.iter().any(|a| a == "--sft-resume") {
+            println!("SFT_RESUME: продолжаю текущую SFT-сессию; исходная резервная копия не дублируется.");
+        } else {
+            let backup = match backup_sft_base() {
+                Ok(path) => path,
+                Err(e) => {
+                    eprintln!("COLAB_SFT_FAILED: не удалось сохранить исходные веса: {}", e);
+                    std::process::exit(2);
+                }
+            };
+            println!("SFT_BASE_BACKUP: {}", backup);
+        }
         let saved = model.train(&data, steps);
         if !saved || gpu::execution_failed() {
             eprintln!("COLAB_SFT_FAILED: ошибка обучения/сохранения; global step {}.", model.t);
