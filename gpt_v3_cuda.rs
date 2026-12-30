@@ -1,6 +1,7 @@
-//! GPT на чистом Rust (std-only)
-//! Архитектура: 6 слоёв x 2 прохода: [окно, окно, глобальный] x 2, GQA 4/2,
-//!   p-RoPE, QK-Norm, Clamped SwiGLU, Gated Attention, Attention Residual, MTP
+//! GPT на чистом Rust (std-only).
+//! 50M FULL — базовая конфигурация; 100M FULL включается флагом --cfg model_100m.
+//! Обе конфигурации: 8 Q / 4 KV, shared Loop Transformer (2 прохода),
+//! p-RoPE, QK-Norm, Clamped SwiGLU, Gated Attention, Attention Residual, MTP.
 //! Токенизатор: byte-level MorphBPE, 8192 токена
 //! Телефон (GGUF для llama.cpp/PocketPal): добавить --cfg pocket
 //! Сборка CPU: rustc -O --edition 2021 gpt.rs -o gpt && ./gpt
