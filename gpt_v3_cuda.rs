@@ -1510,6 +1510,63 @@ struct Cache {
     gate: Vec<f32>, up: Vec<f32>, act: Vec<f32>,
 }
 
+#[derive(Default)]
+struct AttentionScratch {
+    // These are lazily resized to the active sequence length and then reused.
+    q_pair: Vec<f32>, key: Vec<f32>, value: Vec<f32>, out_pair: Vec<f32>,
+    mat0: Vec<f32>, mat1: Vec<f32>, mat2: Vec<f32>,
+    dval: Vec<f32>, dq_pair: Vec<f32>, dk_group: Vec<f32>,
+}
+
+impl AttentionScratch {
+    fn ensure_forward(&mut self, pair_tokens: usize, t: usize) {
+        let matrix = pair_tokens.saturating_mul(t);
+        let hidden = pair_tokens.saturating_mul(HD);
+        let head = t.saturating_mul(HD);
+        self.q_pair.resize(hidden, 0.0);
+        self.key.resize(head, 0.0);
+        self.value.resize(head, 0.0);
+        self.out_pair.resize(hidden, 0.0);
+        self.mat0.resize(matrix, 0.0); // QK scores
+        self.mat1.resize(matrix, 0.0); // probabilities
+    }
+
+    fn ensure_backward(&mut self, pair_tokens: usize, t: usize) {
+        let matrix = pair_tokens.saturating_mul(t);
+        let hidden = pair_tokens.saturating_mul(HD);
+        let head = t.saturating_mul(HD);
+        self.q_pair.resize(hidden, 0.0);
+        self.key.resize(head, 0.0);
+        self.value.resize(head, 0.0);
+        self.out_pair.resize(hidden, 0.0);
+        self.mat0.resize(matrix, 0.0); // probabilities
+        self.mat1.resize(matrix, 0.0); // dScores
+        self.mat2.resize(matrix, 0.0); // dSoftmax
+        self.dval.resize(head, 0.0);
+        self.dq_pair.resize(hidden, 0.0);
+        self.dk_group.resize(head, 0.0);
+    }
+}
+
+#[derive(Default)]
+struct StageTimings {
+    forward: f64,
+    attention_forward: f64,
+    backward: f64,
+    attention_backward: f64,
+    cross_entropy: f64,
+}
+
+impl StageTimings {
+    fn reset(&mut self) {
+        self.forward = 0.0;
+        self.attention_forward = 0.0;
+        self.backward = 0.0;
+        self.attention_backward = 0.0;
+        self.cross_entropy = 0.0;
+    }
+}
+
 struct Work {
     layers: Vec<Cache>,
     rope: Vec<(f32, f32)>,
@@ -1520,6 +1577,8 @@ struct Work {
     dq: Vec<f32>, dk: Vec<f32>, dv: Vec<f32>, dqr: Vec<f32>, dkr: Vec<f32>,
     dgate: Vec<f32>, dup: Vec<f32>, dact: Vec<f32>, dlogits: Vec<f32>,
     grad: Vec<f32>,
+    attention_scratch: AttentionScratch,
+    stage_timings: StageTimings,
     idx: Vec<usize>, tgt: Vec<usize>, mask: Vec<f32>,
     loss: f32,
 }
@@ -1557,6 +1616,8 @@ impl Work {
             dgate: big(train, BLOCK * F), dup: big(train, BLOCK * F), dact: big(train, BLOCK * F),
             dlogits: big(train, BLOCK * VOCAB),
             grad: big(train, TOTAL),
+            attention_scratch: AttentionScratch::default(),
+            stage_timings: StageTimings::default(),
             idx: Vec::with_capacity(BLOCK), tgt: Vec::with_capacity(BLOCK), mask: vec![1.0; BLOCK],
             loss: 0.0,
         }
@@ -1567,17 +1628,14 @@ impl Work {
 /// Multi-head attention: two Q heads sharing one KV head are packed into a single GEMM.
 /// The local-window path keeps its exact CPU implementation; global attention is batched by GQA pair.
 fn attention_forward(q: &[f32], k: &[f32], v: &[f32], att: &mut [f32], ao: &mut [f32],
-    t: usize, layer: usize, scale: f32) {
+    t: usize, layer: usize, scale: f32, scratch: &mut AttentionScratch) {
     ao.fill(0.0);
     if is_local(layer) && gpu::local_attention_forward(q, k, v, att, ao, t, scale) { return; }
     let pair_heads = N_HEAD / N_KV;
     let pair_tokens = pair_heads * t;
-    let mut q_pair = zeros(pair_tokens * HD);
-    let mut kh = zeros(t * HD);
-    let mut vh = zeros(t * HD);
-    let mut scores = zeros(pair_tokens * t);
-    let mut probs = zeros(pair_tokens * t);
-    let mut result = zeros(pair_tokens * HD);
+    scratch.ensure_forward(pair_tokens, t);
+    let AttentionScratch { q_pair, key: kh, value: vh, out_pair: result,
+        mat0: scores, mat1: probs, .. } = scratch;
 
     for kv in 0..N_KV {
         kh.fill(0.0);
@@ -1674,20 +1732,14 @@ fn attention_forward(q: &[f32], k: &[f32], v: &[f32], att: &mut [f32], ao: &mut 
 /// Backward attention: batch the two Q heads that share each KV head.
 /// dV and dK are summed inside GEMM; dQ remains separate for each Q head.
 fn attention_backward(q: &[f32], k: &[f32], v: &[f32], att: &[f32], dout: &[f32],
-    dq: &mut [f32], dk: &mut [f32], dv: &mut [f32], t: usize, layer: usize, scale: f32) {
+    dq: &mut [f32], dk: &mut [f32], dv: &mut [f32], t: usize, layer: usize, scale: f32,
+    scratch: &mut AttentionScratch) {
     if is_local(layer) && gpu::local_attention_backward(q, k, v, att, dout, dq, dk, dv, t, scale) { return; }
     let pair_heads = N_HEAD / N_KV;
     let pair_tokens = pair_heads * t;
-    let mut q_pair = zeros(pair_tokens * HD);
-    let mut k_head = zeros(t * HD);
-    let mut v_head = zeros(t * HD);
-    let mut out_pair = zeros(pair_tokens * HD);
-    let mut prob_pair = zeros(pair_tokens * t);
-    let mut dscore_pair = zeros(pair_tokens * t);
-    let mut ds_pair = zeros(pair_tokens * t);
-    let mut dval = zeros(t * HD);
-    let mut dq_pair = zeros(pair_tokens * HD);
-    let mut dk_group = zeros(t * HD);
+    scratch.ensure_backward(pair_tokens, t);
+    let AttentionScratch { q_pair, key: k_head, value: v_head, out_pair,
+        mat0: prob_pair, mat1: dscore_pair, mat2: ds_pair, dval, dq_pair, dk_group } = scratch;
 
     for kv in 0..N_KV {
         k_head.fill(0.0);
@@ -1809,6 +1861,7 @@ fn attention_backward(q: &[f32], k: &[f32], v: &[f32], att: &[f32], dout: &[f32]
 
 /// По w.idx (t токенов) заполняет w.logits (t x VOCAB)
 fn forward(p: &[f32], w: &mut Work) {
+    let forward_started = Instant::now();
     // Копируем параметры на GPU только при первом запуске/после обновления Adam.
     let _ = gpu::sync_weights(p);
     let t = w.idx.len();
@@ -1843,8 +1896,10 @@ fn forward(p: &[f32], w: &mut Work) {
         rmsnorm(&p[o.kn..o.kn + HD], &c.kr[..t * KV], &mut c.khat, &mut c.kstd, &mut c.k);
         rope_all(&mut c.q[..n], &w.rope, N_HEAD, 1.0);
         rope_all(&mut c.k[..t * KV], &w.rope, N_KV, 1.0);
+        let attention_started = Instant::now();
         attention_forward(&c.q[..n], &c.k[..t * KV], &c.v[..t * KV],
-            &mut c.att, &mut c.ao[..n], t, l, scale);
+            &mut c.att, &mut c.ao[..n], t, l, scale, &mut w.attention_scratch);
+        w.stage_timings.attention_forward += attention_started.elapsed().as_secs_f64();
         linear(&p[o.wo..o.wo + D * D], &c.ao[..n], &mut c.proj[..n], D, D);
         // Gated Attention на глобальных слоях
         if is_gated(l) {
@@ -1881,6 +1936,7 @@ fn forward(p: &[f32], w: &mut Work) {
     }
     rmsnorm(&p[LNF..LNF + D], &w.x[..n], &mut w.hat, &mut w.rstd, &mut w.lnf);
     linear(&p[HEAD..HEAD + VOCAB * D], &w.lnf[..n], &mut w.logits[..t * VOCAB], D, VOCAB);
+    w.stage_timings.forward += forward_started.elapsed().as_secs_f64();
 }
 
 /// Кросс-энтропия по строкам; пишет градиент (с весом) и возвращает средний loss
@@ -1932,6 +1988,7 @@ fn cross_entropy_masked(logits: &[f32], targets: &[usize], dl: &mut [f32], mask:
 /// Forward + полный backward; loss (только next) в w.loss, градиенты в w.grad
 fn backprop(p: &[f32], w: &mut Work) {
     forward(p, w);
+    let backward_started = Instant::now();
     let t = w.idx.len();
     let n = t * D;
     w.grad.fill(0.0);
@@ -1944,12 +2001,16 @@ fn backprop(p: &[f32], w: &mut Work) {
         let m = t - 1;
         linear(mtp_w, &w.lnf[..m * D], &mut w.mtp_h[..m * D], D, D);
         linear(head, &w.mtp_h[..m * D], &mut w.mtp[..m * VOCAB], D, VOCAB);
+        let ce_started = Instant::now();
         cross_entropy_masked(&w.mtp[..m * VOCAB], &w.tgt[1..t], &mut w.dlogits[..m * VOCAB], &w.mask[1..t], MTP_WEIGHT);
+        w.stage_timings.cross_entropy += ce_started.elapsed().as_secs_f64();
         w.dh[..m * D].fill(0.0);
         linear_back(head, &mut w.grad[HEAD..HEAD + VOCAB * D], &w.mtp_h[..m * D], &w.dlogits[..m * VOCAB], &mut w.dh[..m * D], D, VOCAB);
         linear_back(mtp_w, &mut w.grad[MTP..MTP + D * D], &w.lnf[..m * D], &w.dh[..m * D], &mut w.dy[..m * D], D, D);
     }
+    let ce_started = Instant::now();
     w.loss = cross_entropy_masked(&w.logits[..t * VOCAB], &w.tgt, &mut w.dlogits[..t * VOCAB], &w.mask[..t], 1.0);
+    w.stage_timings.cross_entropy += ce_started.elapsed().as_secs_f64();
     linear_back(head, &mut w.grad[HEAD..HEAD + VOCAB * D], &w.lnf[..n], &w.dlogits[..t * VOCAB], &mut w.dy[..n], D, VOCAB);
     w.dx[..n].fill(0.0);
     rmsnorm_back(&p[LNF..LNF + D], &mut w.grad[LNF..LNF + D], &w.hat[..n], &w.rstd, &w.dy[..n], &mut w.dx[..n]);
@@ -2006,8 +2067,11 @@ fn backprop(p: &[f32], w: &mut Work) {
         w.dq[..n].fill(0.0);
         w.dk[..t * KV].fill(0.0);
         w.dv[..t * KV].fill(0.0);
+        let attention_started = Instant::now();
         attention_backward(&c.q[..n], &c.k[..t * KV], &c.v[..t * KV], &c.att,
-            &w.tmp[..n], &mut w.dq[..n], &mut w.dk[..t * KV], &mut w.dv[..t * KV], t, l, scale);
+            &w.tmp[..n], &mut w.dq[..n], &mut w.dk[..t * KV], &mut w.dv[..t * KV], t, l, scale,
+            &mut w.attention_scratch);
+        w.stage_timings.attention_backward += attention_started.elapsed().as_secs_f64();
         rope_all(&mut w.dq[..n], &w.rope, N_HEAD, -1.0);
         rope_all(&mut w.dk[..t * KV], &w.rope, N_KV, -1.0);
         w.dqr[..n].fill(0.0);
@@ -2036,6 +2100,7 @@ fn backprop(p: &[f32], w: &mut Work) {
     for (i, &id) in w.idx.iter().enumerate() {
         axpy(1.0, &w.dx[i * D..(i + 1) * D], &mut w.grad[EMB + id * D..EMB + (id + 1) * D]);
     }
+    w.stage_timings.backward += backward_started.elapsed().as_secs_f64();
 }
 
 // === ADAM ===
@@ -2422,6 +2487,7 @@ impl Model {
             let kernel_seconds_before = gpu::kernel_seconds();
             // Gradient accumulation: веса не обновляются между micro-окнами;
             // один Work повторно используется, поэтому пик RAM почти не растёт.
+            for w in workers.iter_mut() { w.stage_timings.reset(); }
             for _micro in 0..ACCUM_STEPS {
                 for w in workers.iter_mut() {
                     let slot = turn % MEMORY_EVERY;
@@ -2488,10 +2554,12 @@ impl Model {
             let gemm_calls = gpu::gemm_count().saturating_sub(gemm_count_before);
             let kernel_seconds = (gpu::kernel_seconds() - kernel_seconds_before).max(0.0);
             let backprop_cpu_estimate = (backprop_seconds - gemm_seconds - kernel_seconds).max(0.0);
-            eprintln!("step {}/{} (global {}) loss {:.4} grad_norm {:.3e}  {:.1} с/шаг  {:.0} токенов/с  backprop {:.2} с (GEMM+sync {:.2} с; CUDA kernels {:.2} с; CPU/прочее ~{:.2} с; {} GEMM)  Adam+decay {:.2} с  CPU threads={}",
+            let stages = &workers[0].stage_timings;
+            eprintln!("step {}/{} (global {}) loss {:.4} grad_norm {:.3e}  {:.1} с/шаг  {:.0} токенов/с  backprop {:.2} с (forward {:.2}; attention fwd {:.2}; backward {:.2}; attention bwd {:.2}; CE {:.2}; GEMM+sync {:.2}; CUDA kernels {:.2}; CPU/прочее ~{:.2}; {} GEMM)  Adam+decay {:.2} с  CPU threads={}",
                 step, steps, self.t, loss, grad_norm, step_seconds, tokens_per_second,
-                backprop_seconds, gemm_seconds, kernel_seconds, backprop_cpu_estimate, gemm_calls,
-                optimizer_seconds, optimizer_threads(TOTAL));
+                backprop_seconds, stages.forward, stages.attention_forward, stages.backward,
+                stages.attention_backward, stages.cross_entropy, gemm_seconds, kernel_seconds,
+                backprop_cpu_estimate, gemm_calls, optimizer_seconds, optimizer_threads(TOTAL));
             if step % CHECKPOINT_EVERY == 0 {
                 if self.save_report() {
                     eprintln!("checkpoint: {} (global step {})", BRAIN, self.t);
