@@ -37,6 +37,12 @@ namespace GPTDesktop
 
         private readonly string baseDir = AppDomain.CurrentDomain.BaseDirectory;
         private readonly bool fullMode;
+        private readonly bool model100m;
+
+        private string CheckpointName
+        {
+            get { return model100m ? "brain_v7_100m.bin" : (fullMode ? "brain_v6_full.bin" : "brain_v6.bin"); }
+        }
         private readonly List<Button> navigation = new List<Button>();
         private readonly List<Label> fileRows = new List<Label>();
         private readonly StringBuilder pendingAssistant = new StringBuilder();
@@ -71,9 +77,10 @@ namespace GPTDesktop
         private int requestedSteps;
         private long lastGlobalStep;
 
-        public MainForm(bool full)
+        public MainForm(bool full, bool use100m)
         {
-            fullMode = full;
+            model100m = use100m;
+            fullMode = full || use100m;
             Text = "Vertyshka AI 2.0";
             StartPosition = FormStartPosition.CenterScreen;
             MinimumSize = new Size(1000, 680);
@@ -165,7 +172,7 @@ namespace GPTDesktop
             version.Location = new Point(5, 43);
             version.AutoSize = true;
             brand.Controls.Add(version);
-            var mode = MakeLabel(fullMode ? "FULL  ·  50M ПАРАМЕТРОВ" : "POCKET  ·  GGUF", 8F, FontStyle.Bold, Green);
+            var mode = MakeLabel(model100m ? "FULL  ·  100M ПАРАМЕТРОВ" : (fullMode ? "FULL  ·  50M ПАРАМЕТРОВ" : "POCKET  ·  GGUF"), 8F, FontStyle.Bold, Green);
             mode.Location = new Point(5, 68);
             mode.AutoSize = true;
             brand.Controls.Add(mode);
@@ -199,7 +206,7 @@ namespace GPTDesktop
             AddNav(nav, "Диагностика", "GPU, тесты и журнал");
             AddNav(nav, "Файлы модели", "Checkpoint и данные");
 
-            var footer = MakeLabel("Локальная модель  ·  " + (fullMode ? "FULL" : "POCKET"), 8F, FontStyle.Regular, TextMuted);
+            var footer = MakeLabel("Локальная модель  ·  " + (model100m ? "100M FULL" : (fullMode ? "FULL" : "POCKET")), 8F, FontStyle.Regular, TextMuted);
             footer.Dock = DockStyle.Fill;
             footer.TextAlign = ContentAlignment.MiddleLeft;
             layout.Controls.Add(footer, 0, 3);
@@ -223,7 +230,7 @@ namespace GPTDesktop
             pageSubtitle.AutoSize = true;
             header.Controls.Add(pageSubtitle);
 
-            var mode = MakeLabel(fullMode ? "FULL  ·  CTX 2048" : "POCKET  ·  CTX 2048", 8F, FontStyle.Bold, Accent);
+            var mode = MakeLabel(model100m ? "100M FULL  ·  CTX 2048" : (fullMode ? "50M FULL  ·  CTX 2048" : "POCKET  ·  CTX 2048"), 8F, FontStyle.Bold, Accent);
             mode.AutoSize = true;
             mode.Anchor = AnchorStyles.Top | AnchorStyles.Right;
             mode.Location = new Point(Width - 360, 20);
@@ -481,7 +488,7 @@ namespace GPTDesktop
             info.AutoSize = true;
             card.Controls.Add(info);
 
-            string brain = fullMode ? "brain_v6_full.bin" : "brain_v6.bin";
+            string brain = CheckpointName;
             AddFileRow(card, "Checkpoint", brain, 88);
             AddFileRow(card, "Русский корпус", "rus_corpus.txt", 132);
             AddFileRow(card, "Rust-корпус", "rust_corpus.txt", 176);
@@ -791,9 +798,24 @@ namespace GPTDesktop
                 SetEngineBadge("●  Движок: запуск", TextMuted);
                 var psi = new ProcessStartInfo();
                 psi.FileName = exe;
-                // Refuse to silently replace an existing incompatible checkpoint.
-                // With no checkpoint this flag still permits a fresh first run.
+                // Refuse to silently replace an incompatible checkpoint. A 100M
+                // Windows profile warm-starts from the existing 50M FULL file once.
                 psi.Arguments = "--require-checkpoint";
+                if (model100m)
+                {
+                    string targetCheckpoint = Path.Combine(baseDir, CheckpointName);
+                    string sourceCheckpoint = Path.Combine(baseDir, "brain_v6_full.bin");
+                    if (!File.Exists(targetCheckpoint))
+                    {
+                        if (!File.Exists(sourceCheckpoint))
+                        {
+                            SetEngineBadge("●  Движок: нет исходного checkpoint", Red);
+                            AppendConsole("Для первого запуска Windows 100M нужен brain_v6_full.bin (50M FULL) или заранее созданный brain_v7_100m.bin. Запуск с нуля отключён.", Red);
+                            return;
+                        }
+                        psi.Arguments += " --import-v6-checkpoint brain_v6_full.bin";
+                    }
+                }
                 psi.WorkingDirectory = baseDir;
                 psi.UseShellExecute = false;
                 psi.CreateNoWindow = true;
@@ -827,7 +849,7 @@ namespace GPTDesktop
                 StartReader(started.StandardOutput, TextMain, true);
                 StartReader(started.StandardError, Color.FromArgb(226, 179, 111), false);
                 SetEngineBadge("●  Движок: запущен", Green);
-                AppendConsole("Rust-движок запущен. Режим " + (fullMode ? "FULL" : "POCKET") + ".", Green);
+                AppendConsole("Rust-движок запущен. Режим " + (model100m ? "100M FULL" : (fullMode ? "50M FULL" : "POCKET")) + ".", Green);
             }
             catch (Exception ex)
             {
@@ -1097,7 +1119,7 @@ namespace GPTDesktop
                 return;
             }
             string[] paths = {
-                fullMode ? "brain_v6_full.bin" : "brain_v6.bin",
+                CheckpointName,
                 "rus_corpus.txt", "rust_corpus.txt", "tokens_v5.txt",
                 "vocab_v5.txt", "sft.jsonl", "memory.txt"
             };
@@ -1117,7 +1139,7 @@ namespace GPTDesktop
                     fileRows[i].ForeColor = Green;
                 }
             }
-            string brain = Path.Combine(baseDir, fullMode ? "brain_v6_full.bin" : "brain_v6.bin");
+            string brain = Path.Combine(baseDir, CheckpointName);
             if (File.Exists(brain))
             {
                 FileInfo info = new FileInfo(brain);
@@ -1360,25 +1382,30 @@ namespace GPTDesktop
         private static void Main(string[] args)
         {
             bool full = false;
+            bool model100m = false;
             if (args != null)
             {
                 foreach (string arg in args)
-                    if (String.Equals(arg, "-full", StringComparison.OrdinalIgnoreCase)) full = true;
-            }
-            if (!full)
-            {
-                string modeFile = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "vertyshka-build-mode.txt");
-                try
                 {
-                    if (File.Exists(modeFile) &&
-                        String.Equals(File.ReadAllText(modeFile).Trim(), "FULL", StringComparison.OrdinalIgnoreCase))
-                        full = true;
+                    if (String.Equals(arg, "-full", StringComparison.OrdinalIgnoreCase)) full = true;
+                    if (String.Equals(arg, "-100m", StringComparison.OrdinalIgnoreCase)) model100m = true;
                 }
-                catch { }
             }
+            string modeFile = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "vertyshka-build-mode.txt");
+            try
+            {
+                if (File.Exists(modeFile))
+                {
+                    string builtMode = File.ReadAllText(modeFile).Trim();
+                    if (String.Equals(builtMode, "100M", StringComparison.OrdinalIgnoreCase)) model100m = true;
+                    if (String.Equals(builtMode, "FULL", StringComparison.OrdinalIgnoreCase)) full = true;
+                }
+            }
+            catch { }
+            if (model100m) full = true;
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
-            Application.Run(new MainForm(full));
+            Application.Run(new MainForm(full, model100m));
         }
     }
 }
