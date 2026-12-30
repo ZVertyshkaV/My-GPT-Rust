@@ -1735,7 +1735,7 @@ struct AttentionScratch {
     // These are lazily resized to the active sequence length and then reused.
     q_pair: Vec<f32>, key: Vec<f32>, value: Vec<f32>, out_pair: Vec<f32>,
     mat0: Vec<f32>, mat1: Vec<f32>, mat2: Vec<f32>,
-    dval: Vec<f32>, dq_pair: Vec<f32>, dk_group: Vec<f32>,
+    dval: Vec<f32>, dq_pair: Vec<f32>, dk_group: Vec<f32>, pair_dk: Vec<f32>, pair_dv: Vec<f32>,
 }
 
 impl AttentionScratch {
@@ -1765,6 +1765,8 @@ impl AttentionScratch {
         self.dval.resize(head, 0.0);
         self.dq_pair.resize(hidden, 0.0);
         self.dk_group.resize(head, 0.0);
+        self.pair_dk.resize(hidden, 0.0);
+        self.pair_dv.resize(hidden, 0.0);
     }
 }
 
@@ -1876,65 +1878,86 @@ fn attention_forward(q: &[f32], k: &[f32], v: &[f32], att: &mut [f32], ao: &mut 
         }
 
         // Global attention performs QK, causal softmax and PV in one CUDA stream.
-        // The CPU path remains the numerical reference and handles local layers.
         let gpu_done = !is_local(layer)
             && gpu::global_attention_forward(q_pair, kh, vh, probs, result, pair_tokens, t, scale);
-        if !gpu_done {
-            scores.fill(0.0);
-            probs.fill(0.0);
-            result.fill(0.0);
+        if gpu_done {
+            let width = attention_width(layer);
+            let att_head_stride = BLOCK * width;
+            let att_base = kv * pair_heads * att_head_stride;
+            let att_slice = &mut att[att_base..att_base + pair_heads * att_head_stride];
             for pair in 0..pair_heads {
-                let h = kv * pair_heads + pair;
-                let pair_base = pair * t * t;
-                let q_base = pair * t * HD;
+                let score_part = &probs[pair * t * t..(pair + 1) * t * t];
+                let att_head = &mut att_slice[pair * att_head_stride..(pair + 1) * att_head_stride];
                 for i in 0..t {
                     let lo = first_seen(layer, i);
-                    let width = attention_width(layer);
-                    let att_row = (h * BLOCK + i) * width;
-                    let score_row = pair_base + i * t;
-                    att[att_row..att_row + width].fill(0.0);
-                    for j in lo..=i {
-                        scores[score_row + j] = dot(
-                            &q_pair[q_base + i * HD..q_base + (i + 1) * HD],
-                            &kh[j * HD..(j + 1) * HD],
-                        ) * scale;
-                    }
-                    softmax(&mut scores[score_row + lo..score_row + i + 1]);
-                    for j in lo..=i {
-                        let probability = scores[score_row + j];
-                        att[att_row + attention_slot(layer, j, lo)] = probability;
-                        probs[score_row + j] = probability;
-                    }
-                }
-            }
-            for pair in 0..pair_heads {
-                let pair_base = pair * t * t;
-                let out_base = pair * t * HD;
-                for i in 0..t {
-                    let lo = first_seen(layer, i);
-                    for j in lo..=i {
-                        axpy(probs[pair_base + i * t + j],
-                            &vh[j * HD..(j + 1) * HD],
-                            &mut result[out_base + i * HD..out_base + (i + 1) * HD]);
-                    }
+                    let valid = i - lo + 1;
+                    let row = i * width;
+                    att_head[row..row + width].fill(0.0);
+                    let slot = attention_slot(layer, lo, lo);
+                    att_head[row + slot..row + slot + valid]
+                        .copy_from_slice(&score_part[i * t + lo..i * t + i + 1]);
                 }
             }
         } else {
-            // Cache only visible causal probabilities; the device pipeline left them row-major.
-            for pair in 0..pair_heads {
-                let h = kv * pair_heads + pair;
-                let pair_base = pair * t * t;
+            scores.fill(0.0);
+            probs.fill(0.0);
+            result.fill(0.0);
+            let width = attention_width(layer);
+            let att_head_stride = BLOCK * width;
+            let att_base = kv * pair_heads * att_head_stride;
+            let att_slice = &mut att[att_base..att_base + pair_heads * att_head_stride];
+            let key_head = &kh[..t * HD];
+            let value_head = &vh[..t * HD];
+            let compute_head = |q_head: &[f32], score_head: &mut [f32], prob_head: &mut [f32],
+                                result_head: &mut [f32], att_head: &mut [f32]| {
+                score_head.fill(0.0);
+                prob_head.fill(0.0);
+                result_head.fill(0.0);
                 for i in 0..t {
                     let lo = first_seen(layer, i);
-                    let width = attention_width(layer);
-                    let att_row = (h * BLOCK + i) * width;
-                    let score_row = pair_base + i * t;
-                    let valid = i - lo + 1;
-                    att[att_row..att_row + width].fill(0.0);
-                    let slot = attention_slot(layer, lo, lo);
-                    att[att_row + slot..att_row + slot + valid]
-                        .copy_from_slice(&probs[score_row + lo..score_row + i + 1]);
+                    let att_row = i * width;
+                    let score_row = i * t;
+                    att_head[att_row..att_row + width].fill(0.0);
+                    for j in lo..=i {
+                        score_head[score_row + j] = dot(
+                            &q_head[i * HD..(i + 1) * HD],
+                            &key_head[j * HD..(j + 1) * HD],
+                        ) * scale;
+                    }
+                    softmax(&mut score_head[score_row + lo..score_row + i + 1]);
+                    for j in lo..=i {
+                        let probability = score_head[score_row + j];
+                        prob_head[score_row + j] = probability;
+                        att_head[att_row + attention_slot(layer, j, lo)] = probability;
+                        axpy(probability, &value_head[j * HD..(j + 1) * HD],
+                            &mut result_head[i * HD..(i + 1) * HD]);
+                    }
                 }
+            };
+            let work = pair_heads.saturating_mul(t).saturating_mul(t).saturating_mul(HD);
+            let workers = cpu_parallel_workers(work, pair_heads);
+            if workers <= 1 {
+                for pair in 0..pair_heads {
+                    compute_head(
+                        &q_pair[pair * t * HD..(pair + 1) * t * HD],
+                        &mut scores[pair * t * t..(pair + 1) * t * t],
+                        &mut probs[pair * t * t..(pair + 1) * t * t],
+                        &mut result[pair * t * HD..(pair + 1) * t * HD],
+                        &mut att_slice[pair * att_head_stride..(pair + 1) * att_head_stride],
+                    );
+                }
+            } else {
+                std::thread::scope(|scope| {
+                    let q_parts = q_pair.chunks_exact(t * HD);
+                    let score_parts = scores.chunks_mut(t * t);
+                    let prob_parts = probs.chunks_mut(t * t);
+                    let result_parts = result.chunks_mut(t * HD);
+                    let att_parts = att_slice.chunks_mut(att_head_stride);
+                    for ((((q_part, score_part), prob_part), result_part), att_head)
+                        in q_parts.zip(score_parts).zip(prob_parts).zip(result_parts).zip(att_parts) {
+                        scope.spawn(move || compute_head(q_part, score_part, prob_part, result_part, att_head));
+                    }
+                });
             }
         }
 
@@ -1949,6 +1972,7 @@ fn attention_forward(q: &[f32], k: &[f32], v: &[f32], att: &mut [f32], ao: &mut 
     }
 }
 
+
 /// Backward attention: batch the two Q heads that share each KV head.
 /// dV and dK are summed inside GEMM; dQ remains separate for each Q head.
 fn attention_backward(q: &[f32], k: &[f32], v: &[f32], att: &[f32], dout: &[f32],
@@ -1959,7 +1983,7 @@ fn attention_backward(q: &[f32], k: &[f32], v: &[f32], att: &[f32], dout: &[f32]
     let pair_tokens = pair_heads * t;
     scratch.ensure_backward(pair_tokens, t);
     let AttentionScratch { q_pair, key: k_head, value: v_head, out_pair,
-        mat0: prob_pair, dval, dq_pair, dk_group, .. } = scratch;
+        mat0: prob_pair, dval, dq_pair, dk_group, pair_dk, pair_dv, .. } = scratch;
 
     for kv in 0..N_KV {
         k_head.fill(0.0);
@@ -2009,38 +2033,76 @@ fn attention_backward(q: &[f32], k: &[f32], v: &[f32], att: &[f32], dout: &[f32]
             continue;
         }
 
-        // CPU numerical reference for local attention and non-CUDA builds.
+        // CPU reference: each Q head writes private dK/dV buffers; reduce into the shared KV head after join.
+        dq_pair.fill(0.0);
+        pair_dk.fill(0.0);
+        pair_dv.fill(0.0);
+        let key_head = &k_head[..t * HD];
+        let value_head = &v_head[..t * HD];
+        let compute_head = |q_head: &[f32], dout_head: &[f32], prob_head: &[f32],
+                            dq_head: &mut [f32], dk_head: &mut [f32], dv_head: &mut [f32]| {
+            for i in 0..t {
+                let dout_row = &dout_head[i * HD..(i + 1) * HD];
+                let mut mean = 0.0f32;
+                for j in 0..=i {
+                    mean += prob_head[i * t + j] * dot(dout_row, &value_head[j * HD..(j + 1) * HD]);
+                }
+                for j in 0..=i {
+                    let a = prob_head[i * t + j];
+                    let ds_value = a
+                        * (dot(dout_row, &value_head[j * HD..(j + 1) * HD]) - mean)
+                        * scale;
+                    axpy(a, dout_row, &mut dv_head[j * HD..(j + 1) * HD]);
+                    axpy(ds_value, &key_head[j * HD..(j + 1) * HD],
+                        &mut dq_head[i * HD..(i + 1) * HD]);
+                    axpy(ds_value, &q_head[i * HD..(i + 1) * HD],
+                        &mut dk_head[j * HD..(j + 1) * HD]);
+                }
+            }
+        };
+        let work = pair_heads.saturating_mul(t).saturating_mul(t).saturating_mul(HD);
+        let workers = cpu_parallel_workers(work, pair_heads);
+        if workers <= 1 {
+            for pair in 0..pair_heads {
+                compute_head(
+                    &q_pair[pair * t * HD..(pair + 1) * t * HD],
+                    &out_pair[pair * t * HD..(pair + 1) * t * HD],
+                    &prob_pair[pair * t * t..(pair + 1) * t * t],
+                    &mut dq_pair[pair * t * HD..(pair + 1) * t * HD],
+                    &mut pair_dk[pair * t * HD..(pair + 1) * t * HD],
+                    &mut pair_dv[pair * t * HD..(pair + 1) * t * HD],
+                );
+            }
+        } else {
+            std::thread::scope(|scope| {
+                let q_parts = q_pair.chunks_exact(t * HD);
+                let dout_parts = out_pair.chunks_exact(t * HD);
+                let prob_parts = prob_pair.chunks_exact(t * t);
+                let dq_parts = dq_pair.chunks_mut(t * HD);
+                let dk_parts = pair_dk.chunks_mut(t * HD);
+                let dv_parts = pair_dv.chunks_mut(t * HD);
+                for (((((q_head, dout_head), prob_head), dq_head), dk_head), dv_head)
+                    in q_parts.zip(dout_parts).zip(prob_parts).zip(dq_parts).zip(dk_parts).zip(dv_parts) {
+                    scope.spawn(move || compute_head(q_head, dout_head, prob_head, dq_head, dk_head, dv_head));
+                }
+            });
+        }
         for pair in 0..pair_heads {
             let h = kv * pair_heads + pair;
             let q_base = pair * t * HD;
-            let pair_base = pair * t * t;
-            let qh = &q_pair[q_base..q_base + t * HD];
-            let oh = &out_pair[q_base..q_base + t * HD];
-            let prob = &prob_pair[pair_base..pair_base + t * t];
-            let width = attention_width(layer);
             for i in 0..t {
-                let dout_row = &oh[i * HD..(i + 1) * HD];
-                let lo = first_seen(layer, i);
-                let mut mean = 0.0f32;
-                for j in lo..=i {
-                    mean += prob[i * t + j] * dot(dout_row, &v_head[j * HD..(j + 1) * HD]);
-                }
-                let row = (h * BLOCK + i) * width;
-                for j in lo..=i {
-                    let a = att[row + attention_slot(layer, j, lo)];
-                    let at = j * KV + kv * HD;
-                    let ds_value = a
-                        * (dot(dout_row, &v_head[j * HD..(j + 1) * HD]) - mean)
-                        * scale;
-                    axpy(a, dout_row, &mut dv[at..at + HD]);
-                    axpy(ds_value, &k_head[j * HD..(j + 1) * HD],
-                        &mut dq[i * D + h * HD..i * D + (h + 1) * HD]);
-                    axpy(ds_value, &qh[i * HD..(i + 1) * HD], &mut dk[at..at + HD]);
-                }
+                dq[i * D + h * HD..i * D + (h + 1) * HD]
+                    .copy_from_slice(&dq_pair[q_base + i * HD..q_base + (i + 1) * HD]);
+                let kv_base = i * KV + kv * HD;
+                axpy(1.0, &pair_dk[q_base + i * HD..q_base + (i + 1) * HD],
+                    &mut dk[kv_base..kv_base + HD]);
+                axpy(1.0, &pair_dv[q_base + i * HD..q_base + (i + 1) * HD],
+                    &mut dv[kv_base..kv_base + HD]);
             }
         }
     }
 }
+
 
 /// По w.idx (t токенов) заполняет w.logits (t x VOCAB)
 fn forward(p: &[f32], w: &mut Work) {
