@@ -79,7 +79,7 @@ $kernelOutput = Join-Path $PSScriptRoot 'vert_cuda_kernels.dll'
 if (-not (Test-Path -LiteralPath $kernelSource)) { throw "Не найден файл CUDA-ядер: $kernelSource" }
 # nvcc on Windows requires the MSVC compiler and its INCLUDE/LIB environment.
 if (-not (Get-Command cl.exe -ErrorAction SilentlyContinue)) {
-    $vswhere = Join-Path \${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+    $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
     if (-not (Test-Path -LiteralPath $vswhere)) {
         throw 'cl.exe не найден. Установи Visual Studio 2022 Build Tools с компонентом Desktop development with C++.'
     }
@@ -100,33 +100,7 @@ if (-not (Get-Command cl.exe -ErrorAction SilentlyContinue)) {
         $separator = $line.IndexOf('=')
         if ($separator -le 0) { continue }
         $name = $line.Substring(0, $separator)
-        if ($name -notmatch '^[A-Za-z_][A-Za-z0-9_]*& $nvcc -O3 -std=c++14 -arch=sm_75 --shared -cudart static -Xcompiler '/MD' $kernelSource -o $kernelOutput
-if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $kernelOutput) -or (Get-Item -LiteralPath $kernelOutput).Length -eq 0) {
-    throw 'Не удалось собрать vert_cuda_kernels.dll.'
-}
-Write-Host "Native CUDA kernels готовы: $kernelOutput" -ForegroundColor Green
-
-# DLL CUDA и их зависимости должны быть доступны и при запуске gpt_cuda.exe.
-$env:PATH = "$selectedBin;$env:PATH"
-Remove-Item Env:CPU -ErrorAction SilentlyContinue
-
-Write-Host "Rust: $(& rustc --version)" -ForegroundColor Cyan
-Write-Host "Найден ${selectedVersion}: $selectedBin" -ForegroundColor Cyan
-$rustArgs = @('-O', '--edition', '2021', '-C', 'target-cpu=native', '--cfg', 'cuda')
-if ($Full) {
-    $rustArgs += @('--cfg', 'full')
-    Write-Host 'Режим FULL: включены локальные окна и Gated Attention; экспорт GGUF отключён.' -ForegroundColor Yellow
-} else {
-    Write-Host 'Режим POCKET: совместимая базовая архитектура; доступен экспорт GGUF.' -ForegroundColor Cyan
-}
-Write-Host 'Собираю CUDA/cuBLAS-версию...' -ForegroundColor Cyan
-& rustc @rustArgs $source -o $output
-if ($LASTEXITCODE -ne 0) {
-    throw "Сборка завершилась с кодом $LASTEXITCODE. Выше находится ошибка rustc."
-}
-Write-Host "Готово: $output" -ForegroundColor Green
-Write-Host 'Запуск: .\gpt_cuda.exe' -ForegroundColor Green
-) { continue }
+        if ($name -notmatch '^[A-Za-z_][A-Za-z0-9_]*$') { continue }
         [Environment]::SetEnvironmentVariable($name, $line.Substring($separator + 1), 'Process')
     }
     if (-not (Get-Command cl.exe -ErrorAction SilentlyContinue)) {
