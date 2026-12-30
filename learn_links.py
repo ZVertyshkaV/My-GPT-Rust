@@ -56,9 +56,12 @@ def github_repo_path(url):
     parsed = validate_public_https(url)
     if parsed.hostname.lower() != "github.com":
         return None
+    if parsed.query or parsed.fragment:
+        raise ValueError("GitHub repository URL не должен содержать query/fragment")
     parts = [part for part in parsed.path.split("/") if part]
     if len(parts) != 2 or any(part in {".", ".."} for part in parts):
         return None
+    parts[1] = parts[1].removesuffix(".git")
     return parts
 
 
@@ -116,22 +119,27 @@ def page(url):
         raw = "\n".join(s for s in (x.strip() for x in raw.splitlines()) if len(s) > 30)
     return raw
 
-if not os.path.exists("links.txt"):
-    raise SystemExit("Создай links.txt и впиши туда ссылки, по одной в строке")
-done = set(open("web_done.txt", encoding="utf-8").read().split()) if os.path.exists("web_done.txt") else set()
-for url in open("links.txt", encoding="utf-8-sig").read().split():
-    if url in done or not url.startswith("https://"):
-        continue
-    try:
-        repo = github_repo_path(url) is not None
-        text = github(url) if repo else page(url)
-        if len(text) < 500:
-            raise ValueError("слишком мало текста")
-    except Exception as e:
-        print("пропуск", url, "->", e)
-        continue
-    with open("web_corpus.txt", "a", encoding="utf-8") as f:
-        f.write(text.strip() + "\n\n")
-    with open("web_done.txt", "a", encoding="utf-8") as f:
-        f.write(url + "\n")
-    print(f"взял {url}: {len(text):,} символов")
+def main():
+    if not os.path.exists("links.txt"):
+        raise SystemExit("Создай links.txt и впиши туда ссылки, по одной в строке")
+    done = set(open("web_done.txt", encoding="utf-8").read().split()) if os.path.exists("web_done.txt") else set()
+    for url in open("links.txt", encoding="utf-8-sig").read().split():
+        if url in done or not url.startswith("https://"):
+            continue
+        try:
+            repo = github_repo_path(url) is not None
+            text = github(url) if repo else page(url)
+            if len(text) < 500:
+                raise ValueError("слишком мало текста")
+        except Exception as e:
+            print("пропуск", url, "->", e)
+            continue
+        with open("web_corpus.txt", "a", encoding="utf-8") as f:
+            f.write(text.strip() + "\n\n")
+        with open("web_done.txt", "a", encoding="utf-8") as f:
+            f.write(url + "\n")
+        print(f"взял {url}: {len(text):,} символов")
+
+
+if __name__ == "__main__":
+    main()
