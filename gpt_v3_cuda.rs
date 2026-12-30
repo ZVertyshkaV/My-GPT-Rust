@@ -1627,11 +1627,11 @@ mod gpu {
             mark_cuda_failure("FFN fused forward требует native CUDA kernels");
             return false;
         };
-        let (Some(gamma_device), Some(gate_weight_device), Some(down_weight_device)) = unsafe {
+        let (Some(gamma_device), Some(gate_weight_device), Some(down_weight_device)) = (unsafe {
             (cached_weight_slice(g, &gamma[..super::D]),
              cached_weight_slice(g, &gate_w[..gate_weight_len]),
              cached_weight_slice(g, &down_w[..down_weight_len]))
-        } else {
+        }) else {
             mark_cuda_failure("FFN fused forward не нашёл актуальные веса в VRAM");
             return false;
         };
