@@ -37,50 +37,81 @@ MIN_CORPUS_BYTES = 1024 * 1024
 DEFAULT_MAX_BYTES = 450 * 1024 * 1024  # Stay below Rust's 500 MiB input limit.
 
 
-def clone(repo: str, work_dir: Path) -> Path | None:
-    target = work_dir / repo.replace("/", "_")
-    git_dir = target / ".git"
-
-    if target.exists() and not git_dir.is_dir():
-        print(f"Удаляю неполную папку клонирования: {target}", flush=True)
-        shutil.rmtree(target, ignore_errors=True)
-
-    if git_dir.is_dir():
+def _find_clean_clone(target: Path) -> Path | None:
+    """Reuse only a clean clone; never delete or overwrite an existing directory."""
+    candidates = [target]
+    candidates.extend(target.with_name(f"{target.name}.preserved_{index}") for index in range(1, 1000))
+    for candidate in candidates:
+        if not candidate.exists():
+            return candidate
+        if not (candidate / ".git").is_dir():
+            print(
+                f"Сохраняю существующую папку без .git: {candidate}; "
+                "для загрузки выберу отдельный путь.",
+                flush=True,
+            )
+            continue
         check = subprocess.run(
-            ["git", "-C", str(target), "status", "--porcelain", "--untracked-files=no"],
+            ["git", "-C", str(candidate), "status", "--porcelain", "--untracked-files=all"],
             text=True,
             capture_output=True,
         )
-        # A clone interrupted during checkout can still contain a valid .git
-        # directory; a clean tracked working tree is required before reuse.
         if check.returncode == 0 and not check.stdout.strip():
-            print(f"Использую уже загруженный репозиторий: {repo}", flush=True)
-            return target
-        print(f"Обнаружен неполный/изменённый клон {repo}; скачиваю заново.", flush=True)
-        shutil.rmtree(target, ignore_errors=True)
+            print(f"Использую чистый репозиторий: {candidate}", flush=True)
+            return candidate
+        print(
+            f"Сохраняю изменённый/неполный клон: {candidate}; "
+            "для загрузки выберу отдельный путь.",
+            flush=True,
+        )
+    raise RuntimeError(f"Не найден свободный безопасный путь клонирования для {target}")
 
-    print(f"Скачиваю {repo} ...", flush=True)
+
+def clone(repo: str, work_dir: Path) -> Path | None:
+    preferred = work_dir / repo.replace("/", "_")
+    work_dir.mkdir(parents=True, exist_ok=True)
+    target = _find_clean_clone(preferred)
+    if (target / ".git").is_dir():
+        return target
+
+    # Clone into a unique staging path. A failed/interrupted clone never damages
+    # an existing checkout, and only this process's staging directory is removed.
+    staging = work_dir / (
+        f".{target.name}.pending-{os.getpid()}-{__import__('time').time_ns()}"
+    )
+    print(f"Скачиваю {repo} в отдельную папку {target.name} ...", flush=True)
     try:
         result = subprocess.run(
             ["git", "-c", "core.longpaths=true", "clone", "--depth", "1",
-             f"https://github.com/{repo}.git", str(target)],
+             f"https://github.com/{repo}.git", str(staging)],
             text=True,
             capture_output=True,
             timeout=900,
         )
     except subprocess.TimeoutExpired:
-        shutil.rmtree(target, ignore_errors=True)
+        shutil.rmtree(staging, ignore_errors=True)
         print(f"Тайм-аут при скачивании {repo}; пропускаю.", flush=True)
         return None
 
     if result.returncode != 0:
-        shutil.rmtree(target, ignore_errors=True)
+        shutil.rmtree(staging, ignore_errors=True)
         detail = (result.stderr or result.stdout or "").strip().splitlines()
         print(f"Не удалось скачать {repo}: {detail[-1] if detail else 'ошибка Git'}", flush=True)
         return None
 
+    try:
+        # target was chosen only after checking that it did not exist.
+        os.replace(staging, target)
+    except OSError:
+        # Preserve the completed clone for manual inspection if another process
+        # created the destination after our initial check.
+        print(
+            f"Не удалось переместить временный клон {staging} в {target}; "
+            "временный каталог сохранён.",
+            flush=True,
+        )
+        return None
     return target
-
 
 def collect(
     repos: list[str],
