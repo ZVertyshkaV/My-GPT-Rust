@@ -4071,6 +4071,15 @@ fn t_generation_tokens() -> bool {
         && (MERGE_BASE..VOCAB).all(|id| tok.is_generatable(id) == !tok.pieces[id].contains(&0xff))
 }
 fn t_attention() -> bool {
+    let max_diff = |actual: &[f32], expected: &[f32]| -> (f32, usize) {
+        let mut best = (0.0f32, 0usize);
+        for (i, (&a, &b)) in actual.iter().zip(expected).enumerate() {
+            if !a.is_finite() || !b.is_finite() { return (f32::INFINITY, i); }
+            let diff = (a - b).abs();
+            if diff > best.0 { best = (diff, i); }
+        }
+        best
+    };
     let t = if cfg!(test) { (BLOCK / 2).max(32) } else { 64.min(BLOCK) }; // short prefix: tests fixed BLOCK-stride indexing without allocating a 2K quadratic matrix
     let q: Vec<f32> = (0..t * D).map(|i| ((i * 13 % 97) as f32 * 0.01).sin()).collect();
     let k: Vec<f32> = (0..t * KV).map(|i| ((i * 7 % 89) as f32 * 0.013).cos()).collect();
@@ -4117,8 +4126,16 @@ fn t_attention() -> bool {
             normalized &= att[row + valid..row + width].iter().all(|x| x.abs() < 1e-7);
         }
     }
-    let forward_close = ao.iter().zip(&ref_ao).all(|(a, b)| (a - b).abs() < 2e-3)
-        && att.iter().zip(&ref_att).all(|(a, b)| (a - b).abs() < 2e-3);
+    let (ao_max_diff, ao_max_index) = max_diff(&ao, &ref_ao);
+    let (att_max_diff, att_max_index) = max_diff(&att, &ref_att);
+    let forward_close = ao_max_diff < 2e-3 && att_max_diff < 2e-3;
+    if !normalized {
+        eprintln!("GQA attention test: probability rows are not normalized or masked padding is nonzero");
+    }
+    if !forward_close {
+        eprintln!("GQA attention forward mismatch: output max |Δ| {:.3e} at {}; probabilities max |Δ| {:.3e} at {}",
+            ao_max_diff, ao_max_index, att_max_diff, att_max_index);
+    }
 
     let dout: Vec<f32> = (0..t * D).map(|i| ((i * 5 % 71) as f32 * 0.02).cos()).collect();
     let mut dq = zeros(t * D);
@@ -4146,9 +4163,14 @@ fn t_attention() -> bool {
             }
         }
     }
-    let backward_close = dq.iter().zip(&ref_dq).all(|(a, b)| (a - b).abs() < 5e-3)
-        && dk.iter().zip(&ref_dk).all(|(a, b)| (a - b).abs() < 5e-3)
-        && dv.iter().zip(&ref_dv).all(|(a, b)| (a - b).abs() < 5e-3);
+    let (dq_max_diff, dq_max_index) = max_diff(&dq, &ref_dq);
+    let (dk_max_diff, dk_max_index) = max_diff(&dk, &ref_dk);
+    let (dv_max_diff, dv_max_index) = max_diff(&dv, &ref_dv);
+    let backward_close = dq_max_diff < 5e-3 && dk_max_diff < 5e-3 && dv_max_diff < 5e-3;
+    if !backward_close {
+        eprintln!("GQA attention backward mismatch: dQ max |Δ| {:.3e} at {}; dK {:.3e} at {}; dV {:.3e} at {}",
+            dq_max_diff, dq_max_index, dk_max_diff, dk_max_index, dv_max_diff, dv_max_index);
+    }
 
     normalized && forward_close && backward_close
         && ao.iter().all(|x| x.is_finite())
@@ -5091,14 +5113,15 @@ fn cuda_kernel_self_test() -> Result<(), String> {
     if !gpu::causal_softmax(&mut probabilities, rows, seq, scale) {
         return Err("CUDA causal softmax не запустился".to_string());
     }
-    let mut ref_prob = scores.clone();
+    // The full causal row is defined: valid prefix is softmax, future slots are zero.
+    let mut ref_prob = zeros(rows * seq);
     for row in 0..rows {
         let valid = row % seq + 1;
         let base = row * seq;
-        for j in 0..valid { ref_prob[base+j] *= scale; }
+        for j in 0..valid { ref_prob[base+j] = scores[base+j] * scale; }
         softmax(&mut ref_prob[base..base+valid]);
     }
-    cuda_check_close("causal softmax", &probabilities, &ref_prob, 3e-5)?;
+    cuda_check_close("causal softmax (including zeroed future slots)", &probabilities, &ref_prob, 3e-5)?;
 
     let dscore: Vec<f32> = (0..rows * seq)
         .map(|i| ((i * 29 % 89) as f32 * 0.017).cos())
@@ -5528,7 +5551,7 @@ fn cuda_kernel_self_test() -> Result<(), String> {
     if gpu::execution_failed() {
         return Err("одна из CUDA операций отметила runtime failure".to_string());
     }
-    println!("CUDA self-test: causal softmax/backward, RMSNorm/backward, RoPE, masked loss, SwiGLU/backward, local GQA attention/backward — OK");
+    println!("CUDA self-test: causal softmax (masked future slots), global/local GQA attention forward+backward, RMSNorm/backward, RoPE, masked loss, SwiGLU/backward — OK");
     Ok(())
 }
 
