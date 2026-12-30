@@ -20,14 +20,19 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-const N_LAYER: usize = 6;
+// Отдельный opt-in режим 100M: обычная сборка остаётся совместимой с v6 FULL/POCKET.
+const MODEL_100M: bool = cfg!(model_100m);
+#[cfg(all(model_100m, not(full)))]
+compile_error!("model_100m is a FULL-only architecture; compile with --cfg full");
+
+const N_LAYER: usize = if MODEL_100M { 8 } else { 6 };
 const LOOP: usize = 2; // те же слои прогоняются дважды (Loop Transformer)
-const D: usize = 768; // hidden size для модели около 50 млн параметров
+const D: usize = if MODEL_100M { 1024 } else { 768 };
 const N_HEAD: usize = 8; // Q-головы
 const N_KV: usize = 4; // K/V-головы: пара Q-голов делит одну
-const HD: usize = D / N_HEAD; // 96; смена голов меняет формат весов
+const HD: usize = D / N_HEAD;
 const KV: usize = N_KV * HD;
-const F: usize = 1856; // ширина SwiGLU FFN для модели около 50 млн параметров
+const F: usize = if MODEL_100M { 2240 } else { 1856 };
 const BLOCK: usize = if cfg!(test) { 64 } else { 2048 }; // production: 2K; быстрый короткий контекст в unit-тестах
 const CTX: usize = BLOCK;
 const VOCAB: usize = 8192;
@@ -56,7 +61,7 @@ const MAX_STEPS: usize = 50000;
 // Позволяет остановить обучение командой «стоп» или «выход» из другого потока ввода.
 static STOP_TRAINING: AtomicBool = AtomicBool::new(false);
 static STOP_API: AtomicBool = AtomicBool::new(false);
-const BRAIN: &str = if POCKET { "brain_v6.bin" } else { "brain_v6_full.bin" };
+const BRAIN: &str = if MODEL_100M { "brain_v7_100m.bin" } else if POCKET { "brain_v6.bin" } else { "brain_v6_full.bin" };
 const MEMORY: &str = "memory.txt";
 const MERGES_FILE: &str = "vocab_v5.txt";
 const TOKENS_FILE: &str = "tokens_v5.txt";
@@ -118,7 +123,7 @@ const fn layout(l: usize) -> Off {
     Off { norm1, qn, kn, wq, wk, wv, wg, wo, norm2, gate, up, down, end: down + D * F }
 }
 
-const VERSION: &str = if POCKET { "v6p" } else { "v6f" };
+const VERSION: &str = if MODEL_100M { "v7f100" } else if POCKET { "v6p" } else { "v6f" };
 const EMB: usize = 0;
 const LNF: usize = layout(N_LAYER - 1).end;
 const HEAD: usize = LNF + D;
@@ -4390,7 +4395,9 @@ fn t_workspace_path_guard() -> bool {
 }
 
 fn t_parameter_count() -> bool {
-    if POCKET {
+    if MODEL_100M {
+        !POCKET && TOTAL == 99_634_176
+    } else if POCKET {
         TOTAL == 49_163_136
     } else {
         TOTAL == 50_342_784
@@ -5618,7 +5625,9 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mode = if POCKET { "POCKET" } else { "FULL" };
     println!("Модель {}: {} параметров ({:.3} млн)", mode, TOTAL, TOTAL as f64 / 1_000_000.0);
-    println!("Архитектура: {} слоёв × {} прохода с общими весами; D={}, F={}, vocab={}, контекст={}", N_LAYER, LOOP, D, F, VOCAB, CTX);
+    println!("Конфигурация: {}; архитектура: {} слоёв × {} прохода с общими весами; D={}, F={}, Q/KV={}/{}, vocab={}, контекст={}",
+        if MODEL_100M { "100M FULL" } else if POCKET { "50M POCKET" } else { "50M FULL" },
+        N_LAYER, LOOP, D, F, N_HEAD, N_KV, VOCAB, CTX);
     println!("Важно: LOOP повторно использует те же веса и не умножает число параметров.");
     println!("Контекст 2048; FULL хранит локальные attention-строки компактно (32 позиции).");
     println!("Обучение: micro-batch={} × accumulation={} окон, effective={} токенов/optimizer step; LR={}, warmup={}, cosine-план={} шагов; CPU optimizer threads={}", BATCH, ACCUM_STEPS, BATCH * ACCUM_STEPS * BLOCK, LR, WARMUP, PLAN_STEPS, optimizer_threads(TOTAL));
