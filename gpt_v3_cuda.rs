@@ -554,6 +554,12 @@ mod gpu {
     pub fn gemm_count() -> u64 { 0 }
     pub fn gemm_seconds() -> f32 { 0.0 }
     pub fn kernel_seconds() -> f32 { 0.0 }
+    pub fn transfer_h2d_bytes() -> u64 { 0 }
+    pub fn transfer_d2h_bytes() -> u64 { 0 }
+    pub fn stream_sync_count() -> u64 { 0 }
+    pub fn weight_upload_count() -> u64 { 0 }
+    pub fn linear_cpu_fallback_count() -> u64 { 0 }
+    pub fn record_linear_cpu_fallback() {}
     pub fn kernels_available() -> bool { false }
     pub fn strict_cuda() -> bool { false }
     pub fn clear_execution_failed() {}
@@ -760,6 +766,12 @@ mod gpu {
     static GEMM_COUNT: AtomicU64 = AtomicU64::new(0);
     static GEMM_NANOS: AtomicU64 = AtomicU64::new(0);
     static KERNEL_NANOS: AtomicU64 = AtomicU64::new(0);
+    // P0 telemetry: counters cover Rust/cuBLAS transfers; native-kernel staging is tracked separately in a later phase.
+    static H2D_BYTES: AtomicU64 = AtomicU64::new(0);
+    static D2H_BYTES: AtomicU64 = AtomicU64::new(0);
+    static STREAM_SYNCS: AtomicU64 = AtomicU64::new(0);
+    static WEIGHT_UPLOADS: AtomicU64 = AtomicU64::new(0);
+    static LINEAR_CPU_FALLBACKS: AtomicU64 = AtomicU64::new(0);
     static GPU_EXECUTION_FAILED: AtomicBool = AtomicBool::new(false);
 
     pub fn strict_cuda() -> bool {
@@ -1209,6 +1221,12 @@ mod gpu {
     pub fn gemm_seconds() -> f32 {
         GEMM_NANOS.load(Ordering::Relaxed) as f64 as f32 / 1_000_000_000.0
     }
+    pub fn transfer_h2d_bytes() -> u64 { H2D_BYTES.load(Ordering::Relaxed) }
+    pub fn transfer_d2h_bytes() -> u64 { D2H_BYTES.load(Ordering::Relaxed) }
+    pub fn stream_sync_count() -> u64 { STREAM_SYNCS.load(Ordering::Relaxed) }
+    pub fn weight_upload_count() -> u64 { WEIGHT_UPLOADS.load(Ordering::Relaxed) }
+    pub fn linear_cpu_fallback_count() -> u64 { LINEAR_CPU_FALLBACKS.load(Ordering::Relaxed) }
+    pub fn record_linear_cpu_fallback() { LINEAR_CPU_FALLBACKS.fetch_add(1, Ordering::Relaxed); }
 
     /// Копирует весь checkpoint на устройство один раз после обновления Adam.
     /// Далее матричные слои читают веса напрямую из VRAM, не пересылая их при каждом GEMM.
@@ -1233,6 +1251,9 @@ mod gpu {
             g.weights_valid = false;
             return false;
         }
+        H2D_BYTES.fetch_add((p.len() * 4) as u64, Ordering::Relaxed);
+        STREAM_SYNCS.fetch_add(1, Ordering::Relaxed);
+        WEIGHT_UPLOADS.fetch_add(1, Ordering::Relaxed);
         g.host_weights_ptr = ptr;
         g.host_weights_len = p.len();
         g.weights_valid = true;
@@ -1343,6 +1364,9 @@ mod gpu {
             eprintln!("\n{}; этот матричный блок досчитаю на CPU", e);
             return false;
         }
+        H2D_BYTES.fetch_add(((a_need + if cached_b.is_none() { b_need } else { 0 }) * 4) as u64, Ordering::Relaxed);
+        D2H_BYTES.fetch_add((out_len * 4) as u64, Ordering::Relaxed);
+        STREAM_SYNCS.fetch_add(1, Ordering::Relaxed);
         for (dst, &value) in out.iter_mut().zip(g.out[..out_len].iter()) { *dst += value; }
         GEMM_COUNT.fetch_add(1, Ordering::Relaxed);
         GEMM_NANOS.fetch_add(gemm_started.elapsed().as_nanos().min(u64::MAX as u128) as u64, Ordering::Relaxed);
@@ -1454,6 +1478,9 @@ mod gpu {
             eprintln!("\\n{}; этот линейный backward-блок досчитаю на CPU", e);
             return false;
         }
+        H2D_BYTES.fetch_add(((dy_need + x_need) * 4) as u64, Ordering::Relaxed);
+        D2H_BYTES.fetch_add(((w_need + dx_need) * 4) as u64, Ordering::Relaxed);
+        STREAM_SYNCS.fetch_add(1, Ordering::Relaxed);
         for (dst, &value) in gw.iter_mut().zip(g.out2[..w_need].iter()) { *dst += value; }
         for (dst, &value) in dx.iter_mut().zip(g.out[..dx_need].iter()) { *dst += value; }
         GEMM_COUNT.fetch_add(2, Ordering::Relaxed);
@@ -1717,6 +1744,7 @@ fn linear(w: &[f32], x: &[f32], y: &mut [f32], inp: usize, out: usize) {
     y.fill(0.0);
     let t = x.len() / inp;
     if gpu::mm(gpu::Op::Abt, x, w, y, t, out, inp) { return; }
+    gpu::record_linear_cpu_fallback();
     if t == 0 || x.len() < t * inp || y.len() < t * out || w.len() < out * inp { return; }
 
     let work = t.saturating_mul(out).saturating_mul(inp);
@@ -3016,6 +3044,11 @@ impl Model {
             let gemm_seconds_before = gpu::gemm_seconds();
             let gemm_count_before = gpu::gemm_count();
             let kernel_seconds_before = gpu::kernel_seconds();
+            let h2d_before = gpu::transfer_h2d_bytes();
+            let d2h_before = gpu::transfer_d2h_bytes();
+            let sync_before = gpu::stream_sync_count();
+            let uploads_before = gpu::weight_upload_count();
+            let linear_fallback_before = gpu::linear_cpu_fallback_count();
             // Gradient accumulation: веса не обновляются между micro-окнами;
             // один Work повторно используется, поэтому пик RAM почти не растёт.
             for w in workers.iter_mut() { w.stage_timings.reset(); }
@@ -3084,6 +3117,11 @@ impl Model {
             let gemm_seconds = (gpu::gemm_seconds() - gemm_seconds_before).max(0.0);
             let gemm_calls = gpu::gemm_count().saturating_sub(gemm_count_before);
             let kernel_seconds = (gpu::kernel_seconds() - kernel_seconds_before).max(0.0);
+            let h2d_mib = gpu::transfer_h2d_bytes().saturating_sub(h2d_before) as f64 / (1024.0 * 1024.0);
+            let d2h_mib = gpu::transfer_d2h_bytes().saturating_sub(d2h_before) as f64 / (1024.0 * 1024.0);
+            let stream_syncs = gpu::stream_sync_count().saturating_sub(sync_before);
+            let weight_uploads = gpu::weight_upload_count().saturating_sub(uploads_before);
+            let linear_fallbacks = gpu::linear_cpu_fallback_count().saturating_sub(linear_fallback_before);
             let backprop_cpu_estimate = (backprop_seconds - gemm_seconds - kernel_seconds).max(0.0);
             let stages = &workers[0].stage_timings;
             eprintln!("step {}/{} (global {}) loss {:.4} grad_norm {:.3e}  {:.1} с/шаг  {:.0} токенов/с  backprop {:.2} с (forward {:.2}; attention fwd {:.2}; FFN {:.2}; backward {:.2}; attention bwd {:.2}; CE {:.2}; GEMM+sync {:.2}; CUDA kernels {:.2}; CPU/прочее ~{:.2}; {} GEMM)  Adam+decay {:.2} с  CPU threads={}",
@@ -3091,6 +3129,8 @@ impl Model {
                 backprop_seconds, stages.forward, stages.attention_forward, stages.ffn_forward, stages.backward,
                 stages.attention_backward, stages.cross_entropy, gemm_seconds, kernel_seconds,
                 backprop_cpu_estimate, gemm_calls, optimizer_seconds, optimizer_threads(TOTAL));
+            eprintln!("GPU_IO: H2D {:.1} MiB | D2H {:.1} MiB | stream_sync {} | weight_uploads {} | linear_CPU_fallbacks {}",
+                h2d_mib, d2h_mib, stream_syncs, weight_uploads, linear_fallbacks);
             if step % CHECKPOINT_EVERY == 0 {
                 if self.save_report() {
                     eprintln!("checkpoint: {} (global step {})", BRAIN, self.t);
