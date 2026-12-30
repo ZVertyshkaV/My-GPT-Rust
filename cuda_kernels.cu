@@ -252,6 +252,17 @@ __global__ void swiglu_forward_kernel(const float* gate, const float* up,
     act[i] = x * (1.0f / (1.0f + expf(-x))) * u;
 }
 
+__global__ void split_gate_up_kernel(const float* packed, float* gate, float* up,
+    int rows, int width) {
+    size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    size_t n = (size_t)rows * width;
+    if (i >= n) return;
+    int row = (int)(i / width);
+    int col = (int)(i % width);
+    gate[i] = packed[(size_t)row * (2 * width) + col];
+    up[i] = packed[(size_t)row * (2 * width) + width + col];
+}
+
 __global__ void swiglu_backward_kernel(const float* dact, const float* gate,
     const float* up, float* dgate, float* dup, size_t n, float clamp_value) {
     size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -564,6 +575,39 @@ extern "C" VERTYSHKA_EXPORT int vk_attention_softmax_backward_device(
     cudaStream_t caller_stream = reinterpret_cast<cudaStream_t>(stream_ptr);
     attention_softmax_backward_kernel<<<rows, THREADS, 0, caller_stream>>>(
         device_prob, device_dscore, device_ds, rows, seq, scale);
+    return (int)cudaGetLastError();
+}
+
+// Device-pointer FFN primitives; all operations are queued on the caller's stream.
+// The host only downloads caches required by backward after the complete FFN pipeline.
+extern "C" VERTYSHKA_EXPORT int vk_rmsnorm_device(
+    const float* x, const float* gamma, float* hat, float* rstd, float* y,
+    int rows, int dim, float eps, void* stream_ptr) {
+    if (!x || !gamma || !hat || !rstd || !y || rows <= 0 || dim <= 0 || !stream_ptr)
+        return (int)cudaErrorInvalidValue;
+    cudaStream_t caller_stream = reinterpret_cast<cudaStream_t>(stream_ptr);
+    rmsnorm_kernel<<<rows, THREADS, 0, caller_stream>>>(x, gamma, hat, rstd, y, rows, dim, eps);
+    return (int)cudaGetLastError();
+}
+
+extern "C" VERTYSHKA_EXPORT int vk_split_gate_up_device(
+    const float* packed, float* gate, float* up, int rows, int width, void* stream_ptr) {
+    if (!packed || !gate || !up || rows <= 0 || width <= 0 || !stream_ptr)
+        return (int)cudaErrorInvalidValue;
+    cudaStream_t caller_stream = reinterpret_cast<cudaStream_t>(stream_ptr);
+    size_t n = (size_t)rows * width;
+    split_gate_up_kernel<<<(unsigned)((n + 255) / 256), 256, 0, caller_stream>>>(
+        packed, gate, up, rows, width);
+    return (int)cudaGetLastError();
+}
+
+extern "C" VERTYSHKA_EXPORT int vk_swiglu_forward_device(
+    const float* gate, const float* up, float* act, size_t n, float clamp_value, void* stream_ptr) {
+    if (!gate || !up || !act || n == 0 || !stream_ptr)
+        return (int)cudaErrorInvalidValue;
+    cudaStream_t caller_stream = reinterpret_cast<cudaStream_t>(stream_ptr);
+    swiglu_forward_kernel<<<(unsigned)((n + 255) / 256), 256, 0, caller_stream>>>(
+        gate, up, act, n, clamp_value);
     return (int)cudaGetLastError();
 }
 
