@@ -5685,12 +5685,10 @@ fn main() {
             None => 1000,
         };
         STOP_TRAINING.store(false, Ordering::Relaxed);
+        let sft_target = model.t.saturating_add(steps as u64);
         println!(
             "COLAB_SFT_START: global {} -> target {} ({} SFT steps), dataset {}",
-            model.t,
-            model.t.saturating_add(steps as u64),
-            steps,
-            path
+            model.t, sft_target, steps, path
         );
         let data = match load_sft_data(path) {
             Some(data) => data,
@@ -5716,7 +5714,7 @@ fn main() {
             println!(
                 "COLAB_SFT_STOPPED: global step {} / {}",
                 model.t,
-                model.t.saturating_add(0)
+                sft_target
             );
         } else {
             println!("COLAB_SFT_DONE: global step {}", model.t);
