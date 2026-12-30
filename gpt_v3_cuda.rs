@@ -481,6 +481,15 @@ fn axpy(a: f32, x: &[f32], y: &mut [f32]) {
 const OPTIMIZER_PARALLEL_THRESHOLD: usize = 262_144;
 const OPTIMIZER_MAX_THREADS: usize = 8;
 
+const CPU_PARALLEL_MAX_THREADS: usize = 8;
+const CPU_PARALLEL_MIN_WORK: usize = 1_000_000;
+
+fn cpu_parallel_workers(work: usize, independent_units: usize) -> usize {
+    if independent_units <= 1 || work < CPU_PARALLEL_MIN_WORK { return 1; }
+    let available = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+    available.min(CPU_PARALLEL_MAX_THREADS).min(independent_units).max(1)
+}
+
 fn optimizer_threads(len: usize) -> usize {
     if len < OPTIMIZER_PARALLEL_THRESHOLD { return 1; }
     let available = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
@@ -1671,14 +1680,31 @@ fn rope(x: &mut [f32], table: &[(f32, f32)], sign: f32) {
 /// Поворачивает все головы во всех позициях (строка = heads * HD)
 fn rope_all(x: &mut [f32], table: &[(f32, f32)], heads: usize, sign: f32) {
     if gpu::rope(x, table, heads, HD, sign) { return; }
-    for (pos, row) in x.chunks_exact_mut(heads * HD).enumerate() {
-        let tb = &table[pos * HD / 2..(pos + 1) * HD / 2];
-        for head in row.chunks_exact_mut(HD) {
-            rope(head, tb, sign);
+    let row_width = heads * HD;
+    if row_width == 0 || x.len() % row_width != 0 { return; }
+    let rows = x.len() / row_width;
+    let workers = cpu_parallel_workers(rows.saturating_mul(row_width), rows);
+    if workers <= 1 {
+        for (pos, row) in x.chunks_exact_mut(row_width).enumerate() {
+            let tb = &table[pos * HD / 2..(pos + 1) * HD / 2];
+            for head in row.chunks_exact_mut(HD) { rope(head, tb, sign); }
         }
+        return;
     }
+    let rows_per_worker = (rows + workers - 1) / workers;
+    std::thread::scope(|scope| {
+        for (chunk_index, part) in x.chunks_mut(rows_per_worker * row_width).enumerate() {
+            let first_row = chunk_index * rows_per_worker;
+            scope.spawn(move || {
+                for (offset, row) in part.chunks_exact_mut(row_width).enumerate() {
+                    let pos = first_row + offset;
+                    let table_row = &table[pos * HD / 2..(pos + 1) * HD / 2];
+                    for head in row.chunks_exact_mut(HD) { rope(head, table_row, sign); }
+                }
+            });
+        }
+    });
 }
-
 /// Первая позиция, которую видит токен i в слое l.
 fn first_seen(l: usize, i: usize) -> usize {
     if is_local(l) { i.saturating_sub(WINDOW - 1) } else { 0 }
@@ -2121,26 +2147,49 @@ fn cross_entropy_masked(logits: &[f32], targets: &[usize], dl: &mut [f32], mask:
     dl.fill(0.0);
     let active: f32 = mask.iter().take(t).map(|&m| m.clamp(0.0, 1.0)).sum();
     if active <= 0.0 { return 0.0; }
-    let mut loss = 0.0f32;
-    for i in 0..t {
-        let m = mask[i].clamp(0.0, 1.0);
-        if m == 0.0 { continue; }
-        let lg = &logits[i * VOCAB..(i + 1) * VOCAB];
-        let d = &mut dl[i * VOCAB..(i + 1) * VOCAB];
-        let y = targets[i];
-        if y >= VOCAB { continue; }
-        let mx = lg.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-        let mut sum = 0.0f32;
-        for (dv, &v) in d.iter_mut().zip(lg) { *dv = (v - mx).exp(); sum += *dv; }
-        if !(sum > 0.0) || !sum.is_finite() { return f32::INFINITY; }
-        loss += m * (sum.ln() - (lg[y] - mx));
-        let scale = weight * m / (sum * active);
-        d.iter_mut().for_each(|v| *v *= scale);
-        d[y] -= weight * m / active;
-    }
-    loss / active
-}
 
+    let compute_rows = |logits_part: &[f32], targets_part: &[usize],
+                        mask_part: &[f32], dl_part: &mut [f32]| -> f32 {
+        let rows = targets_part.len();
+        let mut loss = 0.0f32;
+        for i in 0..rows {
+            let m = mask_part[i].clamp(0.0, 1.0);
+            if m == 0.0 { continue; }
+            let lg = &logits_part[i * VOCAB..(i + 1) * VOCAB];
+            let d = &mut dl_part[i * VOCAB..(i + 1) * VOCAB];
+            let y = targets_part[i];
+            if y >= VOCAB { continue; }
+            let mx = lg.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let mut sum = 0.0f32;
+            for (dv, &v) in d.iter_mut().zip(lg) { *dv = (v - mx).exp(); sum += *dv; }
+            if !(sum > 0.0) || !sum.is_finite() { return f32::INFINITY; }
+            loss += m * (sum.ln() - (lg[y] - mx));
+            let scale = weight * m / (sum * active);
+            d.iter_mut().for_each(|v| *v *= scale);
+            d[y] -= weight * m / active;
+        }
+        loss
+    };
+
+    let workers = cpu_parallel_workers(t.saturating_mul(VOCAB), t);
+    if workers <= 1 {
+        return compute_rows(&logits[..t * VOCAB], targets, &mask[..t], &mut dl[..t * VOCAB]) / active;
+    }
+    let rows_per_worker = (t + workers - 1) / workers;
+    let total_loss = std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for (chunk_index, dl_part) in dl[..t * VOCAB].chunks_mut(rows_per_worker * VOCAB).enumerate() {
+            let start = chunk_index * rows_per_worker;
+            let rows = dl_part.len() / VOCAB;
+            let logits_part = &logits[start * VOCAB..(start + rows) * VOCAB];
+            let targets_part = &targets[start..start + rows];
+            let mask_part = &mask[start..start + rows];
+            handles.push(scope.spawn(move || compute_rows(logits_part, targets_part, mask_part, dl_part)));
+        }
+        handles.into_iter().map(|h| h.join().unwrap_or(f32::INFINITY)).sum::<f32>()
+    });
+    total_loss / active
+}
 // === BACKWARD ===
 /// Forward + полный backward; loss (только next) в w.loss, градиенты в w.grad
 fn backprop(p: &[f32], w: &mut Work) {
