@@ -131,6 +131,71 @@ const HEAD: usize = LNF + D;
 const MTP: usize = HEAD + VOCAB * D; // проекция MTP, выходная матрица общая с head
 const TOTAL: usize = MTP + D * D;
 
+// Exact v6 FULL layout used only by the explicit 50M -> 100M warm-start importer.
+const V6_D: usize = 768;
+const V6_F: usize = 1856;
+const V6_LAYERS: usize = 6;
+const V6_HD: usize = V6_D / 8;
+const V6_KV: usize = 4 * V6_HD;
+const V6_VOCAB: usize = 8192;
+const fn v6_layout(l: usize) -> Off {
+    let start = if l == 0 { V6_VOCAB * V6_D } else { v6_layout(l - 1).end };
+    let norm1 = start;
+    let qn = norm1 + V6_D;
+    let kn = qn + V6_HD;
+    let wq = kn + V6_HD;
+    let wk = wq + V6_D * V6_D;
+    let wv = if l == V6_LAYERS - 1 { wk } else { wk + V6_KV * V6_D };
+    let wg = wv + V6_KV * V6_D;
+    let wo = wg + if l % 3 == 2 { V6_D * V6_D } else { 0 };
+    let norm2 = wo + V6_D * V6_D;
+    let gate = norm2 + V6_D;
+    let up = gate + V6_F * V6_D;
+    let down = up + V6_F * V6_D;
+    Off { norm1, qn, kn, wq, wk, wv, wg, wo, norm2, gate, up, down, end: down + V6_D * V6_F }
+}
+const V6_LNF: usize = v6_layout(V6_LAYERS - 1).end;
+const V6_HEAD: usize = V6_LNF + V6_D;
+const V6_MTP: usize = V6_HEAD + V6_VOCAB * V6_D;
+const V6_TOTAL: usize = V6_MTP + V6_D * V6_D;
+
+fn copy_padded_vector(
+    source: &[f32], source_at: usize, target: &mut [f32], target_at: usize, count: usize,
+) -> io::Result<()> {
+    let source_end = source_at.checked_add(count)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "source vector offset overflow"))?;
+    let target_end = target_at.checked_add(count)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "target vector offset overflow"))?;
+    if source_end > source.len() || target_end > target.len() {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "vector range outside checkpoint layout"));
+    }
+    target[target_at..target_end].copy_from_slice(&source[source_at..source_end]);
+    Ok(())
+}
+
+fn copy_padded_matrix(
+    source: &[f32], source_at: usize, old_rows: usize, old_cols: usize,
+    target: &mut [f32], target_at: usize, new_rows: usize, new_cols: usize,
+) -> io::Result<()> {
+    if old_rows > new_rows || old_cols > new_cols {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "legacy matrix is larger than target matrix"));
+    }
+    let source_len = old_rows.checked_mul(old_cols)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "source matrix size overflow"))?;
+    let target_len = new_rows.checked_mul(new_cols)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "target matrix size overflow"))?;
+    if source_at.checked_add(source_len).filter(|&n| n <= source.len()).is_none()
+        || target_at.checked_add(target_len).filter(|&n| n <= target.len()).is_none() {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "matrix range outside checkpoint layout"));
+    }
+    for row in 0..old_rows {
+        let src = source_at + row * old_cols;
+        let dst = target_at + row * new_cols;
+        target[dst..dst + old_cols].copy_from_slice(&source[src..src + old_cols]);
+    }
+    Ok(())
+}
+
 // === RNG ===
 struct Rng(u64);
 impl Rng {
@@ -2904,6 +2969,101 @@ fn atomic_replace_path(tmp: &str, destination: &str) -> io::Result<()> {
 }
 
 impl Model {
+    /// Warm-start 100M FULL from a compatible v6 FULL checkpoint.
+    /// Old dimensions are copied into the upper-left tensor blocks; new dimensions
+    /// and the two added layers retain fresh initialization. Adam state is reset.
+    fn import_v6_full_checkpoint(&mut self, path: &str) -> io::Result<(u64, f32)> {
+        if !MODEL_100M || POCKET {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput,
+                "v6 import is supported only by the 100M FULL build"));
+        }
+        let data = fs::read(path)?;
+        let newline = data.iter().position(|&b| b == b'\\n')
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "checkpoint header is missing"))?;
+        let header = std::str::from_utf8(&data[..newline])
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "checkpoint header is not UTF-8"))?;
+        let fields: Vec<&str> = header.split_whitespace().collect();
+        if (fields.len() != 4 && fields.len() != 5)
+            || fields[0] != "v6f"
+            || fields[1].parse::<usize>() != Ok(V6_TOTAL) {
+            return Err(io::Error::new(io::ErrorKind::InvalidData,
+                "source is not a supported v6 FULL 50M checkpoint"));
+        }
+        if fields.len() == 5 && tokenizer_fingerprint().as_deref() != Some(fields[4]) {
+            return Err(io::Error::new(io::ErrorKind::InvalidData,
+                "v6 checkpoint MorphBPE fingerprint does not match the current tokenizer"));
+        }
+        if fields.len() == 4 {
+            eprintln!("WARNING: legacy v6 checkpoint has no tokenizer fingerprint; explicit import requested.");
+        }
+        let source_step = fields[2].parse::<u64>()
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid source optimizer step"))?;
+        let source_loss = fields[3].parse::<f32>()
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid source loss"))?;
+        if !source_loss.is_finite() {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "source loss is not finite"));
+        }
+        let body = &data[newline + 1..];
+        if body.len() != V6_TOTAL * 12 || body.len() % 4 != 0 {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "v6 checkpoint payload has an unexpected size"));
+        }
+        if body.chunks_exact(4).any(|b| {
+            !f32::from_le_bytes([b[0], b[1], b[2], b[3]]).is_finite()
+        }) {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "v6 checkpoint contains NaN or infinity"));
+        }
+        let source_weights: Vec<f32> = body[..V6_TOTAL * 4].chunks_exact(4)
+            .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            .collect();
+        if source_weights.len() != V6_TOTAL {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "could not decode v6 weights"));
+        }
+
+        // Preserve the full vocabulary rows and old hidden dimensions.
+        copy_padded_matrix(&source_weights, 0, V6_VOCAB, V6_D,
+            &mut self.p, EMB, VOCAB, D)?;
+        for layer in 0..V6_LAYERS {
+            let old = v6_layout(layer);
+            let new = layout(layer);
+            copy_padded_vector(&source_weights, old.norm1, &mut self.p, new.norm1, V6_D)?;
+            copy_padded_vector(&source_weights, old.qn, &mut self.p, new.qn, V6_HD)?;
+            copy_padded_vector(&source_weights, old.kn, &mut self.p, new.kn, V6_HD)?;
+            copy_padded_matrix(&source_weights, old.wq, V6_D, V6_D,
+                &mut self.p, new.wq, D, D)?;
+            copy_padded_matrix(&source_weights, old.wk, V6_KV, V6_D,
+                &mut self.p, new.wk, KV, D)?;
+            // v6's final block shares K/V. In v7 layer 5 has separate K and V,
+            // so seed both new matrices from the old unified projection.
+            let old_v = if layer == V6_LAYERS - 1 { old.wk } else { old.wv };
+            copy_padded_matrix(&source_weights, old_v, V6_KV, V6_D,
+                &mut self.p, new.wv, KV, D)?;
+            if layer % 3 == 2 {
+                copy_padded_matrix(&source_weights, old.wg, V6_D, V6_D,
+                    &mut self.p, new.wg, D, D)?;
+            }
+            copy_padded_matrix(&source_weights, old.wo, V6_D, V6_D,
+                &mut self.p, new.wo, D, D)?;
+            copy_padded_vector(&source_weights, old.norm2, &mut self.p, new.norm2, V6_D)?;
+            copy_padded_matrix(&source_weights, old.gate, V6_F, V6_D,
+                &mut self.p, new.gate, F, D)?;
+            copy_padded_matrix(&source_weights, old.up, V6_F, V6_D,
+                &mut self.p, new.up, F, D)?;
+            copy_padded_matrix(&source_weights, old.down, V6_D, V6_F,
+                &mut self.p, new.down, D, F)?;
+        }
+        copy_padded_vector(&source_weights, V6_LNF, &mut self.p, LNF, V6_D)?;
+        copy_padded_matrix(&source_weights, V6_HEAD, V6_VOCAB, V6_D,
+            &mut self.p, HEAD, VOCAB, D)?;
+        copy_padded_matrix(&source_weights, V6_MTP, V6_D, V6_D,
+            &mut self.p, MTP, D, D)?;
+
+        self.m.fill(0.0);
+        self.v.fill(0.0);
+        self.t = 0;
+        self.loss = source_loss;
+        Ok((source_step, source_loss))
+    }
+
     fn new() -> Self {
         let mut rng = Rng::new();
         let mut p = zeros(TOTAL);
@@ -4536,1143 +4696,55 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("brain_v6_test.bin").to_string_lossy().to_string();
         let mut model = Model::new();
-        model.t = 10;
-        model.loss = 1.0;
-        model.save(&path).unwrap();
-        model.t = 5;
-        assert!(model.save(&path).is_err(), "older step must not overwrite newer checkpoint");
-        model.save_restored(&path).unwrap();
-        let file = File::open(&path).unwrap();
-        let mut header = String::new();
-        io::BufReader::new(file).read_line(&mut header).unwrap();
-        assert_eq!(header.split_whitespace().nth(2), Some("5"));
-        assert!(std::path::Path::new(&format!("{}.restore_backup_0", path)).is_file());
-        let _ = fs::remove_dir_all(&dir);
-    }
-    #[cfg(cuda)]
-    #[test]
-    #[ignore = "requires an initialized CUDA/cuBLAS device; run explicitly on GPU"]
-    fn cuda_attention_backend_matches_cpu_reference() {
-        let before = gpu::gemm_count();
-
-        // POCKET layer 0 and FULL layer 2 are global; local FULL layers stay on CPU.
-        // BLOCK=64 in tests, and 64*64*HD exceeds the backend's GEMM threshold.
-        let layer = if POCKET { 0 } else { 2 };
-        let t = 64;
-        let scale = 1.0 / (HD as f32).sqrt();
-        let q: Vec<f32> = (0..t * D).map(|i| ((i * 13 % 97) as f32 * 0.01).sin()).collect();
-        let k: Vec<f32> = (0..t * KV).map(|i| ((i * 7 % 89) as f32 * 0.013).cos()).collect();
-        let v: Vec<f32> = (0..t * KV).map(|i| ((i * 11 % 83) as f32 * 0.009).sin()).collect();
-        let mut att = zeros(N_HEAD * t * attention_width(layer));
-        let mut ao = zeros(t * D);
-        let mut attention_scratch = AttentionScratch::default();
-        attention_forward(&q, &k, &v, &mut att, &mut ao, t, layer, scale, &mut attention_scratch);
-
-        // Independent CPU reference for GPU QK^T and P*V results.
-        let width = attention_width(layer);
-        let mut ref_att = zeros(N_HEAD * t * width);
-        let mut ref_ao = zeros(t * D);
-        for h in 0..N_HEAD {
-            let kv = h / (N_HEAD / N_KV);
-            for i in 0..t {
-                let lo = first_seen(layer, i);
-                let row = (h * BLOCK + i) * width;
-                for j in lo..=i {
-                    ref_att[row + attention_slot(layer, j, lo)] = dot(
-                        &q[i * D + h * HD..i * D + (h + 1) * HD],
-                        &k[j * KV + kv * HD..j * KV + (kv + 1) * HD],
-                    ) * scale;
-                }
-                let valid = i - lo + 1;
-                softmax(&mut ref_att[row..row + valid]);
-                for j in lo..=i {
-                    axpy(ref_att[row + attention_slot(layer, j, lo)],
-                        &v[j * KV + kv * HD..j * KV + (kv + 1) * HD],
-                        &mut ref_ao[i * D + h * HD..i * D + (h + 1) * HD]);
-                }
-            }
-        }
-        assert!(ao.iter().zip(&ref_ao).all(|(a, b)| (a - b).abs() < 2e-3),
-            "CUDA attention forward differs from CPU reference");
-        assert!(att.iter().zip(&ref_att).all(|(a, b)| (a - b).abs() < 2e-3),
-            "CUDA attention probabilities differ from CPU reference");
-
-        // Also compare all four CUDA backward GEMMs (dV, dScore, dQ, dK).
-        let dout: Vec<f32> = (0..t * D).map(|i| ((i * 5 % 71) as f32 * 0.02).cos()).collect();
-        let mut dq = zeros(t * D);
-        let mut dk = zeros(t * KV);
-        let mut dv = zeros(t * KV);
-        attention_backward(&q, &k, &v, &att, &dout, &mut dq, &mut dk, &mut dv, t, layer, scale, &mut attention_scratch);
-
-        let mut ref_dq = zeros(t * D);
-        let mut ref_dk = zeros(t * KV);
-        let mut ref_dv = zeros(t * KV);
-        for h in 0..N_HEAD {
-            let kv = h / (N_HEAD / N_KV);
-            for i in 0..t {
-                let dout_row = &dout[i * D + h * HD..i * D + (h + 1) * HD];
-                let mean = dot(dout_row, &ref_ao[i * D + h * HD..i * D + (h + 1) * HD]);
-                let lo = first_seen(layer, i);
-                let row = (h * BLOCK + i) * width;
-                for j in lo..=i {
-                    let prob = ref_att[row + attention_slot(layer, j, lo)];
-                    let base = j * KV + kv * HD;
-                    let ds = prob * (dot(dout_row, &v[base..base + HD]) - mean) * scale;
-                    axpy(prob, dout_row, &mut ref_dv[base..base + HD]);
-                    axpy(ds, &k[base..base + HD], &mut ref_dq[i * D + h * HD..i * D + (h + 1) * HD]);
-                    axpy(ds, &q[i * D + h * HD..i * D + (h + 1) * HD], &mut ref_dk[base..base + HD]);
-                }
-            }
-        }
-        assert!(dq.iter().zip(&ref_dq).all(|(a, b)| (a - b).abs() < 5e-3),
-            "CUDA dQ differs from CPU reference");
-        assert!(dk.iter().zip(&ref_dk).all(|(a, b)| (a - b).abs() < 5e-3),
-            "CUDA dK differs from CPU reference");
-        assert!(dv.iter().zip(&ref_dv).all(|(a, b)| (a - b).abs() < 5e-3),
-            "CUDA dV differs from CPU reference");
-        assert!(gpu::gemm_count() >= before + 24,
-            "expected 8 forward and 16 backward grouped cuBLAS GEMMs; got {}",
-            gpu::gemm_count() - before);
-    }
-    #[test] fn model() { assert!(t_model()); }
-}
-
-
-fn json_string<'a>(obj: &'a HashMap<String, JsonValue>, key: &str) -> Option<&'a str> {
-    match obj.get(key) { Some(JsonValue::String(s)) => Some(s.as_str()), _ => None }
-}
-fn json_usize(obj: &HashMap<String, JsonValue>, key: &str, default: usize) -> usize {
-    match obj.get(key) { Some(JsonValue::Other(s)) => s.parse::<usize>().unwrap_or(default), _ => default }
-}
-fn json_f32(obj: &HashMap<String, JsonValue>, key: &str, default: f32) -> f32 {
-    match obj.get(key) { Some(JsonValue::Other(s)) => s.parse::<f32>().unwrap_or(default), _ => default }
-}
-fn json_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 16);
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""), '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"), '\r' => out.push_str("\\r"), '\t' => out.push_str("\\t"),
-            c if c < ' ' => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
-        }
-    }
-    out
-}
-
-fn workspace_root() -> io::Result<std::path::PathBuf> {
-    let cwd = fs::canonicalize(std::env::current_dir()?)?;
-    let path = cwd.join("workspace");
-    fs::create_dir_all(&path)?;
-    let root = fs::canonicalize(path)?;
-    if root == cwd || !root.starts_with(&cwd) {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "workspace must resolve to a subdirectory inside the application folder",
-        ));
-    }
-    Ok(root)
-}
-fn workspace_name(args: &HashMap<String, JsonValue>) -> Result<String, String> {
-    let name = json_string(args, "name").ok_or_else(|| "required argument: name".to_string())?;
-    if name.is_empty() || name == "." || name == ".." || name.contains('/') || name.contains('\\')
-        || name.contains(':') || name.chars().any(|c| c.is_control()) {
-        return Err("name must be a simple filename inside the private workspace directory".to_string());
-    }
-    Ok(name.to_string())
-}
-#[cfg(windows)]
-#[cfg(windows)]
-#[link(name = "kernel32")]
-extern "system" {
-    fn MoveFileExW(existing: *const u16, new_name: *const u16, flags: u32) -> i32;
-}
-
-fn replace_workspace_file(temporary: &std::path::Path, target: &std::path::Path) -> io::Result<()> {
-    #[cfg(windows)]
-    {
-        use std::os::windows::ffi::OsStrExt;
-        let from: Vec<u16> = temporary.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
-        let to: Vec<u16> = target.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
-        // MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH. Both paths are inside workspace.
-        let ok = unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0x1 | 0x8) };
-        if ok == 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
-    }
-    #[cfg(not(windows))]
-    {
-        fs::rename(temporary, target)
-    }
-}
-
-#[cfg(windows)]
-#[repr(C)]
-struct ByHandleFileInformation {
-    file_attributes: u32,
-    creation_time_low: u32,
-    creation_time_high: u32,
-    last_access_time_low: u32,
-    last_access_time_high: u32,
-    last_write_time_low: u32,
-    last_write_time_high: u32,
-    volume_serial_number: u32,
-    file_size_high: u32,
-    file_size_low: u32,
-    number_of_links: u32,
-    file_index_high: u32,
-    file_index_low: u32,
-}
-
-#[cfg(windows)]
-#[link(name = "kernel32")]
-extern "system" {
-    fn GetFileInformationByHandle(
-        file: *mut std::ffi::c_void,
-        info: *mut ByHandleFileInformation,
-    ) -> i32;
-}
-
-#[cfg(windows)]
-fn workspace_file_has_single_link(path: &std::path::Path) -> bool {
-    use std::os::windows::io::AsRawHandle;
-    let file = match File::open(path) { Ok(f) => f, Err(_) => return false };
-    let mut info = std::mem::MaybeUninit::<ByHandleFileInformation>::uninit();
-    let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle() as *mut _, info.as_mut_ptr()) };
-    if ok == 0 { return false; }
-    unsafe { info.assume_init().number_of_links <= 1 }
-}
-
-#[cfg(unix)]
-fn workspace_file_has_single_link(path: &std::path::Path) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    fs::metadata(path).map(|meta| meta.nlink() <= 1).unwrap_or(false)
-}
-
-#[cfg(not(any(windows, unix)))]
-fn workspace_file_has_single_link(path: &std::path::Path) -> bool {
-    let _ = path;
-    true
-}
-
-fn execute_local_tool(name: &str, args: &HashMap<String, JsonValue>) -> Result<String, String> {
-    match name {
-        "get_system_info" => Ok(format!(
-            "OS={}, ARCH={}, WINDOWS={}, WORKSPACE=./workspace",
-            std::env::consts::OS, std::env::consts::ARCH, cfg!(windows)
-        )),
-        "list_workspace" => {
-            let root = workspace_root().map_err(|e| e.to_string())?;
-            let mut names = Vec::new();
-            for entry in fs::read_dir(root).map_err(|e| e.to_string())? {
-                let entry = entry.map_err(|e| e.to_string())?;
-                names.push(format!("{}{}", entry.file_name().to_string_lossy(),
-                    if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) { "/" } else { "" }));
-                if names.len() >= 500 { break; }
-            }
-            names.sort();
-            Ok(if names.is_empty() { "(workspace is empty)".to_string() } else { names.join("\n") })
-        }
-        "read_workspace_file" => {
-            let name = workspace_name(args)?;
-            let root = workspace_root().map_err(|e| e.to_string())?;
-            let path = root.join(name);
-            let canonical = fs::canonicalize(&path).map_err(|e| e.to_string())?;
-            if !canonical.starts_with(&root) { return Err("path escapes workspace".to_string()); }
-            let file = File::open(&canonical).map_err(|e| e.to_string())?;
-            let meta = file.metadata().map_err(|e| e.to_string())?;
-            if !meta.is_file() || meta.len() > 65536 { return Err("file must be a regular file no larger than 64 KiB".to_string()); }
-            if !workspace_file_has_single_link(&canonical) { return Err("multiply-linked files are blocked by workspace isolation".to_string()); }
-            let mut content = String::new();
-            file.take(65537).read_to_string(&mut content).map_err(|e| format!("file is not UTF-8 text: {}", e))?;
-            if content.len() > 65536 { return Err("file grew beyond the 64 KiB read limit".to_string()); }
-            Ok(content)
-        }
-        "write_workspace_file" => {
-            let name = workspace_name(args)?;
-            let content = json_string(args, "content").ok_or_else(|| "required argument: content".to_string())?;
-            if content.len() > 65536 { return Err("content is limited to 64 KiB".to_string()); }
-            let root = workspace_root().map_err(|e| e.to_string())?;
-            let path = root.join(&name);
-            let existing = match fs::symlink_metadata(&path) {
-                Ok(meta) => {
-                    if meta.file_type().is_symlink() {
-                        return Err("symbolic links and reparse points are not writable through tools".to_string());
-                    }
-                    let canonical = fs::canonicalize(&path).map_err(|e| e.to_string())?;
-                    if !canonical.starts_with(&root) { return Err("path escapes workspace".to_string()); }
-                    if !meta.is_file() { return Err("only regular workspace files can be overwritten".to_string()); }
-                    if !workspace_file_has_single_link(&path) {
-                        return Err("multiply-linked files are blocked by workspace isolation".to_string());
-                    }
-                    true
-                }
-                Err(e) if e.kind() == io::ErrorKind::NotFound => false,
-                Err(e) => return Err(e.to_string()),
-            };
-            let nonce = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-            let temporary = root.join(format!(".vertyshka-{}-{}.tmp", std::process::id(), nonce));
-            let write_result = (|| -> io::Result<()> {
-                let mut file = OpenOptions::new().write(true).create_new(true).open(&temporary)?;
-                file.write_all(content.as_bytes())?;
-                file.sync_all()?;
-                let _ = existing; // The replacement helper safely replaces a regular file or creates a new one.
-                replace_workspace_file(&temporary, &path)?;
-                Ok(())
-            })();
-            if let Err(e) = write_result {
-                let _ = fs::remove_file(&temporary);
-                return Err(e.to_string());
-            }
-            Ok(format!("saved workspace/{}", name))
-        }
-        "open_in_notepad" => {
-            let name = workspace_name(args)?;
-            let root = workspace_root().map_err(|e| e.to_string())?;
-            let path = root.join(&name);
-            let canonical = fs::canonicalize(&path).map_err(|e| e.to_string())?;
-            if !canonical.starts_with(&root) || !canonical.is_file() { return Err("file is not a workspace file".to_string()); }
-            if !workspace_file_has_single_link(&canonical) { return Err("multiply-linked files are blocked by workspace isolation".to_string()); }
-            if cfg!(windows) {
-                std::process::Command::new("notepad.exe").arg(&canonical).spawn()
-                    .map_err(|e| e.to_string())?;
-                Ok(format!("opened workspace/{} in Notepad", name))
-            } else {
-                Err("open_in_notepad is available only on Windows".to_string())
-            }
-        }
-        _ => Err(format!("tool '{}' is not in the local allowlist", name)),
-    }
-}
-
-fn extract_tool_call(text: &str) -> Option<(String, HashMap<String, JsonValue>, String)> {
-    let raw = text.split_once("<tool_call>")?.1.split_once("</tool_call>")?.0.trim();
-    let root = match JsonParser::new(raw).parse()? { JsonValue::Object(o) => o, _ => return None };
-    let name = json_string(&root, "name")?.to_string();
-    let args = match root.get("arguments") {
-        Some(JsonValue::Object(o)) => o.clone(),
-        _ => HashMap::new(),
-    };
-    Some((name, args, raw.to_string()))
-}
-
-
-fn local_tools_system_prompt() -> &'static str {
-    "### system:\nYou are Vertyshka_AI, a local Russian-language assistant. Be clear and truthful. \
-When local file or Windows desktop access is needed, you may call only these tools: \
-get_system_info{}; list_workspace{}; read_workspace_file{name}; \
-write_workspace_file{name,content}; open_in_notepad{name}. \
-Call a tool by emitting exactly <tool_call>{\"name\":\"tool_name\",\"arguments\":{...}}</tool_call>. \
-Never claim a tool ran unless a tool result is supplied. The workspace is a dedicated ./workspace folder. \
-No arbitrary shell, PowerShell, CMD, registry, network, or unrestricted filesystem access is available.\n"
-}
-
-fn infer_with_local_tools(model: &mut Model, prompt: &str, max_tokens: usize, temperature: f32) -> (String, bool) {
-    let mut context = prompt.to_string();
-    let mut answer = decode(&model.generate(&encode(&context), max_tokens, temperature, 40));
-    let mut used_tool = false;
-
-    // Ограничиваем цикл тремя вызовами, чтобы модель не могла зациклиться.
-    for _ in 0..3 {
-        let Some((name, args, _raw)) = extract_tool_call(&answer) else { break; };
-        let result = execute_local_tool(&name, &args).unwrap_or_else(|e| format!("TOOL ERROR: {}", e));
-        context.push_str(&answer);
-        context.push_str("\n### tool:\n");
-        context.push_str(&result);
-        context.push_str("\n### assistant:\n");
-        answer = decode(&model.generate(&encode(&context), max_tokens, temperature, 40));
-        used_tool = true;
-    }
-    (answer, used_tool)
-}
-
-fn api_chat(model: &mut Model, body: &str) -> Result<String, String> {
-    if model.t == 0 { return Err("Модель не обучена: сначала выполни raw pretraining, затем SFT.".to_string()); }
-    let root = match JsonParser::new(body).parse() {
-        Some(JsonValue::Object(o)) => o,
-        _ => return Err("request body must be a JSON object".to_string()),
-    };
-    let messages = match root.get("messages") {
-        Some(JsonValue::Array(a)) => a,
-        _ => return Err("missing messages[]".to_string()),
-    };
-    let max_tokens = json_usize(&root, "max_completion_tokens", json_usize(&root, "max_tokens", 256)).clamp(1, 1024);
-    if matches!(root.get("stream"), Some(JsonValue::Other(v)) if v == "true") {
-        return Err("streaming/SSE is not supported by this local server".to_string());
-    }
-    let temperature = json_f32(&root, "temperature", 0.6).clamp(0.05, 2.0);
-    let mut prompt = String::from(local_tools_system_prompt());
-    for msg in messages {
-        let obj = match msg { JsonValue::Object(o) => o, _ => continue };
-        let role = match json_string(obj, "role") { Some(s) => s, None => continue };
-        let content = match json_string(obj, "content") { Some(s) => s, None => continue };
-        if !matches!(role, "system" | "developer" | "user" | "assistant" | "tool") { continue; }
-        prompt.push_str("### "); prompt.push_str(role); prompt.push_str(":\n");
-        prompt.push_str(content); prompt.push('\n');
-    }
-    prompt.push_str("### assistant:\n");
-    let prompt_tokens = encode(&prompt).len();
-    let (answer, _tool_was_used) = infer_with_local_tools(model, &prompt, max_tokens, temperature);
-    let completion_tokens = encode(&answer).len();
-    let finish_reason = if completion_tokens >= max_tokens { "length" } else { "stop" };
-    let created = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-    let nonce = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-    let id = format!("chatcmpl-vert-{}", nonce);
-    Ok(format!(
-        "{{\"id\":\"{}\",\"object\":\"chat.completion\",\"created\":{},\"model\":\"Vertyshka_AI-1.0.1\",\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":\"{}\"}},\"finish_reason\":\"{}\"}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{}}}}}",
-        id, created, json_escape(&answer), finish_reason, prompt_tokens, completion_tokens, prompt_tokens + completion_tokens
-    ))
-}
-
-fn local_host_allowed(authority: &str) -> bool {
-    let authority = authority.trim();
-    if authority.is_empty() || authority.contains('@') || authority.contains('/') ||
-        authority.contains('\\') || authority.contains('?') || authority.contains('#') {
-        return false;
-    }
-    let parts: Vec<&str> = authority.split(':').collect();
-    if parts.len() > 2 { return false; }
-    let host = parts[0];
-    if let Some(port) = parts.get(1) {
-        if port.is_empty() || !port.chars().all(|c| c.is_ascii_digit()) {
-            return false;
-        }
-        match port.parse::<u16>() {
-            Ok(value) if value > 0 => {}
-            _ => return false,
-        }
-    }
-    host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1"
-}
-
-/// Browser Origin headers are rejected entirely: this API is intended for local
-/// native clients, not websites. Host is checked to prevent DNS-rebinding access.
-fn local_request_headers_allowed(headers: &str) -> bool {
-    let mut host: Option<&str> = None;
-    for line in headers.lines().skip(1) {
-        let Some((name, value)) = line.split_once(':') else { continue; };
-        let name = name.trim();
-        if name.eq_ignore_ascii_case("origin") {
-            return false;
-        }
-        if name.eq_ignore_ascii_case("host") {
-            if host.is_some() { return false; }
-            host = Some(value.trim());
-        }
-    }
-    host.map(local_host_allowed).unwrap_or(false)
-}
-
-fn write_http(stream: &mut std::net::TcpStream, status: &str, body: &str) -> io::Result<()> {
-    write!(stream, "HTTP/1.1 {}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-        status, body.as_bytes().len(), body)?;
-    stream.flush()
-}
-
-fn api_server(model: &mut Model, port: u16) {
-    let listener = match TcpListener::bind(("127.0.0.1", port)) {
-        Ok(v) => v,
-        Err(e) => { eprintln!("API server bind error: {}", e); return; }
-    };
-    println!("OpenAI-compatible API: http://127.0.0.1:{}/v1/chat/completions", port);
-    println!("GET /health, GET /v1/models, POST /v1/chat/completions, POST /admin/shutdown");
-    println!("Windows tools are restricted to the local ./workspace folder; no arbitrary shell access.");
-    if let Err(e) = listener.set_nonblocking(true) {
-        eprintln!("API nonblocking mode error: {}", e);
-        return;
-    }
-    loop {
-        let mut stream = match listener.accept() {
-            Ok((s, _)) => s,
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                if STOP_API.load(Ordering::Relaxed) {
-                    println!("API server stopped by local exit command.");
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(100));
-                continue;
-            }
-            Err(e) => { eprintln!("API accept: {}", e); continue; }
+    let require_checkpoint = args.iter().any(|a| a == "--require-checkpoint");
+    let checkpoint_exists = std::path::Path::new(BRAIN).is_file();
+    let import_v6_at = args.iter().position(|a| a == "--import-v6-checkpoint");
+    let mut migrated_v6 = false;
+    if let Some(pos) = import_v6_at {
+        let Some(source_path) = args.get(pos + 1).filter(|value| !value.starts_with("--")) else {
+            eprintln!("ОШИБКА: после --import-v6-checkpoint укажи путь к brain_v6_full.bin.");
+            return;
         };
-        let _ = stream.set_nonblocking(false);
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(20)));
-        let mut request = Vec::<u8>::new();
-        let mut chunk = [0u8; 8192];
-        let mut expected = None;
-        loop {
-            let n = match stream.read(&mut chunk) { Ok(0) => break, Ok(n) => n, Err(_) => break };
-            request.extend_from_slice(&chunk[..n]);
-            if request.len() > 2 * 1024 * 1024 { break; }
-            if expected.is_none() {
-                if let Some(pos) = request.windows(4).position(|w| w == b"\r\n\r\n") {
-                    let head_end = pos + 4;
-                    let head = String::from_utf8_lossy(&request[..pos]);
-                    let len = head.lines().find_map(|line| {
-                        let (k, v) = line.split_once(':')?;
-                        if k.trim().eq_ignore_ascii_case("content-length") { v.trim().parse::<usize>().ok() } else { None }
-                    }).unwrap_or(0);
-                    expected = Some(head_end.saturating_add(len));
+        if !MODEL_100M || POCKET {
+            eprintln!("ОШИБКА: --import-v6-checkpoint доступен только в сборке 100M FULL.");
+            return;
+        }
+        if checkpoint_exists {
+            eprintln!("ОШИБКА: {} уже существует; импорт запрещён, чтобы не перезаписать 100M checkpoint.", BRAIN);
+            return;
+        }
+        match model.import_v6_full_checkpoint(source_path) {
+            Ok((old_step, old_loss)) => {
+                if let Err(e) = model.save(BRAIN) {
+                    eprintln!("ОШИБКА: перенос выполнен в памяти, но новый checkpoint не удалось сохранить: {}", e);
+                    return;
                 }
+                println!("CHECKPOINT_MIGRATION_DONE: v6 50M -> v7 100M; source_step={} source_loss={:.6}; target_step=0; Adam moments reset; saved={}",
+                    old_step, old_loss, BRAIN);
+                migrated_v6 = true;
             }
-            if expected.map_or(false, |len| request.len() >= len) { break; }
-        }
-        if request.len() > 2 * 1024 * 1024 {
-            let _ = write_http(&mut stream, "413 Payload Too Large", "{\"error\":\"request too large\"}");
-            continue;
-        }
-        let header_end = match request.windows(4).position(|w| w == b"\r\n\r\n") {
-            Some(p) => p,
-            None => { let _ = write_http(&mut stream, "400 Bad Request", "{\"error\":\"invalid HTTP request\"}"); continue; }
-        };
-        let headers = String::from_utf8_lossy(&request[..header_end]);
-        if !local_request_headers_allowed(&headers) {
-            let _ = write_http(&mut stream, "403 Forbidden", "{\"error\":\"request Host/Origin is not local\"}");
-            continue;
-        }
-        let request_line = headers.lines().next().unwrap_or("");
-        let mut request_parts = request_line.split_whitespace();
-        let method = request_parts.next().unwrap_or("");
-        let path = request_parts.next().unwrap_or("");
-        let body_start = header_end + 4;
-        let body = String::from_utf8_lossy(request.get(body_start..).unwrap_or(&[]));
-        let shutdown = method == "POST" && path == "/admin/shutdown";
-        let (status, response) = if method == "OPTIONS" {
-            ("200 OK", "{}".to_string())
-        } else if method == "GET" && path == "/health" {
-            ("200 OK", "{\"status\":\"ok\",\"model\":\"Vertyshka_AI-1.0.1\"}".to_string())
-        } else if method == "GET" && path == "/v1/models" {
-            ("200 OK", "{\"object\":\"list\",\"data\":[{\"id\":\"Vertyshka_AI-1.0.1\",\"object\":\"model\",\"owned_by\":\"local\"}]}".to_string())
-        } else if method == "POST" && path == "/v1/chat/completions" {
-            if model.t == 0 {
-                ("503 Service Unavailable", "{\"error\":\"model checkpoint has no training steps; run raw pretraining before chat SFT\"}".to_string())
-            } else {
-                match api_chat(model, &body) { Ok(v) => ("200 OK", v), Err(e) => ("400 Bad Request", format!("{{\"error\":\"{}\"}}", json_escape(&e))) }
-            }
-        } else if shutdown {
-            ("200 OK", "{\"status\":\"shutting_down\"}".to_string())
-        } else {
-            ("404 Not Found", "{\"error\":\"route not found\"}".to_string())
-        };
-        let _ = write_http(&mut stream, status, &response);
-        if shutdown { println!("API server stopped by local shutdown request."); break; }
-    }
-}
-
-// === MAIN ===
-/// Не затирает чужие веса: brain.old, brain.old1, ...
-fn backup_sft_base() -> io::Result<String> {
-    let base = BRAIN.strip_suffix(".bin").unwrap_or(BRAIN);
-    for i in 0..100 {
-        let path = format!("{}.pre_sft_{}.bin", base, i);
-        if std::path::Path::new(&path).exists() { continue; }
-        fs::copy(BRAIN, &path)?;
-        return Ok(path);
-    }
-    Err(io::Error::new(io::ErrorKind::AlreadyExists, "100 SFT backup slots are already occupied"))
-}
-
-fn latest_sft_backup() -> Option<String> {
-    let base = BRAIN.strip_suffix(".bin").unwrap_or(BRAIN);
-    for i in (0..100).rev() {
-        let path = format!("{}.pre_sft_{}.bin", base, i);
-        if std::path::Path::new(&path).is_file() { return Some(path); }
-    }
-    None
-}
-
-fn backup_brain() -> bool {
-    for i in 0..100 {
-        let name = if i == 0 { "brain.old".to_string() } else { format!("brain.old{}", i) };
-        if !std::path::Path::new(&name).exists() {
-            match fs::rename(BRAIN, &name) {
-                Ok(()) => {
-                    println!("{} от другой модели, сохранён как {}", BRAIN, name);
-                    return true;
-                }
-                Err(e) => {
-                    eprintln!("не могу сохранить резервную копию {}: {}", BRAIN, e);
-                    return false;
-                }
-            }
-        }
-    }
-    eprintln!("не удалось создать резервную копию: заняты все 100 backup-слотов");
-    false
-}
-
-fn gui_event(name: &str) {
-    if std::env::var_os("VERTYSHKA_GUI").is_some() {
-        println!("__VERTYSHKA_EVENT__:{}", name);
-    }
-}
-
-fn print_chat_response(answer: &str) {
-    if std::env::var_os("VERTYSHKA_GUI").is_some() {
-        println!("__VERTYSHKA_CHAT_BEGIN__");
-        println!("{}", answer);
-        println!("__VERTYSHKA_CHAT_END__");
-    } else {
-        println!("{}", answer);
-    }
-}
-
-fn print_help() {
-    println!("Команды:");
-    println!("  обучи [шагов]             — raw next-token обучение (по умолчанию 50000)");
-    println!("  sft [jsonl] [шагов]       — диалоговое SFT, loss только на assistant (по умолчанию sft.jsonl, 1000 шагов)");
-    println!("  /откат-sft                — восстановить последний checkpoint до SFT");
-    println!("  api [порт]                — локальный OpenAI API на 127.0.0.1 (по умолчанию 8000; остановка POST /admin/shutdown)");
-    println!("  обучи <файл> [шагов]      — обучение на указанном файле Rust");
-    println!("  /переучи [шагов]          — продолжить обучение (по умолчанию 200)");
-    println!("  чат <текст>               — диалоговый ответ с role-template для SFT-модели");
-    println!("  сгенерируй <текст>        — raw completion без chat-template");
-    println!("  запомни <текст>           — добавить пример в memory.txt");
-    println!("  не так <ответ>            — добавить исправление последнего запроса");
-    println!("  тест | тест русский       — выполнить тесты");
-    println!("  /статистика               — показать число шагов и loss");
-    println!("  /сохранить                — сохранить веса");
-    println!("  стоп                      — остановить текущее обучение и сохранить веса");
-    println!("  выход                     — остановить обучение, сохранить и закрыть программу");
-    println!("Обычный текст в окне приложения автоматически отправляется на генерацию.");
-}
-
-
-fn cuda_check_close(label: &str, actual: &[f32], expected: &[f32], tol: f32) -> Result<(), String> {
-    if actual.len() != expected.len() {
-        return Err(format!("{}: размер {} != {}", label, actual.len(), expected.len()));
-    }
-    let mut max_diff = 0.0f32;
-    let mut max_index = 0usize;
-    for (i, (&a, &b)) in actual.iter().zip(expected).enumerate() {
-        if !a.is_finite() || !b.is_finite() {
-            return Err(format!("{}: NaN/Inf в элементе {}", label, i));
-        }
-        let diff = (a - b).abs();
-        if diff > max_diff { max_diff = diff; max_index = i; }
-    }
-    if max_diff > tol {
-        return Err(format!("{}: max |Δ| {:.3e} > {:.3e} (индекс {})", label, max_diff, tol, max_index));
-    }
-    Ok(())
-}
-
-/// Runtime parity test for every custom CUDA training kernel.
-/// It runs before model allocation/checkpoint loading and never changes model weights.
-fn cuda_kernel_self_test() -> Result<(), String> {
-    if !gpu::kernels_available() {
-        return Err("native CUDA kernel library не загружена".to_string());
-    }
-
-    // Global causal softmax and its derivative.
-    let (rows, seq, scale) = (11usize, 23usize, 0.17f32);
-    let scores: Vec<f32> = (0..rows * seq)
-        .map(|i| ((i * 17 % 101) as f32 * 0.031).sin() * 3.0)
-        .collect();
-    let mut probabilities = scores.clone();
-    if !gpu::causal_softmax(&mut probabilities, rows, seq, scale) {
-        return Err("CUDA causal softmax не запустился".to_string());
-    }
-    // The full causal row is defined: valid prefix is softmax, future slots are zero.
-    let mut ref_prob = zeros(rows * seq);
-    for row in 0..rows {
-        let valid = row % seq + 1;
-        let base = row * seq;
-        for j in 0..valid { ref_prob[base+j] = scores[base+j] * scale; }
-        softmax(&mut ref_prob[base..base+valid]);
-    }
-    cuda_check_close("causal softmax (including zeroed future slots)", &probabilities, &ref_prob, 3e-5)?;
-
-    let dscore: Vec<f32> = (0..rows * seq)
-        .map(|i| ((i * 29 % 89) as f32 * 0.017).cos())
-        .collect();
-    let mut ds = zeros(rows * seq);
-    if !gpu::attention_softmax_backward(&probabilities, &dscore, &mut ds, rows, seq, scale) {
-        return Err("CUDA attention softmax backward не запустился".to_string());
-    }
-    let mut ref_ds = zeros(rows * seq);
-    for row in 0..rows {
-        let valid = row % seq + 1;
-        let base = row * seq;
-        let mut mean = 0.0f32;
-        for j in 0..valid { mean += probabilities[base+j] * dscore[base+j]; }
-        for j in 0..valid {
-            ref_ds[base+j] = probabilities[base+j] * (dscore[base+j] - mean) * scale;
-        }
-    }
-    cuda_check_close("attention softmax backward", &ds, &ref_ds, 4e-5)?;
-    if !t_attention() {
-        return Err("integrated global GQA attention forward/backward differs from CPU reference".to_string());
-    }
-
-    // RMSNorm forward and backward.
-    let (norm_rows, dim) = (9usize, HD);
-    let gamma: Vec<f32> = (0..dim).map(|i| 0.8 + (i as f32 * 0.013).sin() * 0.1).collect();
-    let x: Vec<f32> = (0..norm_rows * dim)
-        .map(|i| (i as f32 * 0.021).sin() * 1.4)
-        .collect();
-    let mut hat = zeros(x.len());
-    let mut rstd = zeros(norm_rows);
-    let mut y = zeros(x.len());
-    if !gpu::rmsnorm(&gamma, &x, &mut hat, &mut rstd, &mut y) {
-        return Err("CUDA RMSNorm forward не запустился".to_string());
-    }
-    let mut ref_hat = zeros(x.len());
-    let mut ref_rstd = zeros(norm_rows);
-    let mut ref_y = zeros(x.len());
-    for row in 0..norm_rows {
-        let xr = &x[row*dim..(row+1)*dim];
-        ref_rstd[row] = 1.0 / (dot(xr, xr) / dim as f32 + NORM_EPS).sqrt();
-        for d in 0..dim {
-            let idx = row*dim+d;
-            ref_hat[idx] = xr[d] * ref_rstd[row];
-            ref_y[idx] = ref_hat[idx] * gamma[d];
-        }
-    }
-    cuda_check_close("RMSNorm hat", &hat, &ref_hat, 4e-5)?;
-    cuda_check_close("RMSNorm rstd", &rstd, &ref_rstd, 4e-5)?;
-    cuda_check_close("RMSNorm output", &y, &ref_y, 4e-5)?;
-
-    let dy: Vec<f32> = (0..x.len()).map(|i| (i as f32 * 0.037).cos() * 0.2).collect();
-    let mut grad = vec![0.03f32; dim];
-    let mut ref_grad = grad.clone();
-    let mut dx = vec![0.07f32; x.len()];
-    let mut ref_dx = dx.clone();
-    for row in 0..norm_rows {
-        let base = row*dim;
-        let mut dh = vec![0.0f32; dim];
-        for d in 0..dim {
-            ref_grad[d] += dy[base+d] * ref_hat[base+d];
-            dh[d] = dy[base+d] * gamma[d];
-        }
-        let mean = dh.iter().zip(&ref_hat[base..base+dim]).map(|(a,b)| a*b).sum::<f32>() / dim as f32;
-        for d in 0..dim {
-            ref_dx[base+d] += ref_rstd[row] * (dh[d] - ref_hat[base+d] * mean);
-        }
-    }
-    if !gpu::rmsnorm_back(&gamma, &mut grad, &hat, &rstd, &dy, &mut dx) {
-        return Err("CUDA RMSNorm backward не запустился".to_string());
-    }
-    cuda_check_close("RMSNorm dGamma", &grad, &ref_grad, 5e-5)?;
-    cuda_check_close("RMSNorm dX", &dx, &ref_dx, 5e-5)?;
-
-    // Fused linear backward must use the persistent VRAM weight cache for both dW and dX.
-    let (inp, out_dim, batch) = (96usize, 256usize, 128usize);
-    let weight_len = inp * out_dim;
-    let mut model_weights = zeros(TOTAL);
-    for i in 0..weight_len {
-        model_weights[i] = ((i * 19 % 101) as f32 * 0.0007) - 0.035;
-    }
-    if !gpu::sync_weights(&model_weights) {
-        return Err("не удалось загрузить тестовые веса в VRAM".to_string());
-    }
-    let test_w = &model_weights[..weight_len];
-    let x_lin: Vec<f32> = (0..batch*inp).map(|i| ((i*7%83) as f32*0.013).sin()).collect();
-    let dy_lin: Vec<f32> = (0..batch*out_dim).map(|i| ((i*11%97) as f32*0.009).cos()).collect();
-    let mut gw_lin = zeros(weight_len);
-    let mut dx_lin = zeros(batch*inp);
-    let mut ref_gw_lin = zeros(weight_len);
-    let mut ref_dx_lin = zeros(batch*inp);
-    for row in 0..batch {
-        for j in 0..out_dim {
-            let g = dy_lin[row*out_dim+j];
-            for d in 0..inp {
-                ref_gw_lin[j*inp+d] += g * x_lin[row*inp+d];
-                ref_dx_lin[row*inp+d] += g * test_w[j*inp+d];
-            }
-        }
-    }
-    if !gpu::linear_back(test_w, &mut gw_lin, &x_lin, &dy_lin, &mut dx_lin, inp, out_dim) {
-        return Err("CUDA fused linear backward не запустился через VRAM cache".to_string());
-    }
-    cuda_check_close("fused linear dW", &gw_lin, &ref_gw_lin, 2e-3)?;
-    cuda_check_close("fused linear dX", &dx_lin, &ref_dx_lin, 2e-3)?;
-
-    // Fused FFN forward keeps RMSNorm -> gate/up -> SwiGLU -> down in VRAM.
-    // Compare every cache needed by backward and the final output to a CPU reference.
-    let ffn_rows = 4usize;
-    let ffn_layout = layout(0);
-    for d in 0..D {
-        model_weights[ffn_layout.norm2 + d] = 0.85 + d as f32 * 0.0002;
-    }
-    for i in 0..(2 * F * D) {
-        model_weights[ffn_layout.gate + i] = ((i * 13 % 97) as f32 - 48.0) * 0.000018;
-    }
-    for i in 0..(D * F) {
-        model_weights[ffn_layout.down + i] = ((i * 17 % 89) as f32 - 44.0) * 0.000014;
-    }
-    gpu::invalidate_weights();
-    if !gpu::sync_weights(&model_weights) {
-        return Err("не удалось обновить синтетические FFN веса в VRAM".to_string());
-    }
-    let ffn_x: Vec<f32> = (0..ffn_rows * D)
-        .map(|i| ((i * 7 % 113) as f32 * 0.017).sin() * 0.7)
-        .collect();
-    let mut ffn_hat = zeros(ffn_rows * D);
-    let mut ffn_rstd = zeros(ffn_rows);
-    let mut ffn_norm = zeros(ffn_rows * D);
-    let mut ffn_gate = zeros(ffn_rows * F);
-    let mut ffn_up = zeros(ffn_rows * F);
-    let mut ffn_act = zeros(ffn_rows * F);
-    let mut ffn_output = zeros(ffn_rows * D);
-    if !gpu::ffn_forward(
-        &model_weights[ffn_layout.norm2..ffn_layout.norm2 + D],
-        &ffn_x,
-        &model_weights[ffn_layout.gate..ffn_layout.gate + 2 * F * D],
-        &model_weights[ffn_layout.down..ffn_layout.down + D * F],
-        &mut ffn_hat, &mut ffn_rstd, &mut ffn_norm,
-        &mut ffn_gate, &mut ffn_up, &mut ffn_act, &mut ffn_output,
-        ffn_rows, CLAMP) {
-        return Err("fused FFN device pipeline не запустился".to_string());
-    }
-
-    let ffn_gamma = &model_weights[ffn_layout.norm2..ffn_layout.norm2 + D];
-    let ffn_gate_w = &model_weights[ffn_layout.gate..ffn_layout.gate + 2 * F * D];
-    let ffn_down_w = &model_weights[ffn_layout.down..ffn_layout.down + D * F];
-    let mut ref_hat = zeros(ffn_rows * D);
-    let mut ref_rstd = zeros(ffn_rows);
-    let mut ref_norm = zeros(ffn_rows * D);
-    let mut ref_gate = zeros(ffn_rows * F);
-    let mut ref_up = zeros(ffn_rows * F);
-    let mut ref_act = zeros(ffn_rows * F);
-    let mut ref_output = zeros(ffn_rows * D);
-    for row in 0..ffn_rows {
-        let base = row * D;
-        let xr = &ffn_x[base..base + D];
-        let inv = 1.0 / (dot(xr, xr) / D as f32 + NORM_EPS).sqrt();
-        ref_rstd[row] = inv;
-        for d in 0..D {
-            ref_hat[base + d] = xr[d] * inv;
-            ref_norm[base + d] = ref_hat[base + d] * ffn_gamma[d];
-        }
-        let norm_row = &ref_norm[base..base + D];
-        let gate_base = row * F;
-        for j in 0..F {
-            ref_gate[gate_base + j] = dot(
-                &ffn_gate_w[j * D..(j + 1) * D], norm_row);
-            ref_up[gate_base + j] = dot(
-                &ffn_gate_w[(F + j) * D..(F + j + 1) * D], norm_row);
-            let g = ref_gate[gate_base + j].clamp(-CLAMP, CLAMP);
-            ref_act[gate_base + j] = g * sigmoid(g) * ref_up[gate_base + j].clamp(-CLAMP, CLAMP);
-        }
-        for d in 0..D {
-            ref_output[base + d] = dot(
-                &ffn_down_w[d * F..(d + 1) * F],
-                &ref_act[gate_base..gate_base + F]);
-        }
-    }
-    cuda_check_close("fused FFN RMSNorm hat", &ffn_hat, &ref_hat, 2e-4)?;
-    cuda_check_close("fused FFN RMSNorm rstd", &ffn_rstd, &ref_rstd, 2e-5)?;
-    cuda_check_close("fused FFN normalized input", &ffn_norm, &ref_norm, 2e-4)?;
-    cuda_check_close("fused FFN gate", &ffn_gate, &ref_gate, 2e-3)?;
-    cuda_check_close("fused FFN up", &ffn_up, &ref_up, 2e-3)?;
-    cuda_check_close("fused FFN SwiGLU activation", &ffn_act, &ref_act, 2e-3)?;
-    cuda_check_close("fused FFN down projection", &ffn_output, &ref_output, 3e-3)?;
-
-    // RoPE, including the interleaved cosine/sine table ABI.
-    let (rope_tokens, rope_heads) = (7usize, 3usize);
-    let rope_tab = rope_table(rope_tokens);
-    let mut rope_x: Vec<f32> = (0..rope_tokens * rope_heads * HD)
-        .map(|i| (i as f32 * 0.019).sin())
-        .collect();
-    let mut ref_rope = rope_x.clone();
-    for token in 0..rope_tokens {
-        let tb = &rope_tab[token*HD/2..(token+1)*HD/2];
-        for head in 0..rope_heads {
-            let base = (token*rope_heads+head)*HD;
-            rope(&mut ref_rope[base..base+HD], tb, 1.0);
-        }
-    }
-    if !gpu::rope(&mut rope_x, &rope_tab, rope_heads, HD, 1.0) {
-        return Err("CUDA RoPE не запустился".to_string());
-    }
-    cuda_check_close("RoPE", &rope_x, &ref_rope, 2e-6)?;
-
-    // Masked cross entropy (including ignored rows and fractional mask weight).
-    let ce_rows = 4usize;
-    let logits: Vec<f32> = (0..ce_rows * VOCAB)
-        .map(|i| ((i * 13 % 97) as f32 * 0.009) - 0.4)
-        .collect();
-    let targets = [17usize, 23usize, 311usize, 7001usize];
-    let masks = [1.0f32, 0.0, 1.0, 0.5];
-    let weight = 0.7f32;
-    let mut ce_grad = zeros(ce_rows * VOCAB);
-    let Some(ce_loss) = gpu::cross_entropy_masked(&logits, &targets, &mut ce_grad, &masks, weight) else {
-        return Err("CUDA masked cross entropy не запустился".to_string());
-    };
-    let active: f32 = masks.iter().sum();
-    let mut ref_ce_grad = zeros(ce_rows * VOCAB);
-    let mut ref_ce_loss = 0.0f32;
-    for row in 0..ce_rows {
-        let m = masks[row];
-        if m == 0.0 { continue; }
-        let base = row * VOCAB;
-        let lg = &logits[base..base+VOCAB];
-        let mx = lg.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-        let sum: f32 = lg.iter().map(|v| (v-mx).exp()).sum();
-        ref_ce_loss += m * (sum.ln() - (lg[targets[row]] - mx));
-        let scale_row = weight * m / (sum * active);
-        for j in 0..VOCAB {
-            ref_ce_grad[base+j] = scale_row * (lg[j]-mx).exp()
-                - if j == targets[row] { weight*m/active } else { 0.0 };
-        }
-    }
-    ref_ce_loss /= active;
-    if (ce_loss - ref_ce_loss).abs() > 2e-4 {
-        return Err(format!("masked cross entropy loss: CUDA {:.6} CPU {:.6}", ce_loss, ref_ce_loss));
-    }
-    cuda_check_close("masked cross entropy dLogits", &ce_grad, &ref_ce_grad, 2e-6)?;
-
-    // SwiGLU forward and backward, including clamp boundaries.
-    let n = 1031usize;
-    let gate: Vec<f32> = (0..n).map(|i| ((i as f32 * 0.13).sin()) * 12.0).collect();
-    let up: Vec<f32> = (0..n).map(|i| ((i as f32 * 0.071).cos()) * 12.0).collect();
-    let dact: Vec<f32> = (0..n).map(|i| ((i as f32 * 0.11).sin()) * 0.3).collect();
-    let mut act = zeros(n);
-    let mut ref_act = zeros(n);
-    if !gpu::swiglu_forward(&gate, &up, &mut act, CLAMP) {
-        return Err("CUDA SwiGLU forward не запустился".to_string());
-    }
-    for i in 0..n {
-        let g = gate[i].clamp(-CLAMP, CLAMP);
-        ref_act[i] = g * sigmoid(g) * up[i].clamp(-CLAMP, CLAMP);
-    }
-    cuda_check_close("SwiGLU forward", &act, &ref_act, 1e-4)?;
-    let mut dgate = zeros(n);
-    let mut dup = zeros(n);
-    let mut ref_dgate = zeros(n);
-    let mut ref_dup = zeros(n);
-    if !gpu::swiglu_backward(&dact, &gate, &up, &mut dgate, &mut dup, CLAMP) {
-        return Err("CUDA SwiGLU backward не запустился".to_string());
-    }
-    for i in 0..n {
-        let raw = gate[i];
-        let g = raw.clamp(-CLAMP, CLAMP);
-        let u = up[i].clamp(-CLAMP, CLAMP);
-        let sig = sigmoid(g);
-        ref_dup[i] = if up[i].abs() < CLAMP { dact[i] * g * sig } else { 0.0 };
-        ref_dgate[i] = if raw.abs() < CLAMP { dact[i] * u * sig * (1.0 + g*(1.0-sig)) } else { 0.0 };
-    }
-    cuda_check_close("SwiGLU dGate", &dgate, &ref_dgate, 1e-4)?;
-    cuda_check_close("SwiGLU dUp", &dup, &ref_dup, 1e-4)?;
-
-    // Global GQA attention must keep QK -> causal softmax -> PV and backward
-    // dV/dScore/softmax/dQ/dK on the GPU. Compare both directions with CPU reference.
-    let ga_t = 64usize;
-    let ga_rows = (N_HEAD / N_KV) * ga_t;
-    let ga_scale = 1.0 / (HD as f32).sqrt();
-    let ga_q: Vec<f32> = (0..ga_rows * HD)
-        .map(|i| ((i * 13 % 97) as f32 * 0.011).sin() * 0.8).collect();
-    let ga_k: Vec<f32> = (0..ga_t * HD)
-        .map(|i| ((i * 7 % 89) as f32 * 0.013).cos() * 0.7).collect();
-    let ga_v: Vec<f32> = (0..ga_t * HD)
-        .map(|i| ((i * 11 % 83) as f32 * 0.009).sin() * 0.6).collect();
-    let mut ga_prob = zeros(ga_rows * ga_t);
-    let mut ga_out = zeros(ga_rows * HD);
-    if !gpu::global_attention_forward(&ga_q, &ga_k, &ga_v,
-        &mut ga_prob, &mut ga_out, ga_rows, ga_t, ga_scale) {
-        return Err("CUDA global attention forward VRAM pipeline не запустился".to_string());
-    }
-    let mut ga_ref_prob = zeros(ga_rows * ga_t);
-    let mut ga_ref_out = zeros(ga_rows * HD);
-    for row in 0..ga_rows {
-        let valid = row % ga_t + 1;
-        let score_base = row * ga_t;
-        for j in 0..valid {
-            ga_ref_prob[score_base + j] = dot(
-                &ga_q[row * HD..(row + 1) * HD],
-                &ga_k[j * HD..(j + 1) * HD],
-            ) * ga_scale;
-        }
-        softmax(&mut ga_ref_prob[score_base..score_base + valid]);
-        for j in 0..valid {
-            axpy(ga_ref_prob[score_base + j],
-                &ga_v[j * HD..(j + 1) * HD],
-                &mut ga_ref_out[row * HD..(row + 1) * HD]);
-        }
-    }
-    cuda_check_close("global attention probabilities", &ga_prob, &ga_ref_prob, 3e-4)?;
-    cuda_check_close("global attention output", &ga_out, &ga_ref_out, 5e-4)?;
-
-    let ga_dout: Vec<f32> = (0..ga_rows * HD)
-        .map(|i| ((i * 5 % 71) as f32 * 0.019).cos() * 0.4).collect();
-    let mut ga_dq = zeros(ga_rows * HD);
-    let mut ga_dk = zeros(ga_t * HD);
-    let mut ga_dv = zeros(ga_t * HD);
-    if !gpu::global_attention_backward(&ga_q, &ga_k, &ga_v, &ga_prob,
-        &ga_dout, &mut ga_dq, &mut ga_dk, &mut ga_dv, ga_rows, ga_t, ga_scale) {
-        return Err("CUDA global attention backward VRAM pipeline не запустился".to_string());
-    }
-    let mut ga_ref_dq = zeros(ga_rows * HD);
-    let mut ga_ref_dk = zeros(ga_t * HD);
-    let mut ga_ref_dv = zeros(ga_t * HD);
-    for row in 0..ga_rows {
-        let valid = row % ga_t + 1;
-        let q_row = &ga_q[row * HD..(row + 1) * HD];
-        let dout_row = &ga_dout[row * HD..(row + 1) * HD];
-        let mut ga_dscore = vec![0.0f32; valid];
-        let mut ga_mean = 0.0f32;
-        for j in 0..valid {
-            ga_dscore[j] = dot(dout_row, &ga_v[j * HD..(j + 1) * HD]);
-            ga_mean += ga_ref_prob[row * ga_t + j] * ga_dscore[j];
-        }
-        for j in 0..valid {
-            let prob = ga_ref_prob[row * ga_t + j];
-            let ds = prob * (ga_dscore[j] - ga_mean) * ga_scale;
-            let kv_base = j * HD;
-            axpy(prob, dout_row, &mut ga_ref_dv[kv_base..kv_base + HD]);
-            axpy(ds, &ga_k[kv_base..kv_base + HD],
-                &mut ga_ref_dq[row * HD..(row + 1) * HD]);
-            axpy(ds, q_row, &mut ga_ref_dk[kv_base..kv_base + HD]);
-        }
-    }
-    cuda_check_close("global attention dQ", &ga_dq, &ga_ref_dq, 2e-3)?;
-    cuda_check_close("global attention dK", &ga_dk, &ga_ref_dk, 2e-3)?;
-    cuda_check_close("global attention dV", &ga_dv, &ga_ref_dv, 2e-3)?;
-
-    // Local GQA attention forward/backward, which is the main previously CPU-only path.
-    let (t, layer) = (40usize, 0usize);
-    let scale = 1.0 / (HD as f32).sqrt();
-    let q: Vec<f32> = (0..t * D).map(|i| ((i * 13 % 97) as f32 * 0.01).sin()).collect();
-    let k: Vec<f32> = (0..t * KV).map(|i| ((i * 7 % 89) as f32 * 0.013).cos()).collect();
-    let v: Vec<f32> = (0..t * KV).map(|i| ((i * 11 % 83) as f32 * 0.009).sin()).collect();
-    let mut att = zeros(N_HEAD * BLOCK * WINDOW);
-    let mut ao = zeros(t * D);
-    if !gpu::local_attention_forward(&q, &k, &v, &mut att, &mut ao, t, scale) {
-        return Err("CUDA local attention forward не запустился".to_string());
-    }
-    let mut ref_att = zeros(N_HEAD * BLOCK * WINDOW);
-    let mut ref_ao = zeros(t * D);
-    for h in 0..N_HEAD {
-        let kv = h / (N_HEAD / N_KV);
-        for i in 0..t {
-            let lo = first_seen(layer, i);
-            let row = (h * BLOCK + i) * WINDOW;
-            for j in lo..=i {
-                ref_att[row + (j-lo)] = dot(
-                    &q[i*D+h*HD..i*D+(h+1)*HD],
-                    &k[j*KV+kv*HD..j*KV+(kv+1)*HD],
-                ) * scale;
-            }
-            let valid = i-lo+1;
-            softmax(&mut ref_att[row..row+valid]);
-            for j in lo..=i {
-                axpy(ref_att[row+(j-lo)], &v[j*KV+kv*HD..j*KV+(kv+1)*HD],
-                    &mut ref_ao[i*D+h*HD..i*D+(h+1)*HD]);
-            }
-        }
-    }
-    // Compare valid entries only; padding slots are intentionally unused by attention.
-    for h in 0..N_HEAD {
-        for i in 0..t {
-            let lo = first_seen(layer, i);
-            let valid = i-lo+1;
-            let row = (h*BLOCK+i)*WINDOW;
-            cuda_check_close("local attention probabilities", &att[row..row+valid],
-                &ref_att[row..row+valid], 8e-5)?;
-        }
-    }
-    cuda_check_close("local attention output", &ao, &ref_ao, 3e-4)?;
-
-    let dout: Vec<f32> = (0..t*D).map(|i| ((i*5%71) as f32*0.02).cos()).collect();
-    let mut dq = zeros(t*D);
-    let mut dk = zeros(t*KV);
-    let mut dv = zeros(t*KV);
-    if !gpu::local_attention_backward(&q,&k,&v,&att,&dout,&mut dq,&mut dk,&mut dv,t,scale) {
-        return Err("CUDA local attention backward не запустился".to_string());
-    }
-    let mut ref_dq = zeros(t*D);
-    let mut ref_dk = zeros(t*KV);
-    let mut ref_dv = zeros(t*KV);
-    for h in 0..N_HEAD {
-        let kv = h / (N_HEAD/N_KV);
-        for i in 0..t {
-            let dout_row = &dout[i*D+h*HD..i*D+(h+1)*HD];
-            let lo = first_seen(layer,i);
-            let row = (h*BLOCK+i)*WINDOW;
-            let mut mean = 0.0f32;
-            for j in lo..=i {
-                mean += ref_att[row+(j-lo)] * dot(dout_row,&v[j*KV+kv*HD..j*KV+(kv+1)*HD]);
-            }
-            for j in lo..=i {
-                let prob = ref_att[row+(j-lo)];
-                let base = j*KV+kv*HD;
-                let ds_value = prob * (dot(dout_row,&v[base..base+HD]) - mean) * scale;
-                axpy(prob,dout_row,&mut ref_dv[base..base+HD]);
-                axpy(ds_value,&k[base..base+HD],&mut ref_dq[i*D+h*HD..i*D+(h+1)*HD]);
-                axpy(ds_value,&q[i*D+h*HD..i*D+(h+1)*HD],&mut ref_dk[base..base+HD]);
-            }
-        }
-    }
-    cuda_check_close("local attention dQ", &dq, &ref_dq, 8e-4)?;
-    cuda_check_close("local attention dK", &dk, &ref_dk, 8e-4)?;
-    cuda_check_close("local attention dV", &dv, &ref_dv, 8e-4)?;
-
-    if gpu::execution_failed() {
-        return Err("одна из CUDA операций отметила runtime failure".to_string());
-    }
-    println!("CUDA self-test: causal softmax (masked future slots), global/local GQA attention forward+backward, RMSNorm/backward, RoPE, masked loss, SwiGLU/backward — OK");
-    Ok(())
-}
-
-fn main() {
-    // If the tokenizer is missing or malformed, a new vocabulary must be built from real corpora.
-    if Bpe::load().is_none() {
-        for f in ["rust_corpus.txt", "rus_corpus.txt"] {
-            if fs::metadata(f).map_or(0, |m| m.len()) < MIN_CORPUS {
-                println!("Нет данных: {} отсутствует или меньше 1 МБ. Добавь настоящий корпус; словарь по коротким встроенным фразам не создаётся.", f);
+            Err(e) => {
+                eprintln!("CHECKPOINT_MIGRATION_FAILED: {}; source checkpoint left untouched; no training started.", e);
                 return;
             }
         }
     }
-    init_tokenizer();
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let mode = if POCKET { "POCKET" } else { "FULL" };
-    println!("Модель {}: {} параметров ({:.3} млн)", mode, TOTAL, TOTAL as f64 / 1_000_000.0);
-    println!("Конфигурация: {}; архитектура: {} слоёв × {} прохода с общими весами; D={}, F={}, Q/KV={}/{}, vocab={}, контекст={}",
-        if MODEL_100M { "100M FULL" } else if POCKET { "50M POCKET" } else { "50M FULL" },
-        N_LAYER, LOOP, D, F, N_HEAD, N_KV, VOCAB, CTX);
-    println!("Важно: LOOP повторно использует те же веса и не умножает число параметров.");
-    println!("Контекст 2048; FULL хранит локальные attention-строки компактно (32 позиции).");
-    println!("Обучение: micro-batch={} × accumulation={} окон, effective={} токенов/optimizer step; LR={}, warmup={}, cosine-план={} шагов; CPU optimizer threads={}", BATCH, ACCUM_STEPS, BATCH * ACCUM_STEPS * BLOCK, LR, WARMUP, PLAN_STEPS, optimizer_threads(TOTAL));
-    println!("Early stopping: patience={} validation-проверок, min_delta={}; memory sampling: 1/{}", EARLY_STOP_PATIENCE, EARLY_STOP_MIN_DELTA, MEMORY_EVERY);
-    println!("BPE: словарь {} (спец 6 + байты 256 + merges {})", VOCAB, bpe().merges.len());
-    match gpu::name() {
-        Some(n) => println!("CUDA/cuBLAS GPU: {}", n),
-        None if cfg!(cuda) && gpu::strict_cuda() => {
-            eprintln!("ОШИБКА: CUDA strict mode включён, но NVIDIA GPU не инициализирована. Обучение остановлено; CPU fallback запрещён.");
-            return;
-        }
-        None if cfg!(cuda) => println!("CUDA strict mode отключён через VERTYSHKA_REQUIRE_CUDA_KERNELS=0: разрешён CPU fallback."),
-        None => println!("CUDA не собрана: работаю на CPU"),
-    }
-    if gpu::strict_cuda() && !gpu::kernels_available() {
-        eprintln!("ОШИБКА: native CUDA kernels обязательны, но не загружены. Обучение не запущено; проверь nvcc и VERTYSHKA_CUDA_KERNELS.");
-        return;
-    }
-    if args.iter().any(|a| a == "--cuda-self-test") {
-        match cuda_kernel_self_test() {
-            Ok(()) => return,
-            Err(e) => {
-                eprintln!("CUDA SELF-TEST FAILED: {}", e);
-                std::process::exit(3);
+    if !migrated_v6 {
+        if model.load(BRAIN) {
+            println!("Загружен {} (шаг {})", BRAIN, model.t);
+        } else if checkpoint_exists {
+            if require_checkpoint {
+                eprintln!("ОШИБКА: найден {}, но он несовместим/повреждён или не совпадает с токенизатором. Существующий файл оставлен нетронутым; проверь tokens_v5.txt и vocab_v5.txt.", BRAIN);
+                return;
             }
+            if !backup_brain() {
+                eprintln!("Запуск отменён: существующий checkpoint не удалось безопасно сохранить.");
+                return;
+            }
+            println!("Checkpoint {} несовместим или повреждён. Старая копия сохранена; создана новая модель.", BRAIN);
+        } else {
+            println!("Checkpoint {} не найден. Будет создан новый checkpoint после первых шагов.", BRAIN);
         }
-    }
-    let mut model = Model::new();
-    let require_checkpoint = args.iter().any(|a| a == "--require-checkpoint");
-    let checkpoint_exists = std::path::Path::new(BRAIN).is_file();
-    if model.load(BRAIN) {
-        println!("Загружен {} (шаг {})", BRAIN, model.t);
-    } else if checkpoint_exists {
-        if require_checkpoint {
-            eprintln!("ОШИБКА: найден {}, но он несовместим/повреждён или не совпадает с токенизатором. Существующий файл оставлен нетронутым; проверь tokens_v5.txt и vocab_v5.txt.", BRAIN);
-            return;
-        }
-        if !backup_brain() {
-            eprintln!("Запуск отменён: существующий checkpoint не удалось безопасно сохранить.");
-            return;
-        }
-        println!("Checkpoint {} несовместим или повреждён. Старая копия сохранена; создана новая модель.", BRAIN);
-    } else {
-        println!("Checkpoint {} не найден. Будет создан новый checkpoint после первых шагов.", BRAIN);
     }
 
     // Non-interactive assistant-only SFT entry point for Colab/automation.
