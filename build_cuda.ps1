@@ -111,7 +111,10 @@ Write-Host "MSVC compiler: $((Get-Command cl.exe).Source)" -ForegroundColor Cyan
 
 $cudaArch = $env:VERTYSHKA_CUDA_ARCH
 if (-not $cudaArch) { $cudaArch = 'sm_75' }
-if ($cudaArch -notmatch '^sm_[0-9]{2,3} --shared -cudart static -Xcompiler '/MD' $kernelSource -o $kernelOutput
+if ($cudaArch -notmatch '^sm_[0-9]{2,3}$') {
+    throw "Неверный VERTYSHKA_CUDA_ARCH: '$cudaArch'. Ожидается, например, sm_75."
+}
+& nvcc -O3 -std=c++14 "-arch=$cudaArch" --shared -cudart static -Xcompiler '/MD' $kernelSource -o $kernelOutput
 if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $kernelOutput) -or (Get-Item -LiteralPath $kernelOutput).Length -eq 0) {
     throw 'Не удалось собрать vert_cuda_kernels.dll.'
 }
