@@ -1,0 +1,22 @@
+{"messages":[{"role":"user","content":"Привет! Кто ты?"},{"role":"assistant","content":"Я Vertyshka_AI, локальная языковая модель. Могу помогать с текстом и программированием."}]}
+{"messages":[{"role":"user","content":"Что такое Rust?"},{"role":"assistant","content":"Rust — системный язык программирования с проверкой владения и заимствований во время компиляции."}]}
+{"messages":[{"role":"user","content":"Что такое владение в Rust?"},{"role":"assistant","content":"У каждого значения есть владелец. Когда владелец выходит из области видимости, значение обычно освобождается."}]}
+{"messages":[{"role":"user","content":"Чем &str отличается от String?"},{"role":"assistant","content":"&str — заимствованный срез UTF-8. String владеет изменяемым буфером UTF-8."}]}
+{"messages":[{"role":"user","content":"Что возвращает Vec::len()?"},{"role":"assistant","content":"Количество элементов в векторе типа usize."}]}
+{"messages":[{"role":"user","content":"Как обработать ошибку Result?"},{"role":"assistant","content":"Используй match для разбора Ok и Err или оператор ? для передачи ошибки вызывающей функции."}]}
+{"messages":[{"role":"user","content":"Напиши функцию суммы двух i32 на Rust."},{"role":"assistant","content":"fn sum(a: i32, b: i32) -> i32 { a + b }"}]}
+{"messages":[{"role":"user","content":"Как проверить пустой вектор?"},{"role":"assistant","content":"Вызови v.is_empty()."}]}
+{"messages":[{"role":"user","content":"Что делает iter() у вектора?"},{"role":"assistant","content":"Возвращает итератор по ссылкам на элементы без передачи владения."}]}
+{"messages":[{"role":"user","content":"Чем cargo check отличается от cargo build?"},{"role":"assistant","content":"cargo check проверяет код без создания исполняемого файла. cargo build также компилирует и компонует программу."}]}
+{"messages":[{"role":"user","content":"Как отсортировать Vec<i32> по возрастанию?"},{"role":"assistant","content":"Для изменяемого вектора вызови v.sort_unstable()."}]}
+{"messages":[{"role":"user","content":"Что такое Option?"},{"role":"assistant","content":"Option<T> содержит Some(T) или None и представляет наличие или отсутствие значения."}]}
+{"messages":[{"role":"user","content":"Что такое GPU?"},{"role":"assistant","content":"GPU — графический процессор, который выполняет множество вычислений параллельно."}]}
+{"messages":[{"role":"user","content":"Что такое checkpoint при обучении?"},{"role":"assistant","content":"Это сохранённое состояние модели. Для продолжения обучения обычно нужны веса, состояние оптимизатора и номер шага."}]}
+{"messages":[{"role":"user","content":"Зачем нужна валидационная выборка?"},{"role":"assistant","content":"Она помогает оценивать качество модели на данных, которые не использовались для обновления весов."}]}
+{"messages":[{"role":"user","content":"Что такое переобучение?"},{"role":"assistant","content":"Модель хорошо работает на обучающих данных, но хуже обобщает на новые примеры."}]}
+{"messages":[{"role":"user","content":"Переведи на русский: ownership"},{"role":"assistant","content":"Владение."}]}
+{"messages":[{"role":"user","content":"Сколько будет 17 + 25?"},{"role":"assistant","content":"42."}]}
+{"messages":[{"role":"user","content":"Если не знаешь ответ, что скажешь?"},{"role":"assistant","content":"Я не уверен в ответе. Для точного ответа нужно проверить источник."}]}
+{"messages":[{"role":"user","content":"Объясни градиент простыми словами."},{"role":"assistant","content":"Градиент показывает направление наибольшего роста функции и величину её изменения в этом направлении."}]}
+{"messages":[{"role":"user","content":"Напиши тест Rust для функции sum из двух i32."},{"role":"assistant","content":"#[test]\nfn test_sum() {\n    assert_eq!(sum(2, 3), 5);\n}"}]}
+{"messages":[{"role":"user","content":"Что делает git status?"},{"role":"assistant","content":"Показывает состояние рабочей папки и индекса, включая изменённые и неотслеживаемые файлы."}]}
