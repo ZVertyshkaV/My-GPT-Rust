@@ -559,6 +559,8 @@ mod gpu {
     pub fn swiglu_backward(_: &[f32], _: &[f32], _: &[f32], _: &mut [f32], _: &mut [f32], _: f32) -> bool { false }
     pub fn local_attention_forward(_: &[f32], _: &[f32], _: &[f32], _: &mut [f32], _: &mut [f32], _: usize, _: f32) -> bool { false }
     pub fn local_attention_backward(_: &[f32], _: &[f32], _: &[f32], _: &[f32], _: &[f32], _: &mut [f32], _: &mut [f32], _: &mut [f32], _: usize, _: f32) -> bool { false }
+    pub fn global_attention_forward(_: &[f32], _: &[f32], _: &[f32], _: &mut [f32], _: &mut [f32], _: usize, _: usize, _: f32) -> bool { false }
+    pub fn global_attention_backward(_: &[f32], _: &[f32], _: &[f32], _: &[f32], _: &[f32], _: &mut [f32], _: &mut [f32], _: &mut [f32], _: usize, _: usize, _: f32) -> bool { false }
     pub fn mm(_: Op, _: &[f32], _: &[f32], _: &mut [f32], _: usize, _: usize, _: usize) -> bool { false }
     pub fn linear_back(_: &[f32], _: &mut [f32], _: &[f32], _: &[f32], _: &mut [f32], _: usize, _: usize) -> bool { false }
 }
@@ -1392,13 +1394,14 @@ mod gpu {
                 // dW = dY^T X. Copy C to a host staging vector before C is reused.
                 let first_output = g.c;
                 let x_device = g.b;
-                launch_gemm(g, Op::Atb, g.a, x_device, first_output, out, inp, t)?;
+                let a_device = g.a;
+                launch_gemm(g, Op::Atb, a_device, x_device, first_output, out, inp, t)?;
                 status((g.cuda_memcpy_async)(g.out2.as_mut_ptr().cast(), first_output,
                     w_need * 4, CUDA_MEMCPY_DEVICE_TO_HOST, g.stream), "cudaMemcpyAsync dW D2H")?;
 
                 // dX = dY W. The weight matrix comes from the persistent model buffer.
                 let second_output = g.c;
-                launch_gemm(g, Op::Ab, g.a, cached_w, second_output, t, inp, out)?;
+                launch_gemm(g, Op::Ab, a_device, cached_w, second_output, t, inp, out)?;
                 status((g.cuda_memcpy_async)(g.out.as_mut_ptr().cast(), second_output,
                     dx_need * 4, CUDA_MEMCPY_DEVICE_TO_HOST, g.stream), "cudaMemcpyAsync dX D2H")?;
                 status((g.cuda_stream_synchronize)(g.stream), "cudaStreamSynchronize linear backward pair")?;
@@ -1442,23 +1445,24 @@ mod gpu {
         let started = std::time::Instant::now();
         let result_status = unsafe {
             (|| -> Result<(), String> {
-                status((g.cuda_memcpy_async)(g.a, q.as_ptr().cast(), qn * 4,
+                let (a_device, b_device, c_device) = (g.a, g.b, g.c);
+                status((g.cuda_memcpy_async)(a_device, q.as_ptr().cast(), qn * 4,
                     CUDA_MEMCPY_HOST_TO_DEVICE, g.stream), "attention Q H2D")?;
-                status((g.cuda_memcpy_async)(g.b, k.as_ptr().cast(), kn * 4,
+                status((g.cuda_memcpy_async)(b_device, k.as_ptr().cast(), kn * 4,
                     CUDA_MEMCPY_HOST_TO_DEVICE, g.stream), "attention K H2D")?;
-                launch_gemm(g, Op::Abt, g.a, g.b, g.c, rows, t, super::HD)?;
+                launch_gemm(g, Op::Abt, a_device, b_device, c_device, rows, t, super::HD)?;
                 let kernel_started = std::time::Instant::now();
                 status((kernels.causal_softmax_device)(g.c.cast(), rows as i32, t as i32, scale, g.stream),
                     "device causal softmax")?;
                 KERNEL_NANOS.fetch_add(kernel_started.elapsed().as_nanos().min(u64::MAX as u128) as u64, Ordering::Relaxed);
 
                 // Q has been consumed by QK. Reuse its allocation for PV output.
-                status((g.cuda_memcpy_async)(g.b, v.as_ptr().cast(), kn * 4,
+                status((g.cuda_memcpy_async)(b_device, v.as_ptr().cast(), kn * 4,
                     CUDA_MEMCPY_HOST_TO_DEVICE, g.stream), "attention V H2D")?;
-                launch_gemm(g, Op::Ab, g.c, g.b, g.a, rows, super::HD, t)?;
-                status((g.cuda_memcpy_async)(g.out2.as_mut_ptr().cast(), g.c.cast(), pn * 4,
+                launch_gemm(g, Op::Ab, c_device, b_device, a_device, rows, super::HD, t)?;
+                status((g.cuda_memcpy_async)(g.out2.as_mut_ptr().cast(), c_device.cast(), pn * 4,
                     CUDA_MEMCPY_DEVICE_TO_HOST, g.stream), "attention probabilities D2H")?;
-                status((g.cuda_memcpy_async)(g.out.as_mut_ptr().cast(), g.a.cast(), on * 4,
+                status((g.cuda_memcpy_async)(g.out.as_mut_ptr().cast(), a_device.cast(), on * 4,
                     CUDA_MEMCPY_DEVICE_TO_HOST, g.stream), "attention output D2H")?;
                 status((g.cuda_stream_synchronize)(g.stream), "attention forward stream synchronize")?;
                 Ok(())
@@ -1503,38 +1507,40 @@ mod gpu {
         let started = std::time::Instant::now();
         let result_status = unsafe {
             (|| -> Result<(), String> {
-                status((g.cuda_memcpy_async)(g.attn_probs, probabilities.as_ptr().cast(), matrix * 4,
+                let (a_device, b_device, c_device, prob_device, score_device) =
+                    (g.a, g.b, g.c, g.attn_probs, g.attn_scores);
+                status((g.cuda_memcpy_async)(prob_device, probabilities.as_ptr().cast(), matrix * 4,
                     CUDA_MEMCPY_HOST_TO_DEVICE, g.stream), "attention probabilities H2D")?;
-                status((g.cuda_memcpy_async)(g.a, dout.as_ptr().cast(), hidden * 4,
+                status((g.cuda_memcpy_async)(a_device, dout.as_ptr().cast(), hidden * 4,
                     CUDA_MEMCPY_HOST_TO_DEVICE, g.stream), "attention dO H2D")?;
-                status((g.cuda_memcpy_async)(g.b, v.as_ptr().cast(), head * 4,
+                status((g.cuda_memcpy_async)(b_device, v.as_ptr().cast(), head * 4,
                     CUDA_MEMCPY_HOST_TO_DEVICE, g.stream), "attention V H2D")?;
 
                 // dV = P^T dO.
-                launch_gemm(g, Op::Atb, g.attn_probs, g.a, g.c, t, super::HD, rows)?;
-                status((g.cuda_memcpy_async)(g.out2.as_mut_ptr().cast(), g.c.cast(), head * 4,
+                launch_gemm(g, Op::Atb, prob_device, a_device, c_device, t, super::HD, rows)?;
+                status((g.cuda_memcpy_async)(g.out2.as_mut_ptr().cast(), c_device.cast(), head * 4,
                     CUDA_MEMCPY_DEVICE_TO_HOST, g.stream), "attention dV D2H")?;
 
                 // dScore = dO V^T, then ds = softmax_backward(P, dScore).
-                launch_gemm(g, Op::Abt, g.a, g.b, g.attn_scores, rows, t, super::HD)?;
+                launch_gemm(g, Op::Abt, a_device, b_device, score_device, rows, t, super::HD)?;
                 let kernel_started = std::time::Instant::now();
-                status((kernels.attention_softmax_backward_device)(g.attn_probs.cast(), g.attn_scores.cast(),
-                    g.attn_scores.cast(), rows as i32, t as i32, scale, g.stream),
+                status((kernels.attention_softmax_backward_device)(prob_device.cast(), score_device.cast(),
+                    score_device.cast(), rows as i32, t as i32, scale, g.stream),
                     "device attention softmax backward")?;
                 KERNEL_NANOS.fetch_add(kernel_started.elapsed().as_nanos().min(u64::MAX as u128) as u64, Ordering::Relaxed);
 
                 // dQ = ds K. V is no longer needed, so reuse B for K.
-                status((g.cuda_memcpy_async)(g.b, k.as_ptr().cast(), head * 4,
+                status((g.cuda_memcpy_async)(b_device, k.as_ptr().cast(), head * 4,
                     CUDA_MEMCPY_HOST_TO_DEVICE, g.stream), "attention K H2D")?;
-                launch_gemm(g, Op::Ab, g.attn_scores, g.b, g.c, rows, super::HD, t)?;
-                status((g.cuda_memcpy_async)(g.out.as_mut_ptr().cast(), g.c.cast(), hidden * 4,
+                launch_gemm(g, Op::Ab, score_device, b_device, c_device, rows, super::HD, t)?;
+                status((g.cuda_memcpy_async)(g.out.as_mut_ptr().cast(), c_device.cast(), hidden * 4,
                     CUDA_MEMCPY_DEVICE_TO_HOST, g.stream), "attention dQ D2H")?;
 
                 // dK = ds^T Q. dQ has already been queued for download; reuse C.
-                status((g.cuda_memcpy_async)(g.b, q.as_ptr().cast(), hidden * 4,
+                status((g.cuda_memcpy_async)(b_device, q.as_ptr().cast(), hidden * 4,
                     CUDA_MEMCPY_HOST_TO_DEVICE, g.stream), "attention Q H2D")?;
-                launch_gemm(g, Op::Atb, g.attn_scores, g.b, g.c, t, super::HD, rows)?;
-                status((g.cuda_memcpy_async)(g.out2.as_mut_ptr().add(head).cast(), g.c.cast(), head * 4,
+                launch_gemm(g, Op::Atb, score_device, b_device, c_device, t, super::HD, rows)?;
+                status((g.cuda_memcpy_async)(g.out2.as_mut_ptr().add(head).cast(), c_device.cast(), head * 4,
                     CUDA_MEMCPY_DEVICE_TO_HOST, g.stream), "attention dK D2H")?;
                 status((g.cuda_stream_synchronize)(g.stream), "attention backward stream synchronize")?;
                 Ok(())
