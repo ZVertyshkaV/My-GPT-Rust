@@ -26,14 +26,14 @@ const MODEL_100M: bool = cfg!(model_100m);
 #[cfg(all(model_100m, not(full)))]
 compile_error!("model_100m is a FULL-only architecture; compile with --cfg full");
 
-const N_LAYER: usize = if MODEL_100M { 8 } else { 6 };
+const N_LAYER: usize = if MODEL_100M { 13 } else { 6 };
 const LOOP: usize = 2; // те же слои прогоняются дважды (Loop Transformer)
-const D: usize = if MODEL_100M { 1024 } else { 768 };
+const D: usize = 768; // сохраняем hidden size v6 для безопасного переноса весов
 const N_HEAD: usize = 8; // Q-головы
 const N_KV: usize = 4; // K/V-головы: пара Q-голов делит одну
 const HD: usize = D / N_HEAD;
 const KV: usize = N_KV * HD;
-const F: usize = if MODEL_100M { 2240 } else { 1856 };
+const F: usize = if MODEL_100M { 2048 } else { 1856 };
 const BLOCK: usize = if cfg!(test) { 64 } else { 2048 }; // production: 2K; быстрый короткий контекст в unit-тестах
 const CTX: usize = BLOCK;
 const VOCAB: usize = 8192;
@@ -3019,8 +3019,7 @@ impl Model {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "could not decode v6 weights"));
         }
 
-        copy_padded_matrix(&source_weights, 0, V6_VOCAB, V6_D,
-            &mut self.p, EMB, VOCAB, D)?;
+        copy_padded_vector(&source_weights, 0, &mut self.p, EMB, V6_VOCAB * V6_D)?;
         for layer in 0..V6_LAYERS {
             let old = v6_layout(layer);
             let new = layout(layer);
@@ -3043,12 +3042,22 @@ impl Model {
             copy_padded_matrix(&source_weights, old.wo, V6_D, V6_D,
                 &mut self.p, new.wo, D, D)?;
             copy_padded_vector(&source_weights, old.norm2, &mut self.p, new.norm2, V6_D)?;
+            self.p[new.gate..new.gate + F * D].fill(0.0);
+            self.p[new.up..new.up + F * D].fill(0.0);
+            self.p[new.down..new.down + D * F].fill(0.0);
             copy_padded_matrix(&source_weights, old.gate, V6_F, V6_D,
                 &mut self.p, new.gate, F, D)?;
             copy_padded_matrix(&source_weights, old.up, V6_F, V6_D,
                 &mut self.p, new.up, F, D)?;
             copy_padded_matrix(&source_weights, old.down, V6_D, V6_F,
                 &mut self.p, new.down, D, F)?;
+        }
+        // Added blocks start as near-identity residual blocks, so they do not
+        // immediately destroy the function represented by the imported layers.
+        for layer in V6_LAYERS..N_LAYER {
+            let o = layout(layer);
+            self.p[o.wo..o.wo + D * D].fill(0.0);
+            self.p[o.down..o.down + D * F].fill(0.0);
         }
         copy_padded_vector(&source_weights, V6_LNF, &mut self.p, LNF, V6_D)?;
         copy_padded_matrix(&source_weights, V6_HEAD, V6_VOCAB, V6_D,
@@ -4556,7 +4565,7 @@ fn t_workspace_path_guard() -> bool {
 
 fn t_parameter_count() -> bool {
     if MODEL_100M {
-        !POCKET && TOTAL == 99_634_176 && V6_TOTAL == 50_342_784
+        !POCKET && TOTAL == 99_605_184 && V6_TOTAL == 50_342_784
     } else if POCKET {
         TOTAL == 49_163_136
     } else {
