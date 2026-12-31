@@ -112,7 +112,7 @@ CUDA/cuBLAS ускоряют крупные матричные операции 
 
 [Открыть Vertyshka_AI_Colab.ipynb в Google Colab](https://colab.research.google.com/github/ZVertyshkaV/My-GPT-Rust/blob/main/Vertyshka_AI_Colab.ipynb)
 
-[Посмотреть ноутбук в ветке linux на GitHub](https://github.com/ZVertyshkaV/My-GPT-Rust/blob/main/Vertyshka_AI_Colab.ipynb)
+[Посмотреть ноутбук в основной ветке main на GitHub](https://github.com/ZVertyshkaV/My-GPT-Rust/blob/main/Vertyshka_AI_Colab.ipynb)
 
 ### Быстрый запуск
 
