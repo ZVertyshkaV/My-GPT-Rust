@@ -6192,7 +6192,18 @@ fn main() {
             }
             println!("Checkpoint {} несовместим или повреждён. Старая копия сохранена; создана новая модель.", BRAIN);
         } else {
-            println!("Checkpoint {} не найден. Будет создан новый checkpoint после первых шагов.", BRAIN);
+            println!("Checkpoint {} не найден. Будет создана новая модель.", BRAIN);
+            // Persist deterministic initial weights and zeroed Adam state before
+            // expensive first-run tokenization/training. A restart can then resume
+            // from global step 0 instead of reinitializing the network.
+            if args.iter().any(|a| a == "--auto-train-to") {
+                model.loss = 0.0;
+                if !model.save_report() {
+                    eprintln!("ОШИБКА: не удалось сохранить начальный checkpoint {}. Автообучение отменено.", BRAIN);
+                    return;
+                }
+                println!("INITIAL_CHECKPOINT_SAVED: {} (global step 0)", BRAIN);
+            }
         }
     }
 
