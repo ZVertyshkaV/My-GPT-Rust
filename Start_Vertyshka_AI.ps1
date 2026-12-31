@@ -85,6 +85,18 @@ if ($Model100M) {
     $requestedMode = '100M'
 }
 
+# Автоматически ищем checkpoint в папке приложения, рядом с ней и в обычных
+# пользовательских папках. Исходный файл по умолчанию сохраняется.
+$weightImporter = Join-Path $PSScriptRoot 'Import_Vertyshka_Weights.ps1'
+if (Test-Path -LiteralPath $weightImporter) {
+    $importArgs = @{ Mode = $requestedMode }
+    if ($env:VERTYSHKA_WEIGHTS_DIR) {
+        $importArgs.SearchRoot = @($env:VERTYSHKA_WEIGHTS_DIR -split ';')
+    }
+    Write-Host "Ищу веса модели для профиля $requestedMode..." -ForegroundColor Cyan
+    & $weightImporter @importArgs
+}
+
 # Не запускаем GUI в одном режиме, когда Rust EXE был собран в другом.
 $mustBuild = $Rebuild -or -not (Test-Path -LiteralPath $exe) -or
     -not (Test-Path -LiteralPath $kernelDll) -or $builtMode -ne $requestedMode
