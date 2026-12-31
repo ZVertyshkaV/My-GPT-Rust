@@ -475,7 +475,7 @@ namespace GPTDesktop
             }
             catch { }
 
-            string manifestSourceId = source.Repo + "|limit=" + output.MaxBytes.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            string manifestSourceId = source.Repo + "#limit=" + output.MaxBytes.ToString(System.Globalization.CultureInfo.InvariantCulture);
             if (!String.IsNullOrEmpty(sha) && ManifestContains(manifestPath, "github", manifestSourceId, sha))
             {
                 LogSafe("Пропуск " + source.Repo + ": эта версия уже обработана (" + sha.Substring(0, Math.Min(8, sha.Length)) + ").");
@@ -596,7 +596,7 @@ namespace GPTDesktop
                 revision = GetString(info, "sha");
             }
             catch { }
-            string manifestDatasetId = HfDataset + "|rows=" + maxRows.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            string manifestDatasetId = HfDataset + "#rows=" + maxRows.ToString(System.Globalization.CultureInfo.InvariantCulture);
             if (!String.IsNullOrEmpty(revision) && ManifestContains(manifestPath, "hf", manifestDatasetId, revision))
             {
                 LogSafe("Пропуск Hugging Face: эта ревизия SFT уже загружалась (" + revision.Substring(0, Math.Min(8, revision.Length)) + ").");
