@@ -54,8 +54,10 @@ if (-not $csc) {
 
 $engineExe = Join-Path $PSScriptRoot 'gpt_cuda.exe'
 $guiSource = Join-Path $PSScriptRoot 'GPT_Desktop.cs'
+$onlineLearningSource = Join-Path $PSScriptRoot 'OnlineLearningForm.cs'
 $guiExe = Join-Path $PSScriptRoot 'Vertyshka_AI.exe'
 if (-not (Test-Path $guiSource)) { throw "Не найден $guiSource" }
+if (-not (Test-Path $onlineLearningSource)) { throw "Не найден $onlineLearningSource" }
 
 $vocabResource = Join-Path $PSScriptRoot 'vocab_v5.txt'
 $tokensResource = Join-Path $PSScriptRoot 'tokens_v5.txt'
@@ -90,7 +92,7 @@ foreach ($resourcePath in @($vocabResource, $tokensResource, $sftResource, $upda
     }
 }
 
-& $csc /nologo /target:winexe /platform:x64 /codepage:65001 "/out:$guiExe" "/resource:$engineExe,VertyshkaEngine" "/resource:$kernelDll,VertyshkaCudaKernels" "/resource:$vocabResource,VertyshkaVocab" "/resource:$tokensResource,VertyshkaTokens" "/resource:$sftResource,VertyshkaSftExample" "/resource:$updaterResource,VertyshkaUpdater" "/resource:$projectManagerResource,VertyshkaProjectManager" "/resource:$buildInfoResource,VertyshkaBuildInfo" /reference:System.dll /reference:System.Core.dll /reference:System.Drawing.dll /reference:System.Windows.Forms.dll $guiSource
+& $csc /nologo /target:winexe /platform:x64 /codepage:65001 "/out:$guiExe" "/resource:$engineExe,VertyshkaEngine" "/resource:$kernelDll,VertyshkaCudaKernels" "/resource:$vocabResource,VertyshkaVocab" "/resource:$tokensResource,VertyshkaTokens" "/resource:$sftResource,VertyshkaSftExample" "/resource:$updaterResource,VertyshkaUpdater" "/resource:$projectManagerResource,VertyshkaProjectManager" "/resource:$buildInfoResource,VertyshkaBuildInfo" /reference:System.dll /reference:System.Core.dll /reference:System.Drawing.dll /reference:System.Windows.Forms.dll /reference:System.IO.Compression.dll /reference:System.Web.Extensions.dll $guiSource $onlineLearningSource
 $compileExitCode = $LASTEXITCODE
 Remove-Item -LiteralPath $buildInfoResource -Force -ErrorAction SilentlyContinue
 if ($compileExitCode -ne 0 -or -not (Test-Path $guiExe)) {
