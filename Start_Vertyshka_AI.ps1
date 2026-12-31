@@ -1,4 +1,4 @@
-param(
+﻿param(
     [switch]$Full,
     [switch]$Model100M,
     [switch]$Pocket,
