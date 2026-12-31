@@ -19,11 +19,7 @@ $replaceFiles = @(
     'Vertyshka_AI.exe',
     'Start_Vertyshka_AI.ps1',
     'Import_Vertyshka_Weights.ps1',
-    'Update_Vertyshka_AI.ps1',
     'vertyshka-build-mode.txt',
-    'vocab_v5.txt',
-    'tokens_v5.txt',
-    'sft.example.jsonl',
     'README_DESKTOP_RU.txt'
 )
 
@@ -48,12 +44,13 @@ try {
     if (-not (Test-Path -LiteralPath $archivePath) -or (Get-Item -LiteralPath $archivePath).Length -lt 100000) {
         throw 'Скачанный ZIP пустой или подозрительно маленький.'
     }
-    if ($asset.digest -and $asset.digest.StartsWith('sha256:')) {
-        $expectedHash = $asset.digest.Substring(7).ToLowerInvariant()
-        $actualHash = (Get-FileHash -LiteralPath $archivePath -Algorithm SHA256).Hash.ToLowerInvariant()
-        if ($actualHash -ne $expectedHash) {
-            throw 'SHA-256 скачанного архива не совпадает с GitHub Release. Установка отменена.'
-        }
+    if (-not $asset.digest -or -not $asset.digest.StartsWith('sha256:')) {
+        throw 'GitHub Release не предоставил SHA-256 для архива. Отказываюсь устанавливать непроверенный файл.'
+    }
+    $expectedHash = $asset.digest.Substring(7).ToLowerInvariant()
+    $actualHash = (Get-FileHash -LiteralPath $archivePath -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($actualHash -ne $expectedHash) {
+        throw 'SHA-256 скачанного архива не совпадает с GitHub Release. Установка отменена.'
     }
 
     Expand-Archive -LiteralPath $archivePath -DestinationPath $extractRoot -Force
