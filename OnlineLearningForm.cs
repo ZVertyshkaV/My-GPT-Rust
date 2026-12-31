@@ -420,11 +420,11 @@ namespace GPTDesktop
                 CloseWriter(rus);
                 CloseWriter(rust);
                 try { if (Directory.Exists(tempRoot)) Directory.Delete(tempRoot, true); } catch { }
+                completed = true;
                 try
                 {
                     BeginInvoke((MethodInvoker)delegate
                     {
-                        completed = true;
                         startButton.Enabled = true;
                         startButton.Text = success ? "ГОТОВО — ЗАКРЫТЬ" : "ЗАКРЫТЬ";
                         stopButton.Enabled = false;
