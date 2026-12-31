@@ -90,6 +90,26 @@ jobs:
               $hash = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLowerInvariant()
               Write-Host "$name : $((Get-Item -LiteralPath $file).Length) bytes SHA256=$hash"
           }
+          $licenseRoot = Join-Path $corpusRoot 'source-licenses'
+          New-Item -ItemType Directory -Force -Path $licenseRoot | Out-Null
+          $licenseNames = @('LICENSE', 'LICENSE.md', 'LICENSE-MIT', 'LICENSE-APACHE', 'COPYING', 'NOTICE', 'README.md', 'info.csv')
+          foreach ($repoDirectory in (Get-ChildItem -LiteralPath $workRoot -Directory)) {
+              $repoLicenseDirectory = Join-Path $licenseRoot $repoDirectory.Name
+              $licenseFiles = @(Get-ChildItem -LiteralPath $repoDirectory.FullName -File |
+                  Where-Object { $licenseNames -contains $_.Name })
+              if ($licenseFiles.Count -gt 0) {
+                  New-Item -ItemType Directory -Force -Path $repoLicenseDirectory | Out-Null
+                  foreach ($licenseFile in $licenseFiles) {
+                      Copy-Item -LiteralPath $licenseFile.FullName -Destination $repoLicenseDirectory
+                  }
+              }
+          }
+          @(
+              'Source attribution for the bundled starter corpora.'
+              'Rust source repositories: TheAlgorithms/Rust, BurntSushi/ripgrep, tokio-rs/tokio, tokio-rs/axum, serde-rs/serde, clap-rs/clap, hyperium/hyper, rayon-rs/rayon, sharkdp/bat, sharkdp/fd, rust-lang/rust.'
+              'Russian literary source: d0rj/RusLit. Review info.csv and README.md for source-specific metadata.'
+              'License and source metadata files are preserved under this directory when present in the upstream repository.'
+          ) | Set-Content -LiteralPath (Join-Path $licenseRoot 'SOURCES.txt') -Encoding UTF8
 
       - name: Install stable Rust
         uses: dtolnay/rust-toolchain@stable
@@ -249,6 +269,7 @@ jobs:
               foreach ($corpusName in @('rus_corpus.txt', 'rust_corpus.txt')) {
                   Copy-Item -LiteralPath (Join-Path $corpusRoot $corpusName) -Destination $package
               }
+              Copy-Item -LiteralPath (Join-Path $corpusRoot 'source-licenses') -Destination $package -Recurse -Force
 
               Set-Content -LiteralPath (Join-Path $package 'vertyshka-build-mode.txt') -Value $mode -Encoding Ascii
               Compress-Archive -Path (Join-Path $package '*') -DestinationPath (Join-Path $dist "Vertyshka_AI-Windows-x64-$mode.zip") -Force
