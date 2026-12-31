@@ -152,7 +152,7 @@ namespace GPTDesktop
             githubSearchQuery.BorderStyle = BorderStyle.FixedSingle;
             sourceCard.Controls.Add(githubSearchQuery);
             githubSearchButton = new Button();
-            githubSearchButton.Text = "НАЙТИ REPOSITORIES";
+            githubSearchButton.Text = "НАЙТИ РЕПОЗИТОРИИ";
             githubSearchButton.Location = new Point(620, 5);
             githubSearchButton.Size = new Size(205, 30);
             githubSearchButton.Anchor = AnchorStyles.Top | AnchorStyles.Right;
@@ -285,6 +285,11 @@ namespace GPTDesktop
                 }
                 else if (completed)
                 {
+                    if (success)
+                    {
+                        AutoStartRaw = autoRaw.Checked && (producedRussian || producedRust);
+                        AutoStartSft = autoSft.Checked && producedSft;
+                    }
                     DialogResult = success ? DialogResult.OK : DialogResult.Cancel;
                 }
             };
@@ -332,6 +337,7 @@ namespace GPTDesktop
             string query = githubSearchQuery.Text.Trim();
             if (query.Length == 0) query = "rust async";
             githubSearchButton.Enabled = false;
+            startButton.Enabled = false;
             AddLog("Ищу Rust-репозитории на GitHub: " + query);
             totalNetworkBudgetRemaining = 20L * MiB;
             searchWorker = new Thread(delegate()
@@ -389,6 +395,7 @@ namespace GPTDesktop
                             }
                             AddLog("В список добавлено новых репозиториев: " + added.ToString("N0") + ". Отметь галочками те, которые разрешаешь скачать.");
                             githubSearchButton.Enabled = true;
+                            startButton.Enabled = true;
                         });
                     }
                     catch { }
@@ -396,7 +403,7 @@ namespace GPTDesktop
                 catch (Exception ex)
                 {
                     LogSafe("Ошибка поиска GitHub: " + ex.Message);
-                    try { BeginInvoke((MethodInvoker)delegate { githubSearchButton.Enabled = true; }); } catch { }
+                    try { BeginInvoke((MethodInvoker)delegate { githubSearchButton.Enabled = true; startButton.Enabled = true; }); } catch { }
                 }
             });
             searchWorker.IsBackground = true;
@@ -410,7 +417,7 @@ namespace GPTDesktop
             return value == "MIT" || value == "APACHE-2.0" || value == "BSD-2-CLAUSE" ||
                 value == "BSD-3-CLAUSE" || value == "ISC" || value == "UNLICENSE" ||
                 value == "CC0-1.0" || value == "ZLIB" || value == "0BSD" ||
-                value == "BSL-1.0" || value == "MPL-2.0" || value == "CC-BY-4.0";
+                value == "BSL-1.0";
         }
 
         private void StartOrClose(object sender, EventArgs e)
