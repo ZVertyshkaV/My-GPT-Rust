@@ -177,12 +177,14 @@ jobs:
               $sftResource = Join-Path $PWD 'sft.example.jsonl'
               $updaterResource = Join-Path $PWD 'Update_Vertyshka_AI.ps1'
               $projectManagerResource = Join-Path $PWD 'Project_Manager.ps1'
-              foreach ($resourcePath in @($vocabResource, $tokensResource, $sftResource, $updaterResource, $projectManagerResource)) {
+              $buildInfoResource = Join-Path $env:RUNNER_TEMP 'vertyshka-build-info.txt'
+              Set-Content -LiteralPath $buildInfoResource -Value @("run=$env:GITHUB_RUN_NUMBER", "sha=$env:GITHUB_SHA") -Encoding Ascii
+              foreach ($resourcePath in @($vocabResource, $tokensResource, $sftResource, $updaterResource, $projectManagerResource, $buildInfoResource)) {
                   if (-not (Test-Path -LiteralPath $resourcePath -PathType Leaf)) {
                       throw "Required embedded resource is missing: $resourcePath"
                   }
               }
-              & $csc /nologo /target:winexe /platform:x64 /codepage:65001 "/out:$guiPath" "/resource:$enginePath,VertyshkaEngine" "/resource:$kernelDll,VertyshkaCudaKernels" "/resource:$vocabResource,VertyshkaVocab" "/resource:$tokensResource,VertyshkaTokens" "/resource:$sftResource,VertyshkaSftExample" "/resource:$updaterResource,VertyshkaUpdater" "/resource:$projectManagerResource,VertyshkaProjectManager" /reference:System.dll /reference:System.Core.dll /reference:System.Drawing.dll /reference:System.Windows.Forms.dll .\GPT_Desktop.cs
+              & $csc /nologo /target:winexe /platform:x64 /codepage:65001 "/out:$guiPath" "/resource:$enginePath,VertyshkaEngine" "/resource:$kernelDll,VertyshkaCudaKernels" "/resource:$vocabResource,VertyshkaVocab" "/resource:$tokensResource,VertyshkaTokens" "/resource:$sftResource,VertyshkaSftExample" "/resource:$updaterResource,VertyshkaUpdater" "/resource:$projectManagerResource,VertyshkaProjectManager" "/resource:$buildInfoResource,VertyshkaBuildInfo" /reference:System.dll /reference:System.Core.dll /reference:System.Drawing.dll /reference:System.Windows.Forms.dll .\GPT_Desktop.cs
               if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $guiPath)) {
                   throw "$mode Vertyshka_AI.exe build with embedded engine failed."
               }
