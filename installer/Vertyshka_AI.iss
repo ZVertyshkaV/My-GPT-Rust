@@ -51,6 +51,7 @@ Source: "..\dist\Vertyshka_AI-Windows-x64-100M\README_DESKTOP_RU.txt"; DestDir: 
 Source: "..\dist\Vertyshka_AI-Windows-x64-100M\vertyshka-build-mode.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\dist\Vertyshka_AI-Windows-x64-100M\rus_corpus.txt"; DestDir: "{app}"; Flags: onlyifdoesntexist
 Source: "..\dist\Vertyshka_AI-Windows-x64-100M\rust_corpus.txt"; DestDir: "{app}"; Flags: onlyifdoesntexist
+Source: "..\dist\Vertyshka_AI-Windows-x64-100M\source-licenses\*"; DestDir: "{app}\source-licenses"; Flags: recursesubdirs createallsubdirs onlyifdoesntexist
 
 [Icons]
 Name: "{autoprograms}\Vertyshka_AI"; Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\Start_Vertyshka_AI.ps1"""; WorkingDir: "{app}"; IconFilename: "{app}\Vertyshka_AI.exe"
