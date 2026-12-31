@@ -3,6 +3,7 @@ $root = Split-Path -Parent $PSScriptRoot
 $gui = Get-Content -LiteralPath (Join-Path $root 'GPT_Desktop.cs') -Raw
 $rust = Get-Content -LiteralPath (Join-Path $root 'gpt_v3_cuda.rs') -Raw
 $installer = Get-Content -LiteralPath (Join-Path $root 'installer\Vertyshka_AI.iss') -Raw
+$importer = Get-Content -LiteralPath (Join-Path $root 'Import_Vertyshka_Weights.ps1') -Raw
 $workflow = Get-Content -LiteralPath (Join-Path $root '.github\workflows\windows-build.yml') -Raw
 
 function Assert-Contains {
@@ -20,6 +21,10 @@ Assert-Contains $rust 'gui_event("TRAIN_BEGIN")' 'Automatic training must notify
 Assert-Contains $rust 'gui_event("TRAIN_END")' 'Automatic training must notify the GUI when training ends.'
 Assert-Contains $gui 'VERTYSHKA_REQUIRE_CUDA_KERNELS' 'Windows GUI must retain strict CUDA kernel mode.'
 Assert-Contains $installer 'Start_Vertyshka_AI.ps1' 'The installer must launch through the checkpoint import/bootstrap script.'
+if ([regex]::IsMatch($importer, '(?i)-Depth\\s+\\d+')) {
+    throw 'Checkpoint importer must remain compatible with Windows PowerShell 5.1.'
+}
+Assert-Contains $workflow 'built-in Windows PowerShell 5.1' 'Windows CI must test the first-run bootstrap in the built-in PowerShell host.'
 Assert-Contains $installer 'rus_corpus.txt' 'Installer is missing the starter Russian corpus.'
 Assert-Contains $installer 'rust_corpus.txt' 'Installer is missing the starter Rust corpus.'
 Assert-Contains $installer 'onlyifdoesntexist' 'Existing local corpora must never be overwritten by installer updates.'
