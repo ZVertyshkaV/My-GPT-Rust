@@ -1217,7 +1217,7 @@ namespace GPTDesktop
                 string manager = ResolveEmbeddedProjectManager();
                 string powershell = Path.Combine(
                     Environment.GetFolderPath(Environment.SpecialFolder.System),
-                    @"WindowsPowerShell\\v1.0\\powershell.exe"
+                    @"WindowsPowerShell\v1.0\powershell.exe"
                 );
                 if (!File.Exists(powershell)) powershell = "powershell.exe";
                 var psi = new ProcessStartInfo();
