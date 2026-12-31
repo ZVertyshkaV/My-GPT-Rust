@@ -7,6 +7,8 @@ concurrency:
 on:
   push:
     branches: [main, linux]
+  pull_request:
+    branches: [main]
   workflow_dispatch:
 
 permissions:
@@ -52,6 +54,12 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           .\tests\test_weight_import.ps1
+
+      - name: Test in-app installer update contract
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          .\tests\test_updater_contract.ps1
 
 
       - name: Install stable Rust
