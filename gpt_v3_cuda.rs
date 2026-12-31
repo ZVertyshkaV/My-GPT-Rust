@@ -6313,6 +6313,42 @@ fn main() {
 
     let mut last_prompt = String::new();
     let mut changed = false;
+
+    // A packaged Windows install resumes pretraining automatically until the
+    // configured global step. Existing checkpoints are loaded above, so this
+    // never resets trained weights and becomes a no-op after reaching target.
+    if let Some(pos) = args.iter().position(|a| a == "--auto-train-to") {
+        let target = args.get(pos + 1).and_then(|value| value.parse::<usize>().ok());
+        match target {
+            Some(target) if target > 0 && target <= MAX_STEPS => {
+                if model.t < target as u64 {
+                    let steps = target - model.t as usize;
+                    println!(
+                        "AUTO_TRAIN_START: global {} -> target {} ({} новых шагов)",
+                        model.t, target, steps
+                    );
+                    STOP_TRAINING.store(false, Ordering::Relaxed);
+                    if let Some(data) = load_data(None) {
+                        gui_event("TRAIN_BEGIN");
+                        let saved = model.train(&data, steps);
+                        if saved && !gpu::execution_failed() {
+                            changed = true;
+                            println!("AUTO_TRAIN_DONE: global step {} / {}", model.t, target);
+                        } else {
+                            eprintln!("AUTO_TRAIN_FAILED: обучение или сохранение завершилось ошибкой; global step {}.", model.t);
+                        }
+                        gui_event("TRAIN_END");
+                    } else {
+                        eprintln!("AUTO_TRAIN_FAILED: не удалось загрузить оба учебных корпуса; обучение не запущено.");
+                    }
+                } else {
+                    println!("AUTO_TRAIN_SKIPPED: global step {} уже достиг цели {}.", model.t, target);
+                }
+            }
+            _ => eprintln!("AUTO_TRAIN_FAILED: --auto-train-to ожидает число от 1 до {}.", MAX_STEPS),
+        }
+    }
+
     loop {
         print!("\n> ");
         let _ = io::stdout().flush();
