@@ -836,17 +836,6 @@ namespace GPTDesktop
                 MessageBox.Show("Checkpoint текущего профиля не найден. Сначала импортируй или обучи модель.", "Экспорт GGUF", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 return;
             }
-            if (fullMode)
-            {
-                MessageBox.Show(
-                    "Текущий FULL-профиль нельзя корректно экспортировать этим GGUF-конвертером. Он рассчитан только на POCKET-архитектуру Qwen3. FULL использует локальные окна, гейты и attention residual; простой переименованный GGUF не будет рабочей моделью.",
-                    "Экспорт GGUF недоступен для FULL",
-                    MessageBoxButtons.OK,
-                    MessageBoxIcon.Information
-                );
-                return;
-            }
-
             using (SaveFileDialog dialog = new SaveFileDialog())
             {
                 dialog.Title = "Экспорт Vertyshka_AI в GGUF";
@@ -854,11 +843,15 @@ namespace GPTDesktop
                 dialog.DefaultExt = "gguf";
                 dialog.AddExtension = true;
                 dialog.OverwritePrompt = true;
-                dialog.FileName = "Vertyshka_AI-Pocket.gguf";
+                dialog.FileName = model100m ? "Vertyshka_AI-100M-FULL.gguf" : (fullMode ? "Vertyshka_AI-FULL-50M.gguf" : "Vertyshka_AI-POCKET-50M.gguf");
                 dialog.InitialDirectory = baseDir;
                 if (dialog.ShowDialog(this) != DialogResult.OK) return;
                 if (SendEngineCommand("экспорт " + dialog.FileName))
+                {
                     AppendConsole("Экспорт GGUF запущен. Дождись строки GGUF_EXPORT_DONE в журнале.", TextMuted);
+                    if (fullMode)
+                        AppendConsole("FULL экспортирует полную архитектуру Vertyshka. Для запуска этого custom GGUF в llama.cpp/LM Studio потребуется backend с поддержкой architecture=vertyshka; POCKET остаётся Qwen3-compatible.", Color.FromArgb(226, 179, 111));
+                }
             }
         }
 

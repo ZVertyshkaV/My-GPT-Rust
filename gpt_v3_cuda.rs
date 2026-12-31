@@ -37,8 +37,8 @@ const F: usize = if MODEL_100M { 2048 } else { 1856 };
 const BLOCK: usize = if cfg!(test) { 64 } else { 2048 }; // production: 2K; быстрый короткий контекст в unit-тестах
 const CTX: usize = BLOCK;
 const VOCAB: usize = 8192;
-// сборка pocket: только то, что умеет llama.cpp (архитектура qwen3)
-// по умолчанию архитектура, которую понимают llama.cpp и PocketPal; --cfg full включает окна и гейты (без экспорта)
+// POCKET экспортируется в совместимый Qwen3 GGUF. FULL использует отдельную точную архитектуру Vertyshka GGUF.
+// Для исполнения FULL в стороннем GGUF-runtime нужна реализация архитектуры «vertyshka».
 const POCKET: bool = !cfg!(full);
 const WINDOW: usize = 32;
 const ATTN_RES: f32 = if POCKET { 0.0 } else { 0.1 };
@@ -4104,7 +4104,7 @@ fn remember(text: &str) {
     }
 }
 
-// === GGUF (архитектура qwen3; точное совпадение только в сборке pocket) ===
+// === GGUF: Qwen3-compatible POCKET + exact custom Vertyshka FULL schema ===
 fn g_str(f: &mut impl Write, s: &str) -> io::Result<()> {
     f.write_all(&(s.len() as u64).to_le_bytes())?;
     f.write_all(s.as_bytes())
@@ -4138,87 +4138,211 @@ fn byte_chars() -> Vec<char> {
         .collect()
 }
 
-fn export_gguf(p: &[f32], path: &str) -> io::Result<()> {
-    if !POCKET {
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "qwen3.cpp не умеет окна, гейты и attention residual этой сборки. Для телефона собери без --cfg full и обучи заново",
-        ));
-    }
-    // (имя, смещение, размеры в порядке ggml)
-    let mut ts: Vec<(String, usize, Vec<usize>)> = vec![("token_embd.weight".into(), EMB, vec![D, VOCAB])];
-    for l in 0..N_LAYER * LOOP {
-        let o = layout(l % N_LAYER);
-        // Unified K=V: в файле одна и та же матрица записана как attn_k и attn_v
-        let parts: [(&str, usize, Vec<usize>); 11] = [
-            ("attn_norm", o.norm1, vec![D]),
-            ("attn_q", o.wq, vec![D, D]),
-            ("attn_k", o.wk, vec![D, KV]),
-            ("attn_v", o.wv, vec![D, KV]),
-            ("attn_q_norm", o.qn, vec![HD]),
-            ("attn_k_norm", o.kn, vec![HD]),
-            ("attn_output", o.wo, vec![D, D]),
-            ("ffn_norm", o.norm2, vec![D]),
-            ("ffn_gate", o.gate, vec![D, F]),
-            ("ffn_up", o.up, vec![D, F]),
-            ("ffn_down", o.down, vec![F, D]),
-        ];
-        for (name, off, dims) in parts {
-            ts.push((format!("blk.{}.{}.weight", l, name), off, dims));
+// Для FULL сохраняем каждый обучаемый параметр ровно один раз.
+// Два прохода Loop Transformer задаются metadata loop_count=2, а не дублированием весов.
+fn full_gguf_tensor_manifest() -> Vec<(String, usize, Vec<usize>)> {
+    let mut ts: Vec<(String, usize, Vec<usize>)> =
+        vec![("token_embd.weight".into(), EMB, vec![D, VOCAB])];
+
+    for l in 0..N_LAYER {
+        let o = layout(l);
+        let qkv_out = if is_unified(l) { D + KV } else { D + 2 * KV };
+
+        // Q, K и V хранятся непрерывно; в последнем слое одна K=V матрица.
+        ts.push((format!("blk.{}.attn_qkv.weight", l), o.wq, vec![D, qkv_out]));
+        ts.push((format!("blk.{}.attn_q_norm.weight", l), o.qn, vec![HD]));
+        ts.push((format!("blk.{}.attn_k_norm.weight", l), o.kn, vec![HD]));
+
+        if is_gated(l) {
+            ts.push((format!("blk.{}.attn_gate.weight", l), o.wg, vec![D, D]));
         }
+        ts.push((format!("blk.{}.attn_output.weight", l), o.wo, vec![D, D]));
+        ts.push((format!("blk.{}.ffn_norm.weight", l), o.norm2, vec![D]));
+        ts.push((format!("blk.{}.ffn_gate.weight", l), o.gate, vec![D, F]));
+        ts.push((format!("blk.{}.ffn_up.weight", l), o.up, vec![D, F]));
+        ts.push((format!("blk.{}.ffn_down.weight", l), o.down, vec![F, D]));
     }
+
     ts.push(("output_norm.weight".into(), LNF, vec![D]));
     ts.push(("output.weight".into(), HEAD, vec![D, VOCAB]));
+    // MTP projection обучается вместе с моделью и также переносится в GGUF.
+    ts.push(("mtp_proj.weight".into(), MTP, vec![D, D]));
+    ts
+}
 
-    // Экспортируем тот же byte-BPE словарь, что использует обучение.
+fn export_gguf(p: &[f32], path: &str) -> io::Result<()> {
+    if p.len() != TOTAL {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput,
+            format!("размер весов {} не совпадает с профилем {}", p.len(), TOTAL)));
+    }
+    if p.iter().any(|x| !x.is_finite()) {
+        return Err(io::Error::new(io::ErrorKind::InvalidData,
+            "веса содержат NaN или Infinity; экспорт остановлен"));
+    }
+
+    // (имя, смещение, размеры в порядке GGML)
+    let ts: Vec<(String, usize, Vec<usize>)> = if POCKET {
+        let mut pocket: Vec<(String, usize, Vec<usize>)> =
+            vec![("token_embd.weight".into(), EMB, vec![D, VOCAB])];
+        for l in 0..N_LAYER * LOOP {
+            let o = layout(l % N_LAYER);
+            // POCKET использует стандартные Qwen3-тензоры; повторение слоёв
+            // в GGUF отражает два прохода исходного Loop Transformer.
+            let parts: [(&str, usize, Vec<usize>); 11] = [
+                ("attn_norm", o.norm1, vec![D]),
+                ("attn_q", o.wq, vec![D, D]),
+                ("attn_k", o.wk, vec![D, KV]),
+                ("attn_v", o.wv, vec![D, KV]),
+                ("attn_q_norm", o.qn, vec![HD]),
+                ("attn_k_norm", o.kn, vec![HD]),
+                ("attn_output", o.wo, vec![D, D]),
+                ("ffn_norm", o.norm2, vec![D]),
+                ("ffn_gate", o.gate, vec![D, F]),
+                ("ffn_up", o.up, vec![D, F]),
+                ("ffn_down", o.down, vec![F, D]),
+            ];
+            for (name, off, dims) in parts {
+                pocket.push((format!("blk.{}.{}.weight", l, name), off, dims));
+            }
+        }
+        pocket.push(("output_norm.weight".into(), LNF, vec![D]));
+        pocket.push(("output.weight".into(), HEAD, vec![D, VOCAB]));
+        pocket
+    } else {
+        full_gguf_tensor_manifest()
+    };
+
+    // Проверяем диапазоны до создания файла: ни один тензор не должен выйти за checkpoint.
+    for (name, off, dims) in &ts {
+        let len = dims.iter().try_fold(1usize, |n, d| n.checked_mul(*d))
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData,
+                format!("переполнение размера тензора {}", name)))?;
+        if off.checked_add(len).filter(|&end| end <= p.len()).is_none() {
+            return Err(io::Error::new(io::ErrorKind::InvalidData,
+                format!("тензор {} выходит за пределы checkpoint", name)));
+        }
+    }
+
+    // Экспортируем тот же MorphBPE словарь, что использует обучение.
     let tok = bpe();
     let mut tokens = Vec::with_capacity(VOCAB);
     tokens.push("<pad>".to_string()); tokens.push("<unk>".to_string());
     tokens.push("<bos>".to_string()); tokens.push("<eos>".to_string());
     tokens.push("<rust>".to_string()); tokens.push("<rus>".to_string());
-    let bc=byte_chars();
+    let bc = byte_chars();
     for id in BYTE_BASE..VOCAB {
         if tok.is_generatable(id) {
-            let mut t=String::new();
+            let mut t = String::new();
             for &b in &tok.pieces[id] { t.push(bc[b as usize]); }
             tokens.push(t);
         } else {
-            tokens.push(format!("<unused{}>",id));
+            tokens.push(format!("<unused{}>", id));
         }
     }
-    let piece = |id: usize| -> String { tok.pieces[id].iter().map(|&b| bc[b as usize]).collect() };
-    let merges: Vec<String> = tok.merges.iter().map(|&(a, b)| format!("{} {}", piece(a), piece(b))).collect();
+    if tokens.len() != VOCAB {
+        return Err(io::Error::new(io::ErrorKind::InvalidData,
+            format!("MorphBPE содержит {} токенов вместо {}", tokens.len(), VOCAB)));
+    }
+    let piece = |id: usize| -> String {
+        tok.pieces[id].iter().map(|&b| bc[b as usize]).collect()
+    };
+    let merges: Vec<String> = tok.merges.iter()
+        .map(|&(a, b)| format!("{} {}", piece(a), piece(b))).collect();
 
-    let strings = [
-        ("general.architecture", "qwen3"),
-        ("general.name", "rust-micro-gpt-v2"),
-        ("tokenizer.ggml.model", "gpt2"),
-        ("tokenizer.ggml.pre", "gpt-2"),
-        ("tokenizer.chat_template", "{{ messages[-1]['content'] }}"),
-    ];
-    let ints = [
-        ("general.file_type", 0),
-        ("qwen3.attention.key_length", HD),
-        ("qwen3.attention.value_length", HD),
-        ("qwen3.context_length", CTX),
-        ("qwen3.embedding_length", D),
-        ("qwen3.feed_forward_length", F),
-        ("qwen3.block_count", N_LAYER * LOOP),
-        ("qwen3.attention.head_count", N_HEAD),
-        ("qwen3.attention.head_count_kv", N_KV),
-        ("qwen3.rope.dimension_count", HD),
-        ("tokenizer.ggml.bos_token_id", 2),
-        ("tokenizer.ggml.eos_token_id", 3),
-    ];
-    let floats = [("qwen3.attention.layer_norm_rms_epsilon", NORM_EPS), ("qwen3.rope.freq_base", rope_base(CTX))];
+    let model_name = if MODEL_100M {
+        "Vertyshka_AI-100M-FULL"
+    } else if POCKET {
+        "Vertyshka_AI-POCKET-50M"
+    } else {
+        "Vertyshka_AI-FULL-50M"
+    };
 
+    let (strings, ints, floats): (Vec<(&str, &str)>, Vec<(&str, usize)>, Vec<(&str, f32)>) =
+        if POCKET {
+            (
+                vec![
+                    ("general.architecture", "qwen3"),
+                    ("general.name", "rust-micro-gpt-v2"),
+                    ("tokenizer.ggml.model", "gpt2"),
+                    ("tokenizer.ggml.pre", "gpt-2"),
+                    ("tokenizer.chat_template", "{{ messages[-1]['content'] }}"),
+                ],
+                vec![
+                    ("general.file_type", 0),
+                    ("qwen3.attention.key_length", HD),
+                    ("qwen3.attention.value_length", HD),
+                    ("qwen3.context_length", CTX),
+                    ("qwen3.embedding_length", D),
+                    ("qwen3.feed_forward_length", F),
+                    ("qwen3.block_count", N_LAYER * LOOP),
+                    ("qwen3.attention.head_count", N_HEAD),
+                    ("qwen3.attention.head_count_kv", N_KV),
+                    ("qwen3.rope.dimension_count", HD),
+                    ("tokenizer.ggml.bos_token_id", 2),
+                    ("tokenizer.ggml.eos_token_id", 3),
+                ],
+                vec![
+                    ("qwen3.attention.layer_norm_rms_epsilon", NORM_EPS),
+                    ("qwen3.rope.freq_base", rope_base(CTX)),
+                ],
+            )
+        } else {
+            (
+                vec![
+                    ("general.architecture", "vertyshka"),
+                    ("general.name", model_name),
+                    ("general.description", "Vertyshka FULL: exact custom architecture, local/global GQA, gated attention, attention residual, shared loop weights and MTP."),
+                    ("tokenizer.ggml.model", "gpt2"),
+                    ("tokenizer.ggml.pre", "vertyshka-morphbpe-v2"),
+                    ("vertyshka.rope.layout", "half_split"),
+                    ("vertyshka.activation", "clamped_swiglu"),
+                    ("vertyshka.attention.layout", "mixed_local_global_gqa"),
+                ],
+                vec![
+                    ("general.file_type", 0),
+                    ("general.alignment", 32),
+                    ("vertyshka.architecture_version", 1),
+                    ("vertyshka.parameter_count", TOTAL),
+                    ("vertyshka.context_length", CTX),
+                    ("vertyshka.embedding_length", D),
+                    ("vertyshka.feed_forward_length", F),
+                    ("vertyshka.block_count", N_LAYER),
+                    ("vertyshka.loop_count", LOOP),
+                    ("vertyshka.share_layer_weights_across_loops", 1),
+                    ("vertyshka.attention.head_count", N_HEAD),
+                    ("vertyshka.attention.head_count_kv", N_KV),
+                    ("vertyshka.attention.key_length", HD),
+                    ("vertyshka.attention.value_length", HD),
+                    ("vertyshka.attention.window_size", WINDOW),
+                    ("vertyshka.attention.causal", 1),
+                    ("vertyshka.qk_norm.enabled", 1),
+                    ("vertyshka.mtp.enabled", 1),
+                    ("tokenizer.ggml.padding_token_id", 0),
+                    ("tokenizer.ggml.unknown_token_id", 1),
+                    ("tokenizer.ggml.bos_token_id", 2),
+                    ("tokenizer.ggml.eos_token_id", 3),
+                ],
+                vec![
+                    ("vertyshka.rms_norm.epsilon", NORM_EPS),
+                    ("vertyshka.qk_norm.epsilon", NORM_EPS),
+                    ("vertyshka.rope.freq_base", rope_base(CTX)),
+                    ("vertyshka.attention.residual_scale", ATTN_RES),
+                    ("vertyshka.swiglu.clamp", CLAMP),
+                    ("vertyshka.mtp.loss_weight", MTP_WEIGHT),
+                ],
+            )
+        };
+
+    // В FULL эти массивы обязательны: они сохраняют per-layer схему, не сводя её к Qwen3.
+    let custom_array_count = if POCKET { 0 } else { 4 };
     let tmp = format!("{}.tmp", path);
     let mut f = BufWriter::new(File::create(&tmp)?);
     f.write_all(b"GGUF")?;
     f.write_all(&3u32.to_le_bytes())?;
     f.write_all(&(ts.len() as u64).to_le_bytes())?;
-    let kv_count = strings.len() + ints.len() + floats.len() + 4; // + 3 массива и add_bos
+    let kv_count = strings.len() + ints.len() + floats.len() + 4 + custom_array_count;
     f.write_all(&(kv_count as u64).to_le_bytes())?;
+
     for (k, v) in strings {
         g_key(&mut f, k, 8)?;
         g_str(&mut f, v)?;
@@ -4234,9 +4358,7 @@ fn export_gguf(p: &[f32], path: &str) -> io::Result<()> {
     g_key(&mut f, "tokenizer.ggml.add_bos_token", 7)?;
     f.write_all(&[0])?;
     g_array(&mut f, "tokenizer.ggml.tokens", 8, tokens.len())?;
-    for t in &tokens {
-        g_str(&mut f, t)?;
-    }
+    for t in &tokens { g_str(&mut f, t)?; }
     g_array(&mut f, "tokenizer.ggml.token_type", 5, tokens.len())?;
     for i in 0..tokens.len() {
         let kind = match i {
@@ -4250,29 +4372,46 @@ fn export_gguf(p: &[f32], path: &str) -> io::Result<()> {
         f.write_all(&kind.to_le_bytes())?;
     }
     g_array(&mut f, "tokenizer.ggml.merges", 8, merges.len())?;
-    for m in &merges {
-        g_str(&mut f, m)?;
+    for m in &merges { g_str(&mut f, m)?; }
+
+    if !POCKET {
+        g_array(&mut f, "vertyshka.layer.attention_type", 4, N_LAYER)?;
+        for l in 0..N_LAYER {
+            // 0 = global causal attention, 1 = causal sliding window.
+            let kind = if is_local(l) { 1u32 } else { 0u32 };
+            f.write_all(&kind.to_le_bytes())?;
+        }
+        g_array(&mut f, "vertyshka.layer.gated_attention", 7, N_LAYER)?;
+        for l in 0..N_LAYER { f.write_all(&[if is_gated(l) { 1 } else { 0 }])?; }
+        g_array(&mut f, "vertyshka.layer.shared_kv", 7, N_LAYER)?;
+        for l in 0..N_LAYER { f.write_all(&[if is_unified(l) { 1 } else { 0 }])?; }
+        g_array(&mut f, "vertyshka.layer.qkv_output_width", 4, N_LAYER)?;
+        for l in 0..N_LAYER {
+            let width = if is_unified(l) { D + KV } else { D + 2 * KV };
+            f.write_all(&(width as u32).to_le_bytes())?;
+        }
     }
 
     let mut offset = 0u64;
     for (name, _, dims) in &ts {
         g_str(&mut f, name)?;
         f.write_all(&(dims.len() as u32).to_le_bytes())?;
-        for &d in dims {
-            f.write_all(&(d as u64).to_le_bytes())?;
-        }
+        for &d in dims { f.write_all(&(d as u64).to_le_bytes())?; }
         f.write_all(&0u32.to_le_bytes())?; // F32
         f.write_all(&offset.to_le_bytes())?;
-        offset += (dims.iter().product::<usize>() as u64 * 4 + 31) / 32 * 32;
+        let elements = dims.iter().try_fold(1u64, |n, d| n.checked_mul(*d as u64))
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "переполнение размера GGUF tensor"))?;
+        let bytes = elements.checked_mul(4)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "переполнение размера GGUF tensor bytes"))?;
+        offset = offset.checked_add((bytes + 31) / 32 * 32)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "переполнение GGUF offsets"))?;
     }
     f.flush()?;
     let pos = f.stream_position()?;
     f.write_all(&vec![0u8; ((32 - pos % 32) % 32) as usize])?;
     for (_, off, dims) in &ts {
         let len: usize = dims.iter().product();
-        for x in &p[*off..*off + len] {
-            f.write_all(&x.to_le_bytes())?;
-        }
+        for x in &p[*off..*off + len] { f.write_all(&x.to_le_bytes())?; }
         f.write_all(&vec![0u8; (32 - len * 4 % 32) % 32])?;
     }
     f.into_inner().map_err(|e| e.into_error())?.sync_all()?;
@@ -4585,6 +4724,36 @@ fn t_workspace_path_guard() -> bool {
     valid && parent && backslash && drive && hardlink_blocked && atomic_replace
 }
 
+fn t_full_gguf_manifest() -> bool {
+    if POCKET { return true; }
+    let ts = full_gguf_tensor_manifest();
+    let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(ts.len());
+    for (_, off, dims) in &ts {
+        let Some(len) = dims.iter().try_fold(1usize, |n, d| n.checked_mul(*d)) else {
+            return false;
+        };
+        if len == 0 || off.checked_add(len).filter(|&end| end <= TOTAL).is_none() {
+            return false;
+        }
+        ranges.push((*off, len));
+    }
+    ranges.sort_unstable_by_key(|range| range.0);
+    let mut cursor = 0usize;
+    for (off, len) in ranges {
+        if off != cursor { return false; }
+        let Some(next) = cursor.checked_add(len) else { return false; };
+        cursor = next;
+    }
+    let expected_gates = (0..N_LAYER).filter(|&l| is_gated(l)).count();
+    let actual_gates = ts.iter().filter(|(name, _, _)| name.ends_with(".attn_gate.weight")).count();
+    let qkv_last_ok = ts.iter()
+        .find(|(name, _, _)| name == &format!("blk.{}.attn_qkv.weight", N_LAYER - 1))
+        .map(|(_, _, dims)| *dims == vec![D, D + KV])
+        .unwrap_or(false);
+    cursor == TOTAL && actual_gates == expected_gates && qkv_last_ok
+        && ts.iter().any(|(name, off, _)| name == "mtp_proj.weight" && *off == MTP)
+}
+
 fn t_parameter_count() -> bool {
     if MODEL_100M {
         !POCKET && TOTAL == 99_605_184 && V6_TOTAL == 50_342_784
@@ -4673,7 +4842,7 @@ fn t_model() -> bool {
 }
 
 fn self_test() -> bool {
-    let tests: [(&str, fn() -> bool); 19] = [
+    let tests: [(&str, fn() -> bool); 20] = [
         ("tokenizer", t_tokenizer), ("generation tokens", t_generation_tokens),
         ("parameter count", t_parameter_count), ("50M->100M padding copy", t_padded_matrix_copy), ("morph", t_morph),
         ("rmsnorm", t_rmsnorm), ("rope", t_rope), ("softmax", t_softmax),
@@ -4682,7 +4851,7 @@ fn self_test() -> bool {
         ("SFT train/validation split", t_sft_validation_split),
         ("workspace path guard", t_workspace_path_guard),
         ("workspace search query guard", t_workspace_search_query_guard),
-        ("checkpoint source filename guard", t_checkpoint_source_name_guard),
+        ("checkpoint source filename guard", t_checkpoint_source_name_guard), ("FULL GGUF manifest", t_full_gguf_manifest),
         ("KV cache equivalence", t_kv_cache_equivalence),
         ("attention forward+backward", t_attention),
     ];
@@ -5444,7 +5613,7 @@ fn print_help() {
     println!("  тест | тест русский       — выполнить тесты");
     println!("  /статистика               — показать число шагов и loss");
     println!("  /сохранить                — сохранить веса");
-    println!("  экспорт [путь.gguf]       — экспорт в GGUF (только POCKET; FULL пока несовместим)");
+    println!("  экспорт [путь.gguf]       — GGUF export: POCKET/Qwen3 или точная custom FULL 50M/100M архитектура");
     println!("  стоп                      — остановить текущее обучение и сохранить веса");
     println!("  выход                     — остановить обучение, сохранить и закрыть программу");
     println!("Обычный текст в окне приложения автоматически отправляется на генерацию.");
@@ -6300,7 +6469,8 @@ fn main() {
                     println!("GGUF экспорт отменён: сначала обучи модель и сохрани checkpoint.");
                     continue;
                 }
-                let path = if arg.is_empty() { "model.gguf" } else { arg };
+                let default_path = if MODEL_100M { "Vertyshka_AI-100M-FULL.gguf" } else if POCKET { "Vertyshka_AI-POCKET-50M.gguf" } else { "Vertyshka_AI-FULL-50M.gguf" };
+                let path = if arg.is_empty() { default_path } else { arg };
                 match export_gguf(&model.p, path) {
                     Ok(()) => println!("GGUF_EXPORT_DONE: {}", path),
                     Err(e) => println!("GGUF_EXPORT_FAILED: {}", e),
