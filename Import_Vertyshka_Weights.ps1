@@ -1,4 +1,4 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param(
     [ValidateSet('POCKET', 'FULL', '100M')]
     [string]$Mode,
@@ -222,7 +222,9 @@ try {
         Write-Host 'Оригинал оставлен на месте; импорт завершён.' -ForegroundColor Green
     }
 
-    Write-Host "Импортировано: $destinationPath ($((Get-Item -LiteralPath $destinationPath).Length.ToString('N0')) байт)." -ForegroundColor Green
+    $destinationSize = (Get-Item -LiteralPath $destinationPath).Length
+    $destinationSizeText = $destinationSize.ToString('N0')
+    Write-Host ('Импортировано: {0} ({1} байт).' -f $destinationPath, $destinationSizeText) -ForegroundColor Green
 } catch {
     Remove-Item -LiteralPath $tempPath -Force -ErrorAction SilentlyContinue
     throw "Не удалось безопасно импортировать checkpoint: $($_.Exception.Message)"
