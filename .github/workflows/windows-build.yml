@@ -213,6 +213,31 @@ jobs:
           $ErrorActionPreference = 'Stop'
           Copy-Item 'dist/Vertyshka_AI-Windows-x64-100M.zip' 'dist/Vertyshka_AI-Windows-x64.zip' -Force
 
+      - name: Install Inno Setup compiler
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $iscc = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'
+          if (-not (Test-Path -LiteralPath $iscc)) {
+              choco install innosetup -y --no-progress
+              if ($LASTEXITCODE -ne 0) { throw 'Inno Setup installation failed.' }
+          }
+          if (-not (Test-Path -LiteralPath $iscc)) {
+              throw "Inno Setup compiler not found: $iscc"
+          }
+          "VERTYSHKA_ISCC=$iscc" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Build single-file Windows installer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & $env:VERTYSHKA_ISCC "/DBuildNumber=$env:GITHUB_RUN_NUMBER" .\installer\Vertyshka_AI.iss
+          if ($LASTEXITCODE -ne 0) { throw 'Inno Setup compilation failed.' }
+          $setup = Join-Path $PWD 'dist\Vertyshka_AI_Setup.exe'
+          if (-not (Test-Path -LiteralPath $setup) -or (Get-Item -LiteralPath $setup).Length -lt 250000) {
+              throw 'The Windows installer was not produced or is too small.'
+          }
+
       - name: Upload default 100M package
         uses: actions/upload-artifact@v4
         with:
@@ -246,6 +271,14 @@ jobs:
           retention-days: 30
 
 
+      - name: Upload Windows installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: Vertyshka_AI-Setup
+          path: dist/Vertyshka_AI_Setup.exe
+          if-no-files-found: error
+          retention-days: 3
+
       - name: Publish latest Windows release for in-app updates
         if: github.ref == 'refs/heads/main'
         uses: softprops/action-gh-release@v2
@@ -255,10 +288,11 @@ jobs:
           name: Vertyshka_AI Windows ${{ github.run_number }}
           body: |
             Автоматическая стабильная Windows x64 сборка из main.
-            Основной профиль проекта — FULL 100M. Checkpoint и пользовательские корпуса в релиз не входят.
+            Основной профиль проекта — FULL 100M. Checkpoint и пользовательские корпуса в релиз не входят. Для первой установки и обновления используй Vertyshka_AI_Setup.exe.
           make_latest: true
           files: |
             dist/Vertyshka_AI-Windows-x64.zip
+            dist/Vertyshka_AI_Setup.exe
             dist/Vertyshka_AI-Windows-x64-100M.zip
             dist/Vertyshka_AI-Windows-x64-FULL.zip
             dist/Vertyshka_AI-Windows-x64-POCKET.zip
