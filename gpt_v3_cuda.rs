@@ -4276,7 +4276,7 @@ fn export_gguf(p: &[f32], path: &str) -> io::Result<()> {
         f.write_all(&vec![0u8; (32 - len * 4 % 32) % 32])?;
     }
     f.into_inner().map_err(|e| e.into_error())?.sync_all()?;
-    fs::rename(&tmp, path)
+    atomic_replace_path(&tmp, path)
 }
 
 // === ТЕСТЫ (команда "тест" и rustc --test) ===
@@ -4528,6 +4528,15 @@ fn t_sft_json_parser() -> bool {
     valid && leading_zero_rejected && non_json_nan_rejected && trailing_garbage_rejected
 }
 
+fn t_checkpoint_source_name_guard() -> bool {
+    checkpoint_source_name("brain_v7_100m.pre_sft_0.bin").is_ok()
+        && checkpoint_source_name("brain.old").is_ok()
+        && checkpoint_source_name("../brain_v7_100m.bin").is_err()
+        && checkpoint_source_name("brain\\outside.bin").is_err()
+        && checkpoint_source_name("other.bin").is_err()
+        && checkpoint_source_name("brain bad.bin").is_err()
+}
+
 fn t_workspace_search_query_guard() -> bool {
     let mut args = HashMap::new();
     args.insert("query".to_string(), JsonValue::String("CUDA".to_string()));
@@ -4664,7 +4673,7 @@ fn t_model() -> bool {
 }
 
 fn self_test() -> bool {
-    let tests: [(&str, fn() -> bool); 18] = [
+    let tests: [(&str, fn() -> bool); 19] = [
         ("tokenizer", t_tokenizer), ("generation tokens", t_generation_tokens),
         ("parameter count", t_parameter_count), ("50M->100M padding copy", t_padded_matrix_copy), ("morph", t_morph),
         ("rmsnorm", t_rmsnorm), ("rope", t_rope), ("softmax", t_softmax),
@@ -4673,6 +4682,7 @@ fn self_test() -> bool {
         ("SFT train/validation split", t_sft_validation_split),
         ("workspace path guard", t_workspace_path_guard),
         ("workspace search query guard", t_workspace_search_query_guard),
+        ("checkpoint source filename guard", t_checkpoint_source_name_guard),
         ("KV cache equivalence", t_kv_cache_equivalence),
         ("attention forward+backward", t_attention),
     ];
@@ -4712,6 +4722,7 @@ mod tests {
     #[test] fn sft_validation_split() { assert!(t_sft_validation_split()); }
     #[test] fn workspace_path_guard() { assert!(t_workspace_path_guard()); }
     #[test] fn workspace_search_query_guard() { assert!(t_workspace_search_query_guard()); }
+    #[test] fn checkpoint_source_name_guard() { assert!(t_checkpoint_source_name_guard()); }
     #[test] fn kv_cache_equivalence() { assert!(t_kv_cache_equivalence()); }
     #[test] fn attention() { assert!(t_attention()); }
     #[test] fn api_requires_loopback_host_and_rejects_origin() {
@@ -5373,6 +5384,31 @@ fn backup_brain() -> bool {
     false
 }
 
+fn checkpoint_source_name(name: &str) -> Result<String, String> {
+    if name.is_empty()
+        || !name.starts_with("brain")
+        || name == "." || name == ".."
+        || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-')
+    {
+        return Err("укажи имя checkpoint-файла brain* без пути".to_string());
+    }
+    let path = std::path::Path::new(name);
+    let meta = fs::symlink_metadata(path).map_err(|e| format!("checkpoint не найден: {}", e))?;
+    if !meta.is_file() || meta.file_type().is_symlink() {
+        return Err("checkpoint должен быть обычным файлом, не ссылкой или каталогом".to_string());
+    }
+    let root = fs::canonicalize(std::env::current_dir().map_err(|e| e.to_string())?)
+        .map_err(|e| e.to_string())?;
+    let canonical = fs::canonicalize(path).map_err(|e| e.to_string())?;
+    if canonical.parent() != Some(root.as_path()) {
+        return Err("checkpoint должен находиться непосредственно в папке приложения".to_string());
+    }
+    if !workspace_file_has_single_link(&canonical) {
+        return Err("checkpoint с несколькими hard links отклонён".to_string());
+    }
+    Ok(name.to_string())
+}
+
 fn gui_event(name: &str) {
     if std::env::var_os("VERTYSHKA_GUI").is_some() {
         println!("__VERTYSHKA_EVENT__:{}", name);
@@ -5394,6 +5430,7 @@ fn print_help() {
     println!("  обучи [шагов]             — raw next-token обучение (по умолчанию 50000)");
     println!("  sft [jsonl] [шагов]       — диалоговое SFT, loss только на assistant (по умолчанию sft.jsonl, 1000 шагов)");
     println!("  /откат-sft                — восстановить последний checkpoint до SFT");
+    println!("  восстанови <brain*.bin>   — проверить и восстановить checkpoint с резервной копией текущего");
     println!("  api [порт]                — локальный OpenAI API на 127.0.0.1 (по умолчанию 8000; остановка POST /admin/shutdown)");
     println!("  обучи <файл> [шагов]      — обучение на указанном файле Rust");
     println!("  /переучи [шагов]          — продолжить обучение (по умолчанию 200)");
@@ -5404,6 +5441,7 @@ fn print_help() {
     println!("  тест | тест русский       — выполнить тесты");
     println!("  /статистика               — показать число шагов и loss");
     println!("  /сохранить                — сохранить веса");
+    println!("  экспорт [путь.gguf]       — экспорт в GGUF (только POCKET; FULL пока несовместим)");
     println!("  стоп                      — остановить текущее обучение и сохранить веса");
     println!("  выход                     — остановить обучение, сохранить и закрыть программу");
     println!("Обычный текст в окне приложения автоматически отправляется на генерацию.");
@@ -6112,6 +6150,36 @@ fn main() {
         let arg = arg.trim();
         let cmd_lower = cmd.to_lowercase();
         match cmd_lower.as_str() {
+            "восстанови" | "restore" => {
+                if arg.is_empty() {
+                    println!("Использование: восстанови brain_v7_100m.pre_sft_0.bin");
+                    continue;
+                }
+                let source = match checkpoint_source_name(arg) {
+                    Ok(name) => name,
+                    Err(e) => { println!("Восстановление отклонено: {}", e); continue; }
+                };
+                if source == BRAIN {
+                    println!("Этот файл уже является активным checkpoint.");
+                    continue;
+                }
+                if !model.load(&source) {
+                    println!("Checkpoint {} несовместим, повреждён или имеет другой tokenizer fingerprint. Активные веса на диске не изменены.", source);
+                    continue;
+                }
+                match model.save_restored(BRAIN) {
+                    Ok(()) => {
+                        changed = false;
+                        println!("CHECKPOINT_RESTORED: {} -> {}; прежний активный файл сохранён как .restore_backup_N.", source, BRAIN);
+                        gui_event("CHECKPOINT_RESTORED");
+                    }
+                    Err(e) => {
+                        let rolled_back = model.load(BRAIN);
+                        println!("Не удалось записать восстановленный checkpoint: {}. Веса в памяти {}.", e,
+                            if rolled_back { "возвращены к активному файлу" } else { "не удалось вернуть; не закрывай приложение и проверь checkpoint" });
+                    }
+                }
+            }
             "/откат-sft" | "откат-sft" => {
                 match latest_sft_backup() {
                     Some(path) => {
@@ -6225,10 +6293,14 @@ fn main() {
             }
             "тест" => println!("{}", if self_test() { "все тесты прошли" } else { "есть ошибки" }),
             "экспорт" | "export" => {
+                if model.t == 0 {
+                    println!("GGUF экспорт отменён: сначала обучи модель и сохрани checkpoint.");
+                    continue;
+                }
                 let path = if arg.is_empty() { "model.gguf" } else { arg };
                 match export_gguf(&model.p, path) {
-                    Ok(()) => println!("записан {}", path),
-                    Err(e) => println!("ошибка экспорта: {}", e),
+                    Ok(()) => println!("GGUF_EXPORT_DONE: {}", path),
+                    Err(e) => println!("GGUF_EXPORT_FAILED: {}", e),
                 }
             }
             "/статистика" | "статистика" => {
