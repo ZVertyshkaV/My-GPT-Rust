@@ -5,7 +5,7 @@ param(
     [switch]$NoLaunch
 )
 
-if (($Full -and $Model100M) -or ($Pocket -and ($Full -or $Model100M))) {
+if ($Pocket -and ($Full -or $Model100M)) {
     throw 'Выбери только один профиль: -Pocket, -Full (50M) или -Model100M.'
 }
 if (-not $Full -and -not $Model100M -and -not $Pocket) {
