@@ -264,7 +264,7 @@ $env:VERTYSHKA_WEIGHTS_DIR = 'D:\\MyModels'
 .\build_desktop.ps1 -Model100M -NoLaunch
 ```
 
-`build_desktop.ps1` собирает Rust/CUDA engine, native CUDA kernels и WinForms GUI `Vertyshka_AI.exe`. Rust engine и native kernels встраиваются в один EXE как ресурсы и извлекаются в локальный кеш с проверкой SHA-256. Рядом не нужны `gpt_cuda.exe` и `vert_cuda_kernels.dll`. Нужны словари, пользовательские корпуса/checkpoint и доступные CUDA Runtime/cuBLAS DLL.
+`build_desktop.ps1` собирает Rust/CUDA engine, native CUDA kernels и WinForms GUI `Vertyshka_AI.exe`. Engine, kernels, словарь, токенизатор, пример SFT и скрипт обновления встраиваются как ресурсы EXE; при запуске приложение извлекает требуемые файлы с проверкой SHA-256. Рядом не нужны `gpt_cuda.exe`, `vert_cuda_kernels.dll`, `vocab_v5.txt`, `tokens_v5.txt` и `Update_Vertyshka_AI.ps1`. Пользовательские checkpoint/корпуса и CUDA Runtime/cuBLAS остаются внешними.
 
 ### Данные Windows
 
