@@ -16,11 +16,14 @@ VERTYSHKA_AI 1.0.2 — WINDOWS x64
 "Vertyshka_AI-Windows-x64-100M". Распакуй ZIP целиком и запускай
 Vertyshka_AI.exe двойным щелчком либо Start_Vertyshka_AI.ps1.
 
-В одном Vertyshka_AI.exe уже находятся Rust/CUDA-движок и native CUDA kernels.
-Дополнительные gpt_cuda.exe и vert_cuda_kernels.dll рядом не нужны. Рядом с
-приложением остаются только словари/служебные файлы и пользовательские данные.
-CUDA Runtime и cuBLAS предоставляются установленным CUDA Toolkit/драйверной
-средой и не встраиваются в EXE.
+В одном Vertyshka_AI.exe встроены Rust/CUDA-движок, native CUDA kernels,
+словарь, токенизатор, пример SFT и сценарий обновления. При запуске служебные
+ресурсы с контрольной суммой извлекаются в папку приложения или локальный кеш.
+Рядом остаются только EXE, два PowerShell-скрипта запуска/импорта, README,
+маркер профиля и пользовательские данные (checkpoint, корпуса, SFT и память).
+Дополнительные gpt_cuda.exe, vert_cuda_kernels.dll, vocab_v5.txt, tokens_v5.txt
+и Update_Vertyshka_AI.ps1 рядом не нужны. CUDA Runtime и cuBLAS предоставляются
+установленным CUDA Toolkit/драйверной средой и не встраиваются в EXE.
 
 Автоматический импорт весов
 ---------------------------
