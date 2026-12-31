@@ -110,6 +110,7 @@ namespace GPTDesktop
                     return;
                 }
                 StartEngine();
+                if (model100m) ShowPage("Обучение");
                 RefreshGpuAsync();
                 RefreshFiles();
                 uiTimer.Interval = 5000;
