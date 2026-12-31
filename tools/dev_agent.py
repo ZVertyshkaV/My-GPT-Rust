@@ -1,4 +1,4 @@
-"""Scoped development assistant for Vertyshka_AI. Run from a clean linux checkout."""
+"""Scoped development assistant for Vertyshka_AI. Run from a clean main checkout."""
 import argparse
 import json
 import os
@@ -18,8 +18,8 @@ def run(args, *, check=True, input=None, timeout=600):
 
 
 def guard():
-    if run(["git", "branch", "--show-current"]).stdout.strip() != "linux":
-        raise RuntimeError("Only the linux branch is permitted.")
+    if run(["git", "branch", "--show-current"]).stdout.strip() != "main":
+        raise RuntimeError("Only the main branch is permitted.")
     if run(["git", "status", "--porcelain"]).stdout.strip():
         raise RuntimeError("Start with a clean working tree. Existing changes are preserved.")
 
@@ -76,7 +76,7 @@ def tests():
     import tempfile
     with tempfile.TemporaryDirectory(prefix="vertyshka-test-") as tmp:
         exe = str(Path(tmp) / ("tests.exe" if os.name == "nt" else "tests"))
-        run(["rustc", "--edition", "2021", "--test", "--cfg", "cuda", "--cfg", "full",
+        run(["rustc", "--edition", "2021", "--test", "--cfg", "cuda", "--cfg", "full", "--cfg", "model_100m",
              "gpt_v3_cuda.rs", "-o", exe])
         result = run([exe, "--test-threads=1"])
         print(result.stdout)
@@ -91,7 +91,7 @@ def main():
     parser.add_argument("--log", type=Path, help="Local log to send to the model; remove secrets first")
     parser.add_argument("--apply", action="store_true", help="Apply proposed patch and run tests")
     parser.add_argument("--commit", action="store_true", help="Commit after successful tests")
-    parser.add_argument("--push", action="store_true", help="Push the commit to origin/linux")
+    parser.add_argument("--push", action="store_true", help="Push the commit to origin/main")
     args = parser.parse_args()
     if args.colab_status:
         result = subprocess.run(["colab", "sessions"], check=True, timeout=90)
@@ -117,7 +117,7 @@ def main():
     apply_patch(patch, files)
     tests()
     if args.commit:
-        if run(["git", "branch", "--show-current"]).stdout.strip() != "linux":
+        if run(["git", "branch", "--show-current"]).stdout.strip() != "main":
             raise RuntimeError("Branch changed; refusing commit.")
         run(["git", "add", "--", *files])
         run(["git", "commit", "-m", "Agent: validated development change", "--", *files])
@@ -125,9 +125,9 @@ def main():
             remote = run(["git", "remote", "get-url", "--push", "origin"]).stdout.strip()
             if remote not in {"https://github.com/ZVertyshkaV/My-GPT-Rust.git", "https://github.com/ZVertyshkaV/My-GPT-Rust", "git@github.com:ZVertyshkaV/My-GPT-Rust.git"}:
                 raise RuntimeError("Unexpected origin URL; refusing push.")
-            if run(["git", "branch", "--show-current"]).stdout.strip() != "linux":
+            if run(["git", "branch", "--show-current"]).stdout.strip() != "main":
                 raise RuntimeError("Branch changed; refusing push.")
-            print(run(["git", "push", "origin", "HEAD:refs/heads/linux"]).stderr)
+            print(run(["git", "push", "origin", "HEAD:refs/heads/main"]).stderr)
 
 
 if __name__ == "__main__":
