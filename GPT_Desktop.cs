@@ -1709,9 +1709,9 @@ namespace GPTDesktop
                         }
 
                         DialogResult answer = MessageBox.Show(
-                            "Доступно обновление Vertyshka_AI.\\n\\nУстановленная сборка: " + installedBuild.ToString() +
-                            "\\nНовая сборка: " + availableBuild.ToString() +
-                            "\\n\\nСкачать установщик с GitHub и установить обновление? " +
+                            "Доступно обновление Vertyshka_AI.\n\nУстановленная сборка: " + installedBuild.ToString() +
+                            "\nНовая сборка: " + availableBuild.ToString() +
+                            "\n\nСкачать установщик с GitHub и установить обновление? " +
                             "Checkpoint, корпуса, SFT, память и рабочая папка сохраняются.",
                             "Доступно обновление Vertyshka_AI",
                             MessageBoxButtons.YesNo,
@@ -1730,7 +1730,7 @@ namespace GPTDesktop
                             UseWaitCursor = false;
                             if (closing || IsDisposed) return;
                             MessageBox.Show(
-                                "Не удалось проверить обновления GitHub. Проверь подключение к интернету и повтори попытку.\\n\\n" + ex.Message,
+                                "Не удалось проверить обновления GitHub. Проверь подключение к интернету и повтори попытку.\n\n" + ex.Message,
                                 "Ошибка проверки обновлений",
                                 MessageBoxButtons.OK,
                                 MessageBoxIcon.Warning
