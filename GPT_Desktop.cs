@@ -586,7 +586,8 @@ namespace GPTDesktop
                 }
                 else if (startSft)
                 {
-                    cleanupOnlineRawAfterTrain = form.CleanupAfterTraining && onlineCorpusTargets.Count > 0;
+                    // A standalone SFT run does not consume newly downloaded raw corpora.
+                    cleanupOnlineRawAfterTrain = false;
                     cleanupOnlineSftAfterTrain = form.CleanupAfterTraining;
                     StartOnlineSftTraining(form.SftFileName, form.SftTrainingSteps);
                 }
@@ -614,7 +615,10 @@ namespace GPTDesktop
             {
                 SetTrainingInfo("Не удалось запустить raw pretraining. Загруженные файлы сохранены.", Red);
                 cleanupOnlineRawAfterTrain = false;
+                cleanupOnlineSftAfterTrain = false;
                 onlineSftAfterRaw = false;
+                pendingOnlineSftFile = null;
+                pendingOnlineSftSteps = 0;
             }
         }
 
