@@ -23,8 +23,8 @@ def local_url(value: str) -> str:
     parsed = urlparse(value)
     if parsed.scheme != "http" or parsed.hostname not in {"127.0.0.1", "localhost"}:
         raise ValueError("Разрешён только локальный HTTP API на 127.0.0.1 или localhost.")
-    if parsed.username or parsed.password or parsed.query or parsed.fragment:
-        raise ValueError("URL API не должен содержать credentials, query или fragment.")
+    if parsed.username or parsed.password or parsed.query or parsed.fragment or parsed.path not in ("", "/"):
+        raise ValueError("URL API должен быть корнем loopback-сервера без credentials, query или fragment.")
     if not parsed.port or not (1 <= parsed.port <= 65535):
         raise ValueError("Укажи порт локального API, например http://127.0.0.1:8000.")
     return value.rstrip("/")
