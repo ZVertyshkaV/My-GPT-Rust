@@ -843,8 +843,8 @@ namespace GPTDesktop
                 {
                     total += n;
                     if (total > maxBytes) throw new InvalidDataException("Ответ источника превысил ограничение по размеру.");
-                    if (total > 200L * MiB || total > hfJsonBudgetRemaining)
-                        throw new InvalidDataException("Исчерпан лимит JSON-загрузки Hugging Face/API (200 МиБ на запуск).");
+                    if (n > hfJsonBudgetRemaining)
+                        throw new InvalidDataException("Исчерпан лимит JSON-загрузки API (200 МиБ на запуск).");
                     hfJsonBudgetRemaining -= n;
                     memory.Write(buffer, 0, n);
                 }
