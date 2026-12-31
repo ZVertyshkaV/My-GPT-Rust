@@ -55,6 +55,21 @@ jobs:
           $ErrorActionPreference = 'Stop'
           .\tests\test_weight_import.ps1
 
+      - name: Verify the first-run bootstrap works in built-in Windows PowerShell 5.1
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $importer = Get-Content -LiteralPath '.\Import_Vertyshka_Weights.ps1' -Raw
+          if ($importer -match '(?i)-Depth\\s+\\d+') {
+              throw 'Checkpoint importer uses Get-ChildItem -Depth, which is not supported by Windows PowerShell 5.1.'
+          }
+          $powershell51 = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
+          if (-not (Test-Path -LiteralPath $powershell51)) {
+              throw 'Built-in Windows PowerShell 5.1 executable was not found.'
+          }
+          & $powershell51 -NoProfile -ExecutionPolicy Bypass -File '.\tests\test_weight_import.ps1'
+          if ($LASTEXITCODE -ne 0) { throw 'Checkpoint importer tests failed under Windows PowerShell 5.1.' }
+
       - name: Test in-app installer update contract
         shell: pwsh
         run: |
