@@ -18,19 +18,23 @@ function Test-AllowedGitHubUri([uri]$Uri) {
         $Uri.Host -in @('github.com','raw.githubusercontent.com','codeload.github.com','objects.githubusercontent.com')
 }
 function Get-ProjectSource {
+    $git = Get-Command git -ErrorAction SilentlyContinue
+    if (-not $git) {
+        throw 'Для безопасного автообновления исходников нужен Git for Windows. Установи Git, перезапусти приложение и повтори команду.'
+    }
     New-Item -ItemType Directory -Force -Path $root | Out-Null
     if (Test-Path -LiteralPath (Join-Path $sourceRoot '.git')) {
-        $git = Get-Command git -ErrorAction SilentlyContinue
-        if (-not $git) { throw 'Git не найден. Установи Git for Windows или скачай исходники в новую папку.' }
-        $status = & git -C $sourceRoot status --porcelain
+        $status = & $git.Source -C $sourceRoot status --porcelain
         if ($LASTEXITCODE -ne 0) { throw 'Не удалось проверить Git-проект.' }
         if ($status) { throw 'В ProjectSource есть локальные изменения. Автообновление остановлено, чтобы не затереть твой код.' }
+        $branch = (& $git.Source -C $sourceRoot branch --show-current).Trim()
+        if ($branch -ne 'main') { throw "Сейчас выбрана ветка '$branch'. Менеджер обновляет только main и не переключает твою ветку." }
         Add-Log 'Проверяю origin и обновляю чистую копию проекта...'
-        $origin = (& git -C $sourceRoot remote get-url origin).Trim()
+        $origin = (& $git.Source -C $sourceRoot remote get-url origin).Trim()
         if ($origin -notmatch '^(https://github\.com/ZVertyshkaV/My-GPT-Rust(?:\.git)?|git@github\.com:ZVertyshkaV/My-GPT-Rust\.git)$') {
             throw "Непредвиденный Git origin: $origin"
         }
-        & git -C $sourceRoot pull --ff-only origin main
+        & $git.Source -C $sourceRoot pull --ff-only origin main
         if ($LASTEXITCODE -ne 0) { throw 'git pull --ff-only завершился ошибкой. Локальная ветка не перезаписана.' }
         Add-Log 'Исходники обновлены через fast-forward; локальные изменения не затронуты.'
         return
@@ -39,21 +43,73 @@ function Get-ProjectSource {
         throw 'ProjectSource существует, но это не Git-репозиторий. Переименуй папку или выбери другое место; она не будет перезаписана.'
     }
     $temp = Join-Path ([IO.Path]::GetTempPath()) ('VertyshkaSource-' + [guid]::NewGuid().ToString('N'))
+    $stagedSource = Join-Path $temp 'ProjectSource'
     try {
         New-Item -ItemType Directory -Force -Path $temp | Out-Null
-        $zip = Join-Path $temp 'source.zip'
-        $uri = [uri]'https://codeload.github.com/ZVertyshkaV/My-GPT-Rust/zip/refs/heads/main'
-        Add-Log 'Скачиваю исходный проект из официального GitHub...'
-        Invoke-WebRequest -Uri $uri -OutFile $zip -TimeoutSec 300 -UseBasicParsing
-        if ((Get-Item -LiteralPath $zip).Length -lt 100000) { throw 'Архив исходников слишком маленький или повреждён.' }
-        $expanded = Join-Path $temp 'expanded'
-        Expand-Archive -LiteralPath $zip -DestinationPath $expanded
-        $folder = Get-ChildItem -LiteralPath $expanded -Directory | Select-Object -First 1
-        if (-not $folder -or -not (Test-Path (Join-Path $folder.FullName 'gpt_v3_cuda.rs'))) { throw 'В архиве не найдены ожидаемые исходники Vertyshka_AI.' }
-        Move-Item -LiteralPath $folder.FullName -Destination $sourceRoot
-        Add-Log "Исходники загружены: $sourceRoot"
+        Add-Log 'Клонирую исходный Git-репозиторий (main, shallow clone)...'
+        & $git.Source clone --depth 1 --single-branch --branch main 'https://github.com/ZVertyshkaV/My-GPT-Rust.git' $stagedSource
+        if ($LASTEXITCODE -ne 0) { throw 'git clone завершился ошибкой. Повтори попытку после проверки сети.' }
+        if (-not (Test-Path -LiteralPath (Join-Path $stagedSource 'gpt_v3_cuda.rs')) -or
+            -not (Test-Path -LiteralPath (Join-Path $stagedSource '.git'))) {
+            throw 'В скачанном Git-проекте отсутствуют ожидаемые исходники или .git.'
+        }
+        Move-Item -LiteralPath $stagedSource -Destination $sourceRoot
+        Add-Log "Git-проект загружен: $sourceRoot"
+        Add-Log 'Теперь эта папка будет обновляться через git pull --ff-only.'
     }
     finally { Remove-Item -LiteralPath $temp -Recurse -Force -ErrorAction SilentlyContinue }
+}
+function Export-ProjectAudit {
+    New-Item -ItemType Directory -Force -Path $downloadRoot | Out-Null
+    $lines = [System.Collections.Generic.List[string]]::new()
+    $lines.Add('Vertyshka_AI diagnostic report')
+    $lines.Add(('Created: ' + (Get-Date -Format 'yyyy-MM-dd HH:mm:ss zzz')))
+    $lines.Add(('Application directory: ' + $root))
+    $lines.Add(('PowerShell: ' + $PSVersionTable.PSVersion))
+    $lines.Add(('OS: ' + [Environment]::OSVersion.VersionString))
+    $lines.Add('')
+    $lines.Add('[Application files]')
+    foreach ($name in @('Vertyshka_AI.exe','vertyshka-build-mode.txt','Start_Vertyshka_AI.ps1','Import_Vertyshka_Weights.ps1')) {
+        $file = Join-Path $root $name
+        if (Test-Path -LiteralPath $file -PathType Leaf) {
+            $item = Get-Item -LiteralPath $file
+            $lines.Add(('{0}: {1} bytes; modified {2}' -f $name,$item.Length,$item.LastWriteTime.ToString('yyyy-MM-dd HH:mm:ss')))
+            if ($name -eq 'Vertyshka_AI.exe') { try { $lines.Add(('  FileVersion: ' + $item.VersionInfo.FileVersion)) } catch {} }
+        } else { $lines.Add($name + ': MISSING') }
+    }
+    $lines.Add('')
+    $lines.Add('[Model checkpoints and corpora]')
+    foreach ($pattern in @('brain*.bin','*.best.bin','rus_corpus.txt','rust_corpus.txt','sft.jsonl','memory.txt')) {
+        foreach ($item in (Get-ChildItem -LiteralPath $root -Filter $pattern -File -ErrorAction SilentlyContinue)) {
+            $lines.Add(('{0}: {1} bytes; modified {2}' -f $item.Name,$item.Length,$item.LastWriteTime.ToString('yyyy-MM-dd HH:mm:ss')))
+        }
+    }
+    $lines.Add('')
+    $lines.Add('[NVIDIA / CUDA]')
+    $lines.Add(('CUDA_PATH: ' + $env:CUDA_PATH))
+    $nvidia = Get-Command nvidia-smi -ErrorAction SilentlyContinue
+    if ($nvidia) {
+        $gpu = & $nvidia.Source --query-gpu=name,driver_version,memory.total,memory.used,utilization.gpu --format=csv,noheader 2>&1
+        $lines.Add(($gpu | Out-String).Trim())
+    } else { $lines.Add('nvidia-smi: NOT FOUND') }
+    $nvcc = Get-Command nvcc -ErrorAction SilentlyContinue
+    if ($nvcc) { $lines.Add(('nvcc: ' + $nvcc.Source)) } else { $lines.Add('nvcc: NOT FOUND in PATH') }
+    $lines.Add('')
+    $lines.Add('[Source repository]')
+    if (Test-Path -LiteralPath (Join-Path $sourceRoot '.git')) {
+        $branch = & git -C $sourceRoot branch --show-current 2>&1
+        $status = & git -C $sourceRoot status --short 2>&1
+        $commit = & git -C $sourceRoot log -1 --oneline 2>&1
+        $lines.Add(('Branch: ' + ($branch | Out-String).Trim()))
+        $lines.Add(('Last commit: ' + ($commit | Out-String).Trim()))
+        $lines.Add(('Working tree: ' + $(if ($status) { ($status | Out-String).Trim() } else { 'clean' })))
+    } else { $lines.Add('ProjectSource: not cloned') }
+    $report = Join-Path $downloadRoot ('Vertyshka_DIAGNOSTICS_' + (Get-Date -Format 'yyyyMMdd-HHmmss') + '.txt')
+    [IO.File]::WriteAllLines($report, $lines, [Text.UTF8Encoding]::new($false))
+    Add-Log "Отчёт диагностики сохранён: $report"
+    $message = 'Отчёт создан:' + [Environment]::NewLine + $report + [Environment]::NewLine + [Environment]::NewLine + 'Он содержит локальные пути и сведения о системе. Проверь его перед отправкой кому-либо.'
+    [Windows.Forms.MessageBox]::Show($message,'Диагностика проекта','OK','Information') | Out-Null
+    Start-Process notepad.exe -ArgumentList ('"{0}"' -f $report)
 }
 function Save-ProjectDownload {
     $raw = $urlBox.Text.Trim()
@@ -128,6 +184,8 @@ $downloadButton=New-Object Windows.Forms.Button; $downloadButton.Text='Скач�
 $actions.Controls.Add($downloadButton)
 $openDownloads=New-Object Windows.Forms.Button; $openDownloads.Text='Открыть ProjectDownloads'; $openDownloads.AutoSize=$true; $openDownloads.Height=34
 $actions.Controls.Add($openDownloads)
+$auditButton = New-Object System.Windows.Forms.Button; $auditButton.Text='Проверить проект / отчёт'; $auditButton.AutoSize=$true; $auditButton.Height=34
+$actions.Controls.Add($auditButton)
 $layout.Controls.Add($actions,0,3)
 $log=New-Object Windows.Forms.TextBox; $log.Multiline=$true; $log.ReadOnly=$true; $log.ScrollBars='Vertical'; $log.Dock='Fill'; $log.BackColor=[Drawing.Color]::FromArgb(12,16,22); $log.ForeColor=[Drawing.Color]::Gainsboro
 $layout.Controls.Add($log,0,4)
@@ -135,6 +193,7 @@ $sourceButton.Add_Click({ try { $sourceButton.Enabled=$false; Get-ProjectSource 
 $openSource.Add_Click({ if(Test-Path $sourceRoot){Start-Process explorer.exe -ArgumentList ('"{0}"' -f $sourceRoot)}else{[Windows.Forms.MessageBox]::Show('Сначала скачай исходники.','Проект')} })
 $downloadButton.Add_Click({ try { $downloadButton.Enabled=$false; Save-ProjectDownload } catch { Add-Log ('ОШИБКА: '+$_.Exception.Message); [Windows.Forms.MessageBox]::Show($_.Exception.Message,'Загрузка файла','OK','Error') } finally { $downloadButton.Enabled=$true } })
 $openDownloads.Add_Click({ New-Item -ItemType Directory -Force -Path $downloadRoot | Out-Null; Start-Process explorer.exe -ArgumentList ('"{0}"' -f $downloadRoot) })
+$auditButton.Add_Click({ try { $auditButton.Enabled=$false; Export-ProjectAudit } catch { Add-Log ('ОШИБКА: '+$_.Exception.Message); [Windows.Forms.MessageBox]::Show($_.Exception.Message,'Диагностика проекта','OK','Error') } finally { $auditButton.Enabled=$true } })
 Add-Log "Рабочая папка приложения: $root"
 Add-Log 'Исходники скачиваются отдельно в ProjectSource; веса и корпуса не перезаписываются.'
 [void]$form.ShowDialog()
