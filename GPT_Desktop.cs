@@ -86,6 +86,8 @@ namespace GPTDesktop
         private bool cleanupOnlineRawAfterTrain;
         private bool cleanupOnlineSftAfterTrain;
         private bool onlineSftAfterRaw;
+        private bool onlineCleanupRequested;
+        private ulong onlineTrainingStartStep;
         private int pendingOnlineSftSteps;
         private string pendingOnlineSftFile;
 
@@ -557,6 +559,7 @@ namespace GPTDesktop
 
                 onlineSftTarget = form.ProducedSft ? form.SftTargetPath : null;
                 onlineSftBackup = form.ProducedSft ? form.SftBackupPath : null;
+                onlineCleanupRequested = form.CleanupAfterTraining;
                 RefreshFiles();
 
                 bool startRaw = form.AutoStartRaw &&
@@ -589,7 +592,7 @@ namespace GPTDesktop
                 else
                 {
                     onlineSftAfterRaw = false;
-                    AppendConsole("Данные подготовлены. Запусти raw pretraining или SFT на вкладке «Обучение».", Green);
+                    AppendConsole("Данные подготовлены. Запусти raw pretraining или SFT на вкладке «Обучение». После успешного шага checkpoint временные данные будут очищены согласно настройке.", Green);
                 }
             }
         }
@@ -600,6 +603,7 @@ namespace GPTDesktop
             requestedSteps = steps;
             trainingProgress.Value = 0;
             trainingInfo.Text = "Онлайн-данные готовы. Запуск raw pretraining...";
+            onlineTrainingStartStep = GetCurrentCheckpointStep();
             if (SendEngineCommand("обучи " + steps.ToString()))
             {
                 trainingActive = true;
@@ -626,6 +630,7 @@ namespace GPTDesktop
             requestedSteps = steps;
             trainingProgress.Value = 0;
             trainingInfo.Text = "Запуск assistant-only SFT на загруженных диалогах...";
+            onlineTrainingStartStep = GetCurrentCheckpointStep();
             if (SendEngineCommand("sft " + file + " " + steps.ToString()))
             {
                 trainingActive = true;
@@ -638,6 +643,26 @@ namespace GPTDesktop
                 cleanupOnlineSftAfterTrain = false;
                 onlineSftAfterRaw = false;
             }
+        }
+
+        private ulong GetCurrentCheckpointStep()
+        {
+            string path = Path.Combine(baseDir, CheckpointName);
+            try
+            {
+                using (FileStream stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                using (StreamReader reader = new StreamReader(stream, Encoding.ASCII))
+                {
+                    string header = reader.ReadLine();
+                    if (String.IsNullOrEmpty(header)) return 0;
+                    string[] parts = header.Split((char[])null, StringSplitOptions.RemoveEmptyEntries);
+                    ulong step;
+                    if (parts.Length < 4 || !UInt64.TryParse(parts[2], NumberStyles.Integer, CultureInfo.InvariantCulture, out step))
+                        return 0;
+                    return step;
+                }
+            }
+            catch { return 0; }
         }
 
         private void RestoreOnlineFile(string target, string backup)
@@ -1149,7 +1174,10 @@ namespace GPTDesktop
             trainingActive = false;
             trainingProgress.Value = 0;
             trainingInfo.Text = "Подготовка корпуса и запуск обучения...";
+            cleanupOnlineRawAfterTrain = onlineCleanupRequested && onlineCorpusTargets.Count > 0;
+            onlineTrainingStartStep = GetCurrentCheckpointStep();
             if (SendEngineCommand("обучи " + steps.ToString())) trainingActive = true;
+            else cleanupOnlineRawAfterTrain = false;
             else SetTrainingInfo("Команда не отправлена. Проверь запуск движка.", Red);
         }
 
@@ -1180,7 +1208,12 @@ namespace GPTDesktop
             trainingActive = false;
             trainingProgress.Value = 0;
             trainingInfo.Text = "Подготовка SFT...";
+            bool onlineDataset = !String.IsNullOrEmpty(onlineSftTarget) &&
+                String.Equals(Path.GetFullPath(Path.Combine(baseDir, file)), Path.GetFullPath(onlineSftTarget), StringComparison.OrdinalIgnoreCase);
+            cleanupOnlineSftAfterTrain = onlineCleanupRequested && onlineDataset;
+            onlineTrainingStartStep = GetCurrentCheckpointStep();
             if (SendEngineCommand("sft " + file + " " + steps.ToString())) trainingActive = true;
+            else cleanupOnlineSftAfterTrain = false;
             else SetTrainingInfo("Команда не отправлена. Проверь запуск движка.", Red);
         }
 
@@ -1439,8 +1472,18 @@ namespace GPTDesktop
             {
                 trainingActive = false;
                 SetProgress(1000); // clamp to ProgressBar.Minimum..Maximum (default maximum is 100)
-                SetTrainingInfo("Сессия обучения завершена. Checkpoint сохранён движком.", Green);
-                if (cleanupOnlineRawAfterTrain) CleanupOnlineCorpora();
+                ulong completedStep = GetCurrentCheckpointStep();
+                bool checkpointAdvanced = completedStep > onlineTrainingStartStep;
+                SetTrainingInfo(checkpointAdvanced
+                    ? "Сессия обучения завершена. Новый checkpoint сохранён."
+                    : "Сессия завершена без подтверждённого нового checkpoint. Данные не удалены.", checkpointAdvanced ? Green : Red);
+
+                if (cleanupOnlineRawAfterTrain)
+                {
+                    cleanupOnlineRawAfterTrain = false;
+                    if (checkpointAdvanced) CleanupOnlineCorpora();
+                    else AppendConsole("Очистка отменена: шаг checkpoint не увеличился. Онлайн-корпуса и резервные копии оставлены.", Red);
+                }
 
                 if (onlineSftAfterRaw)
                 {
@@ -1449,12 +1492,22 @@ namespace GPTDesktop
                     int nextSteps = pendingOnlineSftSteps;
                     pendingOnlineSftFile = null;
                     pendingOnlineSftSteps = 0;
-                    AppendConsole("Raw pretraining завершён. Перехожу к онлайн SFT.", Green);
-                    StartOnlineSftTraining(nextFile, nextSteps);
-                    return;
+                    if (checkpointAdvanced)
+                    {
+                        AppendConsole("Raw pretraining завершён и checkpoint обновлён. Перехожу к онлайн SFT.", Green);
+                        StartOnlineSftTraining(nextFile, nextSteps);
+                        return;
+                    }
+                    cleanupOnlineSftAfterTrain = false;
+                    AppendConsole("SFT не запускается: raw pretraining не подтвердил новый checkpoint. Данные оставлены.", Red);
                 }
 
-                if (cleanupOnlineSftAfterTrain) CleanupOnlineSft();
+                if (cleanupOnlineSftAfterTrain)
+                {
+                    cleanupOnlineSftAfterTrain = false;
+                    if (checkpointAdvanced) CleanupOnlineSft();
+                    else AppendConsole("Очистка SFT отменена: checkpoint не обновился. JSONL оставлен.", Red);
+                }
                 RefreshFiles();
             }
         }
