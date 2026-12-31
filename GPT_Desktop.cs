@@ -1642,24 +1642,31 @@ namespace GPTDesktop
             catch { return 0; }
         }
 
+        private string GetEmbeddedBuildCommit()
+        {
+            try
+            {
+                using (Stream resource = Assembly.GetExecutingAssembly().GetManifestResourceStream("VertyshkaBuildInfo"))
+                {
+                    if (resource == null) return "";
+                    using (StreamReader reader = new StreamReader(resource, Encoding.ASCII))
+                    {
+                        string info = reader.ReadToEnd();
+                        Match match = Regex.Match(info, @"(?m)^sha=([0-9a-f]{40})\s*$", RegexOptions.IgnoreCase);
+                        return match.Success ? match.Groups[1].Value : "";
+                    }
+                }
+            }
+            catch { return ""; }
+        }
+
         private void CheckForApplicationUpdateAsync(bool showNoUpdate)
         {
             if (updateCheckRunning || closing || IsDisposed) return;
 
             int installedBuild = GetEmbeddedBuildNumber();
-            if (installedBuild <= 0)
-            {
-                if (showNoUpdate)
-                {
-                    MessageBox.Show(
-                        "Эта сборка не содержит номера релизной версии. Установи релизный Vertyshka_AI_Setup.exe, чтобы проверять обновления прямо из приложения.",
-                        "Проверка обновлений",
-                        MessageBoxButtons.OK,
-                        MessageBoxIcon.Information
-                    );
-                }
-                return;
-            }
+            string installedCommit = GetEmbeddedBuildCommit();
+            string installedVersion = installedBuild > 0 ? "build " + installedBuild.ToString() : "локальная сборка";
 
             updateCheckRunning = true;
             UseWaitCursor = true;
@@ -1687,6 +1694,10 @@ namespace GPTDesktop
                     int availableBuild;
                     if (!tag.Success || !Int32.TryParse(tag.Groups[1].Value, out availableBuild))
                         throw new InvalidDataException("GitHub не вернул корректный номер стабильной Windows-сборки.");
+                    Match releaseCommit = Regex.Match(json, "\"target_commitish\"\\s*:\\s*\"([0-9a-f]{40})\"");
+                    bool sameCommit = releaseCommit.Success && installedCommit.Length == 40 &&
+                        String.Equals(installedCommit, releaseCommit.Groups[1].Value, StringComparison.OrdinalIgnoreCase);
+                    bool updateAvailable = installedBuild > 0 ? availableBuild > installedBuild : !sameCommit;
 
                     BeginInvoke((MethodInvoker)delegate
                     {
@@ -1694,12 +1705,12 @@ namespace GPTDesktop
                         UseWaitCursor = false;
                         if (closing || IsDisposed) return;
 
-                        if (availableBuild <= installedBuild)
+                        if (!updateAvailable)
                         {
                             if (showNoUpdate)
                             {
                                 MessageBox.Show(
-                                    "Обновлений нет. У тебя установлена последняя версия (build " + installedBuild.ToString() + ").",
+                                    "Обновлений нет. У тебя установлена последняя версия (" + installedVersion + ").",
                                     "Vertyshka_AI обновлена",
                                     MessageBoxButtons.OK,
                                     MessageBoxIcon.Information
