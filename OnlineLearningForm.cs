@@ -143,7 +143,7 @@ namespace GPTDesktop
             githubSources.Items.Add(new SourceItem("BurntSushi/ripgrep", "rust", "MIT OR UNLICENSE"), true);
             githubSources.Items.Add(new SourceItem("clap-rs/clap", "rust", "MIT OR Apache-2.0"), true);
             githubSources.Items.Add(new SourceItem("TheAlgorithms/Rust", "rust", "MIT"), true);
-            githubSources.Items.Add(new SourceItem("d0rj/RusLit", "rus", "Проверить лицензию отдельных текстов"), true);
+            githubSources.Items.Add(new SourceItem("d0rj/RusLit", "rus", "Проверить лицензию отдельных текстов"), false);
             sourceCard.Controls.Add(githubSources);
             layout.Controls.Add(sourceCard, 0, 1);
 
@@ -331,6 +331,8 @@ namespace GPTDesktop
             {
                 Directory.CreateDirectory(tempRoot);
                 int rawMb = Decimal.ToInt32(maxDataMb.Value);
+                long downloadBudgetRemaining = (long)rawMb * MiB * 2L;
+                LogSafe("Общий лимит сетевой загрузки на этот запуск: " + (downloadBudgetRemaining / MiB).ToString("N0") + " МиБ.");
                 bool hasRusSource = false;
                 bool hasRustSource = false;
                 foreach (object item in githubSources.CheckedItems)
@@ -354,7 +356,7 @@ namespace GPTDesktop
                     try
                     {
                         ProcessGithubSource(source, tempRoot, manifestPath,
-                            source.Kind == "rus" ? rus : rust, 200L * MiB);
+                            source.Kind == "rus" ? rus : rust, 200L * MiB, ref downloadBudgetRemaining);
                     }
                     catch (Exception ex)
                     {
@@ -446,7 +448,7 @@ namespace GPTDesktop
             build.Writer = null;
         }
 
-        private void ProcessGithubSource(SourceItem source, string tempRoot, string manifestPath, CorpusBuild output, long maxArchiveBytes)
+        private void ProcessGithubSource(SourceItem source, string tempRoot, string manifestPath, CorpusBuild output, long maxArchiveBytes, ref long downloadBudgetRemaining)
         {
             string api = "https://api.github.com/repos/" + source.Repo;
             IDictionary<string, object> metadata = GetJson(api);
@@ -468,8 +470,12 @@ namespace GPTDesktop
 
             string zipPath = Path.Combine(tempRoot, SafeName(source.Repo) + ".zip");
             string url = "https://codeload.github.com/" + source.Repo + "/zip/refs/heads/" + Uri.EscapeDataString(branch);
-            LogSafe("Скачиваю " + source.Repo + " (" + branch + ")...");
-            DownloadLimited(url, zipPath, maxArchiveBytes);
+            if (downloadBudgetRemaining <= 0) throw new InvalidDataException("Исчерпан общий лимит загрузки на этот запуск.");
+            long currentArchiveLimit = Math.Min(maxArchiveBytes, downloadBudgetRemaining);
+            LogSafe("Скачиваю " + source.Repo + " (" + branch + "); остаток лимита: " +
+                (downloadBudgetRemaining / MiB).ToString("N0") + " МиБ...");
+            long downloadedBytes = DownloadLimited(url, zipPath, currentArchiveLimit);
+            downloadBudgetRemaining -= downloadedBytes;
 
             int before = output.Files;
             using (FileStream zipFile = File.OpenRead(zipPath))
@@ -827,7 +833,7 @@ namespace GPTDesktop
             }
         }
 
-        private void DownloadLimited(string url, string target, long maxBytes)
+        private long DownloadLimited(string url, string target, long maxBytes)
         {
             HttpWebRequest request = (HttpWebRequest)WebRequest.Create(url);
             request.Method = "GET";
@@ -849,6 +855,7 @@ namespace GPTDesktop
                     output.Write(buffer, 0, n);
                 }
                 output.Flush();
+                return total;
             }
         }
 
