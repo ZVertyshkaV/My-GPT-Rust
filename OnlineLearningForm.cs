@@ -40,11 +40,11 @@ namespace GPTDesktop
         private bool includeHfSft;
         private int selectedRawLimitMb;
         private int selectedSftRowsLimit;
-        private bool completed;
-        private bool success;
-        private bool producedRussian;
-        private bool producedRust;
-        private bool producedSft;
+        private volatile bool completed;
+        private volatile bool success;
+        private volatile bool producedRussian;
+        private volatile bool producedRust;
+        private volatile bool producedSft;
         private string sftBackup;
         private readonly Dictionary<string, string> corpusBackups = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         private readonly List<string> corpusTargets = new List<string>();
@@ -475,7 +475,8 @@ namespace GPTDesktop
             }
             catch { }
 
-            if (!String.IsNullOrEmpty(sha) && ManifestContains(manifestPath, "github", source.Repo, sha))
+            string manifestSourceId = source.Repo + "|limit=" + output.MaxBytes.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            if (!String.IsNullOrEmpty(sha) && ManifestContains(manifestPath, "github", manifestSourceId, sha))
             {
                 LogSafe("Пропуск " + source.Repo + ": эта версия уже обработана (" + sha.Substring(0, Math.Min(8, sha.Length)) + ").");
                 return;
@@ -524,7 +525,7 @@ namespace GPTDesktop
             LogSafe(source.Repo + ": добавлено файлов — " + added.ToString("N0") + ", всего в корпусе — " +
                 output.Bytes.ToString("N0") + " байт.");
             if (!String.IsNullOrEmpty(sha) && added > 0)
-                AppendManifest(manifestPath, "github", source.Repo, sha, source.License);
+                AppendManifest(manifestPath, "github", manifestSourceId, sha, source.License);
         }
 
         private bool IsSkippedRustPath(string path)
@@ -595,7 +596,8 @@ namespace GPTDesktop
                 revision = GetString(info, "sha");
             }
             catch { }
-            if (!String.IsNullOrEmpty(revision) && ManifestContains(manifestPath, "hf", HfDataset, revision))
+            string manifestDatasetId = HfDataset + "|rows=" + maxRows.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            if (!String.IsNullOrEmpty(revision) && ManifestContains(manifestPath, "hf", manifestDatasetId, revision))
             {
                 LogSafe("Пропуск Hugging Face: эта ревизия SFT уже загружалась (" + revision.Substring(0, Math.Min(8, revision.Length)) + ").");
                 return;
@@ -677,7 +679,7 @@ namespace GPTDesktop
                 throw new InvalidDataException("Не получено ни одного пригодного русскоязычного диалога. Проверь доступность Dataset Viewer.");
             }
             if (!String.IsNullOrEmpty(revision))
-                AppendManifest(manifestPath, "hf", HfDataset, revision, "dataset card / MIT; проверьте upstream-состав");
+                AppendManifest(manifestPath, "hf", manifestDatasetId, revision, "dataset card / MIT; проверьте upstream-состав");
             LogSafe("SFT: сформировано " + accepted.ToString("N0") + " диалогов.");
         }
 
