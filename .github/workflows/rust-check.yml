@@ -15,10 +15,14 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
       - name: Compile application (CPU path)
         run: rustc -O --edition 2021 gpt_v3_cuda.rs -o gpt
-      - name: Compile Linux CUDA backend (dynamic loader; no GPU required)
-        run: rustc -O --edition 2021 --cfg cuda --cfg full gpt_v3_cuda.rs -o gpt_cuda
-      - name: Compile CUDA unit-test binary (GPU execution is runtime-only)
-        run: rustc -O --edition 2021 --test --cfg cuda --cfg full gpt_v3_cuda.rs -o gpt_cuda_tests
+      - name: Compile Linux CUDA backend FULL 50M (dynamic loader; no GPU required)
+        run: rustc -O --edition 2021 --cfg cuda --cfg full gpt_v3_cuda.rs -o gpt_cuda_50m
+      - name: Compile Linux CUDA backend FULL 100M
+        run: rustc -O --edition 2021 --cfg cuda --cfg full --cfg model_100m gpt_v3_cuda.rs -o gpt_cuda_100m
+      - name: Compile CUDA unit-test binary FULL 50M (GPU execution is runtime-only)
+        run: rustc -O --edition 2021 --test --cfg cuda --cfg full gpt_v3_cuda.rs -o gpt_cuda_tests_50m
+      - name: Compile CUDA unit-test binary FULL 100M
+        run: rustc -O --edition 2021 --test --cfg cuda --cfg full --cfg model_100m gpt_v3_cuda.rs -o gpt_cuda_tests_100m
       - name: Validate Colab notebook JSON and Python syntax
         run: |
           python - <<'PY'
@@ -40,10 +44,14 @@ jobs:
         run: |
           docker run --rm -v "$PWD:/src" -w /src nvidia/cuda:12.4.1-devel-ubuntu22.04 \
             bash -lc 'nvcc -O3 -std=c++14 -Xcompiler -fPIC -shared cuda_kernels.cu -o /tmp/libvert_cuda_kernels.so && nm -D --defined-only /tmp/libvert_cuda_kernels.so | grep -E "vk_(causal_softmax|attention_softmax_backward|rmsnorm|rmsnorm_back|rope|cross_entropy|swiglu_forward|swiglu_backward|local_attention_forward|local_attention_backward)$"'
-      - name: Run unit tests
+      - name: Run unit tests for POCKET, FULL 50M and FULL 100M
         run: |
-          rustc -O --edition 2021 --test gpt_v3_cuda.rs -o gpt_tests
-          ./gpt_tests
+          rustc -O --edition 2021 --test gpt_v3_cuda.rs -o gpt_tests_pocket
+          ./gpt_tests_pocket
+          rustc -O --edition 2021 --cfg full --test gpt_v3_cuda.rs -o gpt_tests_50m
+          ./gpt_tests_50m
+          rustc -O --edition 2021 --cfg full --cfg model_100m --test gpt_v3_cuda.rs -o gpt_tests_100m
+          ./gpt_tests_100m
 
   python-training:
     runs-on: ubuntu-latest
