@@ -1182,8 +1182,11 @@ namespace GPTDesktop
             cleanupOnlineRawAfterTrain = onlineCleanupRequested && onlineCorpusTargets.Count > 0;
             onlineTrainingStartStep = GetCurrentCheckpointStep();
             if (SendEngineCommand("обучи " + steps.ToString())) trainingActive = true;
-            else cleanupOnlineRawAfterTrain = false;
-            else SetTrainingInfo("Команда не отправлена. Проверь запуск движка.", Red);
+            else
+            {
+                cleanupOnlineRawAfterTrain = false;
+                SetTrainingInfo("Команда не отправлена. Проверь запуск движка.", Red);
+            }
         }
 
         private void StartResumeTraining()
@@ -1197,8 +1200,11 @@ namespace GPTDesktop
             cleanupOnlineRawAfterTrain = onlineCleanupRequested && onlineCorpusTargets.Count > 0;
             onlineTrainingStartStep = GetCurrentCheckpointStep();
             if (SendEngineCommand("/переучи " + steps.ToString())) trainingActive = true;
-            else cleanupOnlineRawAfterTrain = false;
-            else SetTrainingInfo("Команда не отправлена. Проверь запуск движка.", Red);
+            else
+            {
+                cleanupOnlineRawAfterTrain = false;
+                SetTrainingInfo("Команда не отправлена. Проверь запуск движка.", Red);
+            }
         }
 
         private void StartSftTraining()
@@ -1221,8 +1227,11 @@ namespace GPTDesktop
             cleanupOnlineSftAfterTrain = onlineCleanupRequested && onlineDataset;
             onlineTrainingStartStep = GetCurrentCheckpointStep();
             if (SendEngineCommand("sft " + file + " " + steps.ToString())) trainingActive = true;
-            else cleanupOnlineSftAfterTrain = false;
-            else SetTrainingInfo("Команда не отправлена. Проверь запуск движка.", Red);
+            else
+            {
+                cleanupOnlineSftAfterTrain = false;
+                SetTrainingInfo("Команда не отправлена. Проверь запуск движка.", Red);
+            }
         }
 
         private void StopTraining()
