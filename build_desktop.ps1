@@ -72,7 +72,6 @@ Write-Host ''
 Write-Host 'ГОТОВО!' -ForegroundColor Green
 Write-Host "Приложение: $guiExe" -ForegroundColor Green
 Write-Host "Rust/CUDA-движок и native CUDA kernels встроены внутрь Vertyshka_AI.exe." -ForegroundColor Green
-Write-Host "Native CUDA kernels embedded in Vertyshka_AI.exe." -ForegroundColor Green
 if (-not $NoLaunch) {
     Write-Host 'Запускаю Vertyshka_AI.exe...' -ForegroundColor Green
     if ($Model100M) {
