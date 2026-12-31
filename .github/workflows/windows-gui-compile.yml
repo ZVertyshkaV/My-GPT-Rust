@@ -1,0 +1,35 @@
+name: Windows GUI compile check
+
+on:
+  push:
+    branches:
+      - feature/online-learning-exe
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  compile-gui:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Compile WinForms sources
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $candidates = @(
+            (Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'),
+            (Join-Path $env:WINDIR 'Microsoft.NET\Framework\v4.0.30319\csc.exe')
+          )
+          $csc = $candidates | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+          if (-not $csc) { throw 'C# compiler for .NET Framework was not found on windows-latest.' }
+          $output = Join-Path $env:RUNNER_TEMP 'Vertyshka_AI_GUI_compile_check.exe'
+          & $csc /nologo /target:winexe /platform:x64 /codepage:65001 "/out:$output" /reference:System.dll /reference:System.Core.dll /reference:System.Drawing.dll /reference:System.Windows.Forms.dll /reference:System.IO.Compression.dll /reference:System.Web.Extensions.dll .\GPT_Desktop.cs .\OnlineLearningForm.cs
+          if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $output)) { throw "WinForms compile check failed (exit code $LASTEXITCODE)." }
+          Write-Host "WinForms compile check passed: $output"
