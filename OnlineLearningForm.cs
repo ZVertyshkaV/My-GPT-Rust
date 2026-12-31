@@ -35,6 +35,7 @@ namespace GPTDesktop
         private readonly Button stopButton;
         private Thread worker;
         private volatile bool stopRequested;
+        private long hfJsonBudgetRemaining;
         private bool completed;
         private bool success;
         private bool producedRussian;
@@ -255,6 +256,10 @@ namespace GPTDesktop
                     e.Cancel = true;
                     AddLog("Закрытие отложено до безопасной остановки текущей операции.");
                 }
+                else if (completed)
+                {
+                    DialogResult = success ? DialogResult.OK : DialogResult.Cancel;
+                }
             };
             AddLog("Источники ограничены заранее заданным списком. Перед использованием проверь лицензии файлов.");
             AddLog("Временные ZIP удаляются после обработки; checkpoint и словари приложения не изменяются.");
@@ -331,6 +336,7 @@ namespace GPTDesktop
             {
                 Directory.CreateDirectory(tempRoot);
                 int rawMb = Decimal.ToInt32(maxDataMb.Value);
+                hfJsonBudgetRemaining = 200L * MiB;
                 long downloadBudgetRemaining = (long)rawMb * MiB * 2L;
                 LogSafe("Общий лимит сетевой загрузки на этот запуск: " + (downloadBudgetRemaining / MiB).ToString("N0") + " МиБ.");
                 bool hasRusSource = false;
@@ -620,6 +626,8 @@ namespace GPTDesktop
 
             int offset = 0;
             int accepted = 0;
+            long outputBytes = 0;
+            const long maxSftBytes = 450L * MiB;
             using (StreamWriter writer = new StreamWriter(new FileStream(outputPath, FileMode.CreateNew, FileAccess.Write, FileShare.Read), new UTF8Encoding(false)))
             {
                 while (offset < maxRows && !stopRequested)
@@ -639,13 +647,21 @@ namespace GPTDesktop
                         if (row == null) continue;
                         string json = ConvertConversation(row.ContainsKey("conversation") ? row["conversation"] : null);
                         if (json == null) continue;
+                        long lineBytes = Encoding.UTF8.GetByteCount(json) + 1L;
+                        if (lineBytes > 256L * 1024L) continue;
+                        if (outputBytes + lineBytes > maxSftBytes)
+                        {
+                            LogSafe("Достигнут лимит SFT 450 МиБ; дальнейшие строки не загружаются.");
+                            break;
+                        }
                         writer.WriteLine(json);
+                        outputBytes += lineBytes;
                         accepted++;
                     }
                     offset += rows.Count;
                     LogSafe("Hugging Face: просмотрено " + offset.ToString("N0") + " / " + maxRows.ToString("N0") +
-                        ", принято диалогов: " + accepted.ToString("N0") + ".");
-                    if (rows.Count < length) break;
+                        ", принято диалогов: " + accepted.ToString("N0") + ", SFT: " + (outputBytes / MiB).ToString("N0") + " МиБ.");
+                    if (outputBytes >= maxSftBytes || rows.Count < length) break;
                 }
                 writer.Flush();
             }
@@ -827,6 +843,9 @@ namespace GPTDesktop
                 {
                     total += n;
                     if (total > maxBytes) throw new InvalidDataException("Ответ источника превысил ограничение по размеру.");
+                    if (total > 200L * MiB || total > hfJsonBudgetRemaining)
+                        throw new InvalidDataException("Исчерпан лимит JSON-загрузки Hugging Face/API (200 МиБ на запуск).");
+                    hfJsonBudgetRemaining -= n;
                     memory.Write(buffer, 0, n);
                 }
                 return Encoding.UTF8.GetString(memory.ToArray());
