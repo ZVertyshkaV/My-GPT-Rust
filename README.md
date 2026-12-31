@@ -2,7 +2,7 @@
 
 Экспериментальная локальная языковая модель и Rust/CUDA-движок для обучения и генерации текста. Проект ориентирован на русский язык и Rust, поддерживает MorphBPE v5, raw next-token pretraining, диалоговое SFT с assistant-only loss mask, KV-cache при генерации, локальный OpenAI-compatible HTTP API и Windows GUI.
 
-**Основная ветка разработки: `linux`.** Инструкции ниже относятся к этой ветке. Основной сценарий обучения — Google Colab с NVIDIA GPU; Windows-сборка предназначена для локального запуска и экспериментов.
+**Основная ветка проекта: `main`.** В ней основной профиль — FULL 100M. Colab с NVIDIA T4 — рекомендуемый сценарий обучения; Windows поддерживает FULL 100M и два совместимых режима 50M.
 
 > Vertyshka_AI — исследовательский проект, а не готовая коммерческая LLM. Само количество параметров не гарантирует качество ответов. Оно зависит от обучающих данных, продолжительности pretraining, качества SFT и оценки на независимых задачах.
 
@@ -46,7 +46,7 @@
 |---|---:|---|---|---|
 | POCKET 50M | 49 163 136 | D=768, F=1856, 6 слоёв | `brain_v6.bin` | Компактная совместимая конфигурация |
 | FULL 50M | 50 342 784 | D=768, F=1856, 6 слоёв | `brain_v6_full.bin` | Предыдущая FULL-модель |
-| FULL 100M | 99 605 184 | D=768, F=2048, 13 слоёв | `brain_v7_100m.bin` | Основной экспериментальный профиль Colab |
+| FULL 100M | 99 605 184 | D=768, F=2048, 13 слоёв | `brain_v7_100m.bin` | Основной профиль проекта и Colab |
 
 Общие характеристики:
 
@@ -67,9 +67,9 @@
 
 - **Colab notebook:** по умолчанию выбирает FULL 100M.
 - **Colab FULL 50M:** перед выполнением основной ячейки установить `VERTYSHKA_MODEL_SIZE=50m`.
-- **Windows POCKET:** стандартная сборка без дополнительных флагов.
+- **Windows FULL 100M:** стандартная сборка без дополнительных флагов.
 - **Windows FULL 50M:** выбрать `-Full`.
-- **Windows FULL 100M:** выбрать `-Model100M`.
+- **Windows POCKET 50M:** выбрать `-Pocket`.
 
 100M собирается только вместе с FULL (`--cfg full --cfg model_100m`). Это самостоятельная архитектура, а не просто другое название старой модели.
 
@@ -110,9 +110,9 @@ CUDA/cuBLAS ускоряют крупные матричные операции 
 
 Основной ноутбук:
 
-[Открыть Vertyshka_AI_Colab.ipynb в Google Colab](https://colab.research.google.com/github/ZVertyshkaV/My-GPT-Rust/blob/linux/Vertyshka_AI_Colab.ipynb)
+[Открыть Vertyshka_AI_Colab.ipynb в Google Colab](https://colab.research.google.com/github/ZVertyshkaV/My-GPT-Rust/blob/main/Vertyshka_AI_Colab.ipynb)
 
-[Посмотреть ноутбук в ветке linux на GitHub](https://github.com/ZVertyshkaV/My-GPT-Rust/blob/linux/Vertyshka_AI_Colab.ipynb)
+[Посмотреть ноутбук в ветке linux на GitHub](https://github.com/ZVertyshkaV/My-GPT-Rust/blob/main/Vertyshka_AI_Colab.ipynb)
 
 ### Быстрый запуск
 
@@ -138,7 +138,7 @@ os.environ["VERTYSHKA_MODEL_SIZE"] = "50m"
 
 ### Что делает notebook
 
-- Получает актуальные исходники из ветки `linux`.
+- Получает актуальные исходники из ветки `main`.
 - Подключает Google Drive и проверяет возможность записи.
 - Проверяет NVIDIA GPU, CUDA runtime и cuBLAS; при отсутствии CUDA не должен молча превращать запуск в CPU-обучение.
 - Проверяет `rus_corpus.txt` и `rust_corpus.txt`: UTF-8, непустое содержимое, допустимый размер и отсутствие неподдерживаемых данных.
@@ -183,15 +183,15 @@ Windows-сборка предназначена для Windows 10/11 x64 и Powe
 
 ```powershell
 Set-Location "$env:USERPROFILE\Downloads"
-git clone --branch linux https://github.com/ZVertyshkaV/My-GPT-Rust.git Vertyshka_AI
+git clone --branch main https://github.com/ZVertyshkaV/My-GPT-Rust.git Vertyshka_AI
 Set-Location .\Vertyshka_AI
 ```
 
 Если репозиторий уже клонирован, перейди в его папку и обнови ветку:
 
 ```powershell
-git switch linux
-git pull origin linux
+git switch main
+git pull --ff-only origin main
 ```
 
 Перед обновлением локальных изменений сначала сохрани свои незакоммиченные правки.
@@ -201,8 +201,11 @@ git pull origin linux
 Из корня репозитория:
 
 ```powershell
+# FULL 100M (профиль по умолчанию)
+.\Start_Vertyshka_AI.ps1 -Model100M -Rebuild
+
 # POCKET 50M
-.\Start_Vertyshka_AI.ps1 -Rebuild
+.\Start_Vertyshka_AI.ps1 -Pocket -Rebuild
 
 # FULL 50M
 .\Start_Vertyshka_AI.ps1 -Full -Rebuild
@@ -217,13 +220,14 @@ git pull origin linux
 .\Start_Vertyshka_AI.ps1
 ```
 
-Скрипт учитывает режим последней сборки по `vertyshka-build-mode.txt`. Чтобы явно сменить режим, передай `-Full` или `-Model100M`.
+Скрипт учитывает режим упакованного артефакта по `vertyshka-build-mode.txt`. В чистом исходном checkout без такого файла профиль по умолчанию — 100M. Для смены режима передай `-Pocket`, `-Full` или `-Model100M`.
 
 Можно отдельно собрать GUI без автоматического запуска:
 
 ```powershell
 .\build_desktop.ps1 -NoLaunch
 .\build_desktop.ps1 -Full -NoLaunch
+.\build_desktop.ps1 -Pocket -NoLaunch
 .\build_desktop.ps1 -Model100M -NoLaunch
 ```
 
@@ -509,8 +513,8 @@ Manifest использует политику `deny_until_verified`: непод
 ## Ссылки проекта
 
 - [GitHub repository](https://github.com/ZVertyshkaV/My-GPT-Rust)
-- [Ветка linux](https://github.com/ZVertyshkaV/My-GPT-Rust/tree/linux)
-- [Colab notebook](https://colab.research.google.com/github/ZVertyshkaV/My-GPT-Rust/blob/linux/Vertyshka_AI_Colab.ipynb)
+- [Основная ветка main](https://github.com/ZVertyshkaV/My-GPT-Rust/tree/main)
+- [Colab notebook](https://colab.research.google.com/github/ZVertyshkaV/My-GPT-Rust/blob/main/Vertyshka_AI_Colab.ipynb)
 - [Руководство по датасетам](TRAINING_DATASETS.md)
 - [Manifest источников данных](datasets/corpus_sources_manifest.ru.json)
 - [Руководство по Colab](COLAB_RUST_SETUP.md)
