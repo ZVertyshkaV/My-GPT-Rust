@@ -5,7 +5,7 @@ param(
     [switch]$Rebuild
 )
 
-if (($Full -and $Model100M) -or ($Pocket -and ($Full -or $Model100M))) {
+if ($Pocket -and ($Full -or $Model100M)) {
     throw 'Выбери только один профиль: -Pocket, -Full (50M) или -Model100M.'
 }
 
@@ -118,5 +118,5 @@ if ($requestedMode -eq '100M') {
 } elseif ($requestedMode -eq 'FULL') {
     Start-Process -FilePath $exe -WorkingDirectory $PSScriptRoot -ArgumentList '-full'
 } else {
-    Start-Process -FilePath $exe -WorkingDirectory $PSScriptRoot
+    Start-Process -FilePath $exe -WorkingDirectory $PSScriptRoot -ArgumentList '-pocket'
 }
