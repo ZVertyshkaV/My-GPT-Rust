@@ -15,7 +15,6 @@ Set-Location -LiteralPath $PSScriptRoot
 $exe = Join-Path $PSScriptRoot 'Vertyshka_AI.exe'
 $build = Join-Path $PSScriptRoot 'build_desktop.ps1'
 $modeFile = Join-Path $PSScriptRoot 'vertyshka-build-mode.txt'
-$kernelDll = Join-Path $PSScriptRoot 'vert_cuda_kernels.dll'
 
 # Добавляем CUDA Runtime/cuBLAS в PATH также при запуске готового пакета без пересборки.
 $cudaPairs = @(
@@ -98,8 +97,7 @@ if (Test-Path -LiteralPath $weightImporter) {
 }
 
 # Не запускаем GUI в одном режиме, когда Rust EXE был собран в другом.
-$mustBuild = $Rebuild -or -not (Test-Path -LiteralPath $exe) -or
-    -not (Test-Path -LiteralPath $kernelDll) -or $builtMode -ne $requestedMode
+$mustBuild = $Rebuild -or -not (Test-Path -LiteralPath $exe) -or $builtMode -ne $requestedMode
 if ($mustBuild) {
     if (-not (Test-Path -LiteralPath $build)) {
         throw "Не найден PowerShell-скрипт сборки: $build"
@@ -116,14 +114,7 @@ if ($mustBuild) {
     if (-not (Test-Path -LiteralPath $exe)) {
         throw 'Сборка не завершилась успешно. Проверь сообщения rustc и C# компилятора выше.'
     }
-    if (-not (Test-Path -LiteralPath $kernelDll)) {
-        throw 'Сборка не создала vert_cuda_kernels.dll. Запуск без native CUDA kernels запрещён.'
-    }
 }
-if (-not (Test-Path -LiteralPath $kernelDll)) {
-    throw 'Рядом с приложением отсутствует vert_cuda_kernels.dll. Пересобери пакет с CUDA Toolkit.'
-}
-
 Write-Host "Запускаю $exe [$requestedMode]" -ForegroundColor Green
 if ($requestedMode -eq '100M') {
     Start-Process -FilePath $exe -WorkingDirectory $PSScriptRoot -ArgumentList '-100m'
