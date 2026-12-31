@@ -4148,6 +4148,8 @@ fn full_gguf_tensor_manifest() -> Vec<(String, usize, Vec<usize>)> {
         let o = layout(l);
         let qkv_out = if is_unified(l) { D + KV } else { D + 2 * KV };
 
+        // Attention input RMSNorm, затем Q, K и V.
+        ts.push((format!("blk.{}.attn_norm.weight", l), o.norm1, vec![D]));
         // Q, K и V хранятся непрерывно; в последнем слое одна K=V матрица.
         ts.push((format!("blk.{}.attn_qkv.weight", l), o.wq, vec![D, qkv_out]));
         ts.push((format!("blk.{}.attn_q_norm.weight", l), o.qn, vec![HD]));
@@ -4892,6 +4894,7 @@ mod tests {
     #[test] fn workspace_path_guard() { assert!(t_workspace_path_guard()); }
     #[test] fn workspace_search_query_guard() { assert!(t_workspace_search_query_guard()); }
     #[test] fn checkpoint_source_name_guard() { assert!(t_checkpoint_source_name_guard()); }
+    #[test] fn full_gguf_tensor_manifest_covers_all_weights() { assert!(t_full_gguf_manifest()); }
     #[test] fn kv_cache_equivalence() { assert!(t_kv_cache_equivalence()); }
     #[test] fn attention() { assert!(t_attention()); }
     #[test] fn api_requires_loopback_host_and_rejects_origin() {
