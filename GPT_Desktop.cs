@@ -111,6 +111,7 @@ namespace GPTDesktop
                 uiTimer.Interval = 5000;
                 uiTimer.Tick += delegate { RefreshFiles(); UpdateEngineBadge(); };
                 uiTimer.Start();
+                CheckForApplicationUpdateAsync();
             };
             FormClosing += OnFormClosing;
         }
@@ -1287,22 +1288,97 @@ namespace GPTDesktop
             return target;
         }
 
+        private int GetEmbeddedBuildNumber()
+        {
+            try
+            {
+                using (Stream resource = Assembly.GetExecutingAssembly().GetManifestResourceStream("VertyshkaBuildInfo"))
+                {
+                    if (resource == null) return 0;
+                    using (StreamReader reader = new StreamReader(resource, Encoding.ASCII))
+                    {
+                        string info = reader.ReadToEnd();
+                        Match match = Regex.Match(info, @"(?m)^run=(\\d+)\\s*$");
+                        int value;
+                        return match.Success && Int32.TryParse(match.Groups[1].Value, out value) ? value : 0;
+                    }
+                }
+            }
+            catch { return 0; }
+        }
+
+        private void CheckForApplicationUpdateAsync()
+        {
+            int installedBuild = GetEmbeddedBuildNumber();
+            if (installedBuild <= 0) return; // Local developer builds do not nag about releases.
+
+            ThreadPool.QueueUserWorkItem(delegate(object state)
+            {
+                try
+                {
+                    var request = (System.Net.HttpWebRequest)System.Net.WebRequest.Create(
+                        "https://api.github.com/repos/ZVertyshkaV/My-GPT-Rust/releases/latest"
+                    );
+                    request.Method = "GET";
+                    request.UserAgent = "Vertyshka_AI-UpdateCheck";
+                    request.Accept = "application/vnd.github+json";
+                    request.Timeout = 8000;
+                    request.ReadWriteTimeout = 8000;
+                    string json;
+                    using (var response = (System.Net.HttpWebResponse)request.GetResponse())
+                    using (var reader = new StreamReader(response.GetResponseStream(), Encoding.UTF8))
+                    {
+                        json = reader.ReadToEnd();
+                    }
+
+                    Match tag = Regex.Match(json, "\"tag_name\"\\s*:\\s*\"windows-build-(\\d+)\"");
+                    int availableBuild;
+                    if (!tag.Success || !Int32.TryParse(tag.Groups[1].Value, out availableBuild) || availableBuild <= installedBuild)
+                        return;
+
+                    BeginInvoke((MethodInvoker)delegate
+                    {
+                        if (closing || IsDisposed) return;
+                        DialogResult answer = MessageBox.Show(
+                            "На GitHub опубликована новая сборка Vertyshka_AI (build " + availableBuild.ToString() + "). Установленная сборка: " + installedBuild.ToString() + ".\\n\\nОбновить приложение до FULL 100M сейчас? Checkpoint и пользовательские данные сохраняются.",
+                            "Доступно обновление Vertyshka_AI",
+                            MessageBoxButtons.YesNo,
+                            MessageBoxIcon.Information
+                        );
+                        if (answer == DialogResult.Yes) StartApplicationUpdate(false);
+                    });
+                }
+                catch
+                {
+                    // Offline use must not be interrupted by a failed update check.
+                }
+            });
+        }
+
         private void StartApplicationUpdate()
         {
-            DialogResult answer = MessageBox.Show(
-                "Приложение загрузит последнюю проверенную сборку FULL 100M с GitHub.\n\nCheckpoint, корпуса, SFT-датасет и память будут сохранены. Перед обновлением движок завершит работу и сохранит checkpoint. Продолжить?",
-                "Обновление Vertyshka_AI",
-                MessageBoxButtons.YesNo,
-                MessageBoxIcon.Question
-            );
-            if (answer != DialogResult.Yes) return;
+            StartApplicationUpdate(true);
+        }
+
+        private void StartApplicationUpdate(bool askBeforeInstall)
+        {
+            if (askBeforeInstall)
+            {
+                DialogResult answer = MessageBox.Show(
+                    "Приложение загрузит последнюю проверенную сборку FULL 100M с GitHub.\\n\\nCheckpoint, корпуса, SFT-датасет и память будут сохранены. Перед обновлением движок завершит работу и сохранит checkpoint. Продолжить?",
+                    "Обновление Vertyshka_AI",
+                    MessageBoxButtons.YesNo,
+                    MessageBoxIcon.Question
+                );
+                if (answer != DialogResult.Yes) return;
+            }
 
             try
             {
                 string updater = ResolveEmbeddedUpdater();
                 string powershell = Path.Combine(
                     Environment.GetFolderPath(Environment.SpecialFolder.System),
-                    @"WindowsPowerShell\v1.0\powershell.exe"
+                    @"WindowsPowerShell\\v1.0\\powershell.exe"
                 );
                 if (!File.Exists(powershell)) powershell = "powershell.exe";
                 var psi = new ProcessStartInfo();
