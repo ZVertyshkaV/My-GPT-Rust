@@ -676,9 +676,16 @@ namespace GPTDesktop
             try
             {
                 if (File.Exists(target)) File.Delete(target);
+                string targetName = Path.GetFileName(target);
+                if (String.Equals(targetName, "rus_corpus.txt", StringComparison.OrdinalIgnoreCase) ||
+                    String.Equals(targetName, "rust_corpus.txt", StringComparison.OrdinalIgnoreCase))
+                {
+                    string tokenCache = target + ".tok";
+                    if (File.Exists(tokenCache)) File.Delete(tokenCache);
+                }
                 if (!String.IsNullOrEmpty(backup) && File.Exists(backup))
                     File.Move(backup, target);
-                AppendConsole("Временные обучающие данные очищены: " + Path.GetFileName(target) +
+                AppendConsole("Временные обучающие данные и производный token cache очищены: " + Path.GetFileName(target) +
                     (String.IsNullOrEmpty(backup) ? "" : "; исходный файл восстановлен."), TextMuted);
             }
             catch (Exception ex)
