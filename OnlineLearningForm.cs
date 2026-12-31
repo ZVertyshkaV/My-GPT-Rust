@@ -360,6 +360,21 @@ namespace GPTDesktop
                 long perCorpusLimit = Math.Max(5L * MiB, (long)rawMb * MiB / Math.Max(1, selectedKinds));
                 if (perCorpusLimit > 450L * MiB) perCorpusLimit = 450L * MiB;
 
+                long expectedStagingBytes = perCorpusLimit * selectedKinds +
+                    (includeHfSft ? 450L * MiB : 0L) +
+                    (selectedSources.Length > 0 ? Math.Min(200L * MiB, totalNetworkBudgetRemaining) : 0L) +
+                    128L * MiB;
+                string volumeRoot = Path.GetPathRoot(root);
+                if (!String.IsNullOrEmpty(volumeRoot))
+                {
+                    DriveInfo volume = new DriveInfo(volumeRoot);
+                    if (volume.IsReady && volume.AvailableFreeSpace < expectedStagingBytes)
+                        throw new IOException("Недостаточно места на диске для безопасной загрузки и временных файлов. Нужно примерно " +
+                            (expectedStagingBytes / MiB).ToString("N0") + " МиБ, свободно " +
+                            (volume.AvailableFreeSpace / MiB).ToString("N0") + " МиБ.");
+                }
+                LogSafe("Проверка диска пройдена. Резерв свободного места: " + (expectedStagingBytes / MiB).ToString("N0") + " МиБ.");
+
                 rus = CreateCorpusBuild(Path.Combine(root, "rus_corpus.txt"), tempRoot, perCorpusLimit);
                 rust = CreateCorpusBuild(Path.Combine(root, "rust_corpus.txt"), tempRoot, perCorpusLimit);
                 foreach (SourceItem source in selectedSources)
@@ -463,6 +478,11 @@ namespace GPTDesktop
 
         private void ProcessGithubSource(SourceItem source, string tempRoot, string manifestPath, CorpusBuild output, long maxArchiveBytes)
         {
+            if (output != null && output.Bytes >= output.MaxBytes)
+            {
+                LogSafe("Пропуск " + source.Repo + ": лимит корпуса для этого типа данных уже исчерпан.");
+                return;
+            }
             string api = "https://api.github.com/repos/" + source.Repo;
             IDictionary<string, object> metadata = GetJson(api);
             string branch = GetString(metadata, "default_branch");
