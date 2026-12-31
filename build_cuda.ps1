@@ -1,8 +1,15 @@
 ﻿param(
     [switch]$Full,
-    [switch]$Model100M
+    [switch]$Model100M,
+    [switch]$Pocket
 )
 
+if (($Full -and $Model100M) -or ($Pocket -and ($Full -or $Model100M))) {
+    throw 'Выбери только один профиль: -Pocket, -Full (50M) или -Model100M.'
+}
+if (-not $Full -and -not $Model100M -and -not $Pocket) {
+    $Model100M = $true
+}
 if ($Model100M) { $Full = $true }
 
 $ErrorActionPreference = 'Stop'
