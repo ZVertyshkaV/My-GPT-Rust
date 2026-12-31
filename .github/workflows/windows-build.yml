@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   build-windows:
@@ -168,7 +168,7 @@ jobs:
               if (-not $csc) { throw 'C# compiler csc.exe was not found on windows-latest.' }
 
               $guiPath = Join-Path $package 'Vertyshka_AI.exe'
-              & $csc /nologo /target:winexe /platform:x64 /codepage:65001 "/out:$guiPath" "/resource:$enginePath,VertyshkaEngine" /reference:System.dll /reference:System.Core.dll /reference:System.Drawing.dll /reference:System.Windows.Forms.dll .\GPT_Desktop.cs
+              & $csc /nologo /target:winexe /platform:x64 /codepage:65001 "/out:$guiPath" "/resource:$enginePath,VertyshkaEngine" "/resource:$kernelDll,VertyshkaCudaKernels" /reference:System.dll /reference:System.Core.dll /reference:System.Drawing.dll /reference:System.Windows.Forms.dll .\GPT_Desktop.cs
               if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $guiPath)) {
                   throw "$mode Vertyshka_AI.exe build with embedded engine failed."
               }
@@ -176,13 +176,9 @@ jobs:
               # gpt_cuda.exe --cuda-self-test on their own GPU without rebuilding.
 
               $files = @(
-                  'GPT_Desktop.cs',
-                  'gpt_v3_cuda.rs',
-                  'cuda_kernels.cu',
-                  'build_cuda.ps1',
-                  'build_desktop.ps1',
                   'Start_Vertyshka_AI.ps1',
                   'Import_Vertyshka_Weights.ps1',
+                  'Update_Vertyshka_AI.ps1',
                   'vocab_v5.txt',
                   'tokens_v5.txt',
                   'sft.example.jsonl',
@@ -196,6 +192,20 @@ jobs:
               Set-Content -LiteralPath (Join-Path $package 'vertyshka-build-mode.txt') -Value $mode -Encoding Ascii
               Compress-Archive -Path (Join-Path $package '*') -DestinationPath (Join-Path $dist "Vertyshka_AI-Windows-x64-$mode.zip") -Force
           }
+
+      - name: Create default 100M download alias
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Copy-Item 'dist/Vertyshka_AI-Windows-x64-100M.zip' 'dist/Vertyshka_AI-Windows-x64.zip' -Force
+
+      - name: Upload default 100M package
+        uses: actions/upload-artifact@v4
+        with:
+          name: Vertyshka_AI-Windows-x64-DEFAULT-100M
+          path: dist/Vertyshka_AI-Windows-x64.zip
+          if-no-files-found: error
+          retention-days: 30
 
       - name: Upload POCKET package
         uses: actions/upload-artifact@v4
@@ -220,3 +230,21 @@ jobs:
           path: dist/Vertyshka_AI-Windows-x64-100M.zip
           if-no-files-found: error
           retention-days: 30
+
+
+      - name: Publish latest Windows release for in-app updates
+        if: github.ref == 'refs/heads/main'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: windows-build-${{ github.run_number }}
+          target_commitish: ${{ github.sha }}
+          name: Vertyshka_AI Windows ${{ github.run_number }}
+          body: |
+            Автоматическая стабильная Windows x64 сборка из main.
+            Основной профиль проекта — FULL 100M. Checkpoint и пользовательские корпуса в релиз не входят.
+          make_latest: true
+          files: |
+            dist/Vertyshka_AI-Windows-x64.zip
+            dist/Vertyshka_AI-Windows-x64-100M.zip
+            dist/Vertyshka_AI-Windows-x64-FULL.zip
+            dist/Vertyshka_AI-Windows-x64-POCKET.zip
