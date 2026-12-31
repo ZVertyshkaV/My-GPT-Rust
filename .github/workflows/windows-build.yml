@@ -185,8 +185,10 @@ jobs:
               if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $guiPath)) {
                   throw "$mode Vertyshka_AI.exe build with embedded engine failed."
               }
-              # Keep the standalone CLI engine beside the GUI so users can run
-              # gpt_cuda.exe --cuda-self-test on their own GPU without rebuilding.
+              # The Rust engine and CUDA kernels are already embedded in Vertyshka_AI.exe.
+              # Remove their build intermediates so the end-user ZIP contains no duplicate binaries.
+              Remove-Item -LiteralPath $enginePath -Force
+              Remove-Item -LiteralPath $kernelDll -Force
 
               $files = @(
                   'Start_Vertyshka_AI.ps1',
