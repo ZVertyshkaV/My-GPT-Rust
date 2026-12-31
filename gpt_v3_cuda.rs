@@ -4529,12 +4529,12 @@ fn t_sft_json_parser() -> bool {
 }
 
 fn t_checkpoint_source_name_guard() -> bool {
-    checkpoint_source_name("brain_v7_100m.pre_sft_0.bin").is_ok()
-        && checkpoint_source_name("brain.old").is_ok()
-        && checkpoint_source_name("../brain_v7_100m.bin").is_err()
-        && checkpoint_source_name("brain\\outside.bin").is_err()
-        && checkpoint_source_name("other.bin").is_err()
-        && checkpoint_source_name("brain bad.bin").is_err()
+    checkpoint_source_filename_is_safe("brain_v7_100m.pre_sft_0.bin")
+        && checkpoint_source_filename_is_safe("brain.old")
+        && !checkpoint_source_filename_is_safe("../brain_v7_100m.bin")
+        && !checkpoint_source_filename_is_safe("brain\\outside.bin")
+        && !checkpoint_source_filename_is_safe("other.bin")
+        && !checkpoint_source_filename_is_safe("brain bad.bin")
 }
 
 fn t_workspace_search_query_guard() -> bool {
@@ -5384,12 +5384,15 @@ fn backup_brain() -> bool {
     false
 }
 
+fn checkpoint_source_filename_is_safe(name: &str) -> bool {
+    !name.is_empty()
+        && name.starts_with("brain")
+        && name != "." && name != ".."
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-')
+}
+
 fn checkpoint_source_name(name: &str) -> Result<String, String> {
-    if name.is_empty()
-        || !name.starts_with("brain")
-        || name == "." || name == ".."
-        || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-')
-    {
+    if !checkpoint_source_filename_is_safe(name) {
         return Err("укажи имя checkpoint-файла brain* без пути".to_string());
     }
     let path = std::path::Path::new(name);
