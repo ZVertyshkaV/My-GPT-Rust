@@ -64,7 +64,7 @@ try {
     $newPackageRoot = $newExe.Directory.FullName
     $newModeFile = Join-Path $newPackageRoot 'vertyshka-build-mode.txt'
     if (-not (Test-Path -LiteralPath $newModeFile)) {
-        throw 'В пакете отсутствует верtyshka-build-mode.txt; обновление отменено.'
+        throw 'В пакете отсутствует vertyshka-build-mode.txt; обновление отменено.'
     }
     $newMode = (Get-Content -LiteralPath $newModeFile -Raw).Trim().ToUpperInvariant()
     if ($newMode -ne $Mode) {
