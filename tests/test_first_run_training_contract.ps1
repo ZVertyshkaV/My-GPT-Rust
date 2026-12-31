@@ -23,6 +23,7 @@ Assert-Contains $installer 'rust_corpus.txt' 'Installer is missing the starter R
 Assert-Contains $installer 'onlyifdoesntexist' 'Existing local corpora must never be overwritten by installer updates.'
 Assert-Contains $installer 'source-licenses' 'The installer must preserve upstream corpus license and source notices.'
 Assert-Contains $workflow 'prepare_data.py --only both' 'Windows workflow must generate both starter corpora.'
+Assert-Contains $workflow 'python -X utf8' 'Windows CI must use UTF-8 output while preparing the Cyrillic corpus.'
 Assert-Contains $workflow '67108864' 'Bundled starter corpora must have an explicit size cap.'
 Assert-Contains $workflow 'test_first_run_training_contract.ps1' 'Windows workflow must execute this contract test.'
 
