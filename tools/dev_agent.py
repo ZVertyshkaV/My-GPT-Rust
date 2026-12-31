@@ -20,6 +20,7 @@ ALLOWED = {
     "prepare_data.py",
     "README.md",
     "tests/test_weight_import.ps1",
+    "tools/run_eval.py",
 }
 ROOT = Path(__file__).resolve().parents[1]
 
