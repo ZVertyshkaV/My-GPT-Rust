@@ -26,10 +26,13 @@ Assert-Contains $updater '/VERYSILENT' 'Updater does not run the installer silen
 Assert-Contains $updater 'AppPid' 'Updater does not wait for the application/checkpoint save to finish.'
 Assert-Contains $installer 'PrivilegesRequired=lowest' 'Installer must not require administrator privileges.'
 Assert-Contains $installer 'Vertyshka_AI-Windows-x64-100M' 'Installer does not package the release 100M application.'
-if ([regex]::IsMatch($installer, '(?im)^Source:.*(brain|corpus|sft|memory|workspace)')) {
-    throw 'Installer must never package checkpoints, corpora, SFT data, memory, or workspace files.'
+if ([regex]::IsMatch($installer, '(?im)^Source:.*(brain|sft|memory|workspace)')) {
+    throw 'Installer must never package checkpoints, SFT data, memory, or workspace files.'
 }
+Assert-Contains $installer 'rus_corpus.txt' 'Installer is missing its initial Russian training corpus.'
+Assert-Contains $installer 'rust_corpus.txt' 'Installer is missing its initial Rust training corpus.'
+Assert-Contains $installer 'onlyifdoesntexist' 'Installer must preserve any existing user corpus during repair/update.'
 
 Assert-Contains $workflow 'Inno Setup compiler' 'Windows workflow does not install Inno Setup.'
 Assert-Contains $workflow 'dist/Vertyshka_AI_Setup.exe' 'Windows workflow does not publish the installer asset.'
-Write-Host 'Updater contract OK: manual check, user consent, SHA-256 verification, silent installer, and user-data exclusion.'
+Write-Host 'Updater contract OK: manual check, user consent, SHA-256 verification, silent installer, and preservation of user data.'
