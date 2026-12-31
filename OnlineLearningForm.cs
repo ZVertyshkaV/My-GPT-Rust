@@ -27,6 +27,7 @@ namespace GPTDesktop
         private readonly CheckBox hfSft;
         private readonly CheckBox hfSftBig;
         private readonly CheckBox hfSftTasks;
+        private readonly CheckBox hfSftD0rj;
         private readonly CheckBox autoRaw;
         private readonly CheckBox autoSft;
         private readonly CheckBox cleanupAfterTraining;
@@ -45,6 +46,7 @@ namespace GPTDesktop
         private bool includeHfSft;
         private bool includeHfSftBig;
         private bool includeHfSftTasks;
+        private bool includeHfSftD0rj;
         private int selectedRawLimitMb;
         private int selectedSftRowsLimit;
         private volatile bool completed;
@@ -122,7 +124,7 @@ namespace GPTDesktop
             layout.RowCount = 6;
             layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 72));
             layout.RowStyles.Add(new RowStyle(SizeType.Percent, 48));
-            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 170));
+            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 196));
             layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 58));
             layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 48));
             layout.RowStyles.Add(new RowStyle(SizeType.Percent, 52));
@@ -175,7 +177,7 @@ namespace GPTDesktop
             githubSources.Items.Add(new SourceItem("BurntSushi/ripgrep", "rust", "MIT OR UNLICENSE", false), true);
             githubSources.Items.Add(new SourceItem("clap-rs/clap", "rust", "MIT OR Apache-2.0", false), true);
             githubSources.Items.Add(new SourceItem("TheAlgorithms/Rust", "rust", "MIT", false), true);
-            githubSources.Items.Add(new SourceItem("d0rj/RusLit", "rus", "Проверить лицензию отдельных текстов", true), false);
+            githubSources.Items.Add(new SourceItem("d0rj/RusLit", "rus", "Public Domain по README; подтвердить перед загрузкой", true), false);
             sourceCard.Controls.Add(githubSources);
             layout.Controls.Add(sourceCard, 0, 1);
 
@@ -210,19 +212,27 @@ namespace GPTDesktop
             hfSftTasks.Location = new Point(14, 88);
             options.Controls.Add(hfSftTasks);
 
-            options.Controls.Add(MakeLabel("Лимит raw-данных (МБ):", 9F, FontStyle.Regular, Color.FromArgb(147, 161, 181)).WithLocation(14, 128));
+            hfSftD0rj = new CheckBox();
+            hfSftD0rj.Text = "Русские инструкции и код: d0rj/ru-instruct (Apache-2.0)";
+            hfSftD0rj.Checked = false;
+            hfSftD0rj.AutoSize = true;
+            hfSftD0rj.ForeColor = Color.FromArgb(235, 240, 247);
+            hfSftD0rj.Location = new Point(14, 112);
+            options.Controls.Add(hfSftD0rj);
+
+            options.Controls.Add(MakeLabel("Лимит raw-данных (МБ):", 9F, FontStyle.Regular, Color.FromArgb(147, 161, 181)).WithLocation(14, 154));
             maxDataMb = MakeNumber(300, 10, 450);
-            maxDataMb.Location = new Point(180, 124);
+            maxDataMb.Location = new Point(180, 150);
             maxDataMb.Width = 100;
             options.Controls.Add(maxDataMb);
 
-            options.Controls.Add(MakeLabel("Строк SFT на источник:", 9F, FontStyle.Regular, Color.FromArgb(147, 161, 181)).WithLocation(310, 128));
+            options.Controls.Add(MakeLabel("Строк SFT на источник:", 9F, FontStyle.Regular, Color.FromArgb(147, 161, 181)).WithLocation(310, 154));
             maxSftRows = MakeNumber(3000, 100, 20000);
-            maxSftRows.Location = new Point(460, 124);
+            maxSftRows.Location = new Point(460, 150);
             maxSftRows.Width = 110;
             options.Controls.Add(maxSftRows);
 
-            options.Controls.Add(MakeLabel("До 20 000 строк на каждый выбранный источник; общий SFT-файл ограничен 450 МиБ.", 8.5F, FontStyle.Regular, Color.FromArgb(147, 161, 181)).WithLocation(14, 152));
+            options.Controls.Add(MakeLabel("До 20 000 строк на источник; общий SFT-файл ограничен 450 МиБ.", 8.5F, FontStyle.Regular, Color.FromArgb(147, 161, 181)).WithLocation(14, 178));
             layout.Controls.Add(options, 0, 2);
 
             var actions = MakeCard();
@@ -480,6 +490,7 @@ namespace GPTDesktop
             includeHfSft = hfSft.Checked;
             includeHfSftBig = hfSftBig.Checked;
             includeHfSftTasks = hfSftTasks.Checked;
+            includeHfSftD0rj = hfSftD0rj.Checked;
             selectedRawLimitMb = Decimal.ToInt32(maxDataMb.Value);
             selectedSftRowsLimit = Decimal.ToInt32(maxSftRows.Value);
             startButton.Enabled = false;
@@ -550,7 +561,7 @@ namespace GPTDesktop
                     }
                 }
 
-                if (!stopRequested && (includeHfSft || includeHfSftBig || includeHfSftTasks))
+                if (!stopRequested && (includeHfSft || includeHfSftBig || includeHfSftTasks || includeHfSftD0rj))
                 {
                     sftTemp = Path.Combine(tempRoot, "sft_online.jsonl.tmp");
                     if (includeHfSft)
@@ -567,6 +578,11 @@ namespace GPTDesktop
                     {
                         try { ProcessHuggingFaceSft("ZeroAgency/ru-tasks-conversation", "mit", sftTemp, manifestPath, selectedSftRowsLimit); }
                         catch (Exception ex) { LogSafe("ОШИБКА Hugging Face (Russian tasks): " + ex.Message); }
+                    }
+                    if (!stopRequested && includeHfSftD0rj)
+                    {
+                        try { ProcessHuggingFaceSft("d0rj/ru-instruct", "apache-2.0", sftTemp, manifestPath, selectedSftRowsLimit); }
+                        catch (Exception ex) { LogSafe("ОШИБКА Hugging Face (d0rj/ru-instruct): " + ex.Message); }
                     }
                 }
 
@@ -658,8 +674,13 @@ namespace GPTDesktop
             string actualLicense = GetString(licenseInfo, "spdx_id");
             if (String.IsNullOrEmpty(actualLicense) || actualLicense == "NOASSERTION" || actualLicense == "Other")
             {
-                LogSafe("Пропуск " + source.Repo + ": GitHub не сообщает SPDX-лицензию. Источник не загружается.");
-                return;
+                if (source.LicenseApproved)
+                    actualLicense = "USER-APPROVED-DECLARATION";
+                else
+                {
+                    LogSafe("Пропуск " + source.Repo + ": GitHub не сообщает SPDX-лицензию. Источник не загружается.");
+                    return;
+                }
             }
             if (!IsPermissiveLicense(actualLicense) && !source.LicenseApproved)
             {
@@ -866,7 +887,10 @@ namespace GPTDesktop
                         if (rowWrap == null) continue;
                         IDictionary<string, object> row = rowWrap.ContainsKey("row") ? rowWrap["row"] as IDictionary<string, object> : rowWrap;
                         if (row == null) continue;
-                        string json = ConvertConversation(row.ContainsKey("conversation") ? row["conversation"] : null);
+                        object conversationValue;
+                        if (!row.TryGetValue("conversation", out conversationValue))
+                            row.TryGetValue("conversations", out conversationValue);
+                        string json = ConvertConversation(conversationValue);
                         if (json == null) continue;
                         long lineBytes = Encoding.UTF8.GetByteCount(json) + 1L;
                         if (lineBytes > 256L * 1024L) continue;
