@@ -21,7 +21,7 @@ Assert-Contains $rust 'gui_event("TRAIN_BEGIN")' 'Automatic training must notify
 Assert-Contains $rust 'gui_event("TRAIN_END")' 'Automatic training must notify the GUI when training ends.'
 Assert-Contains $gui 'VERTYSHKA_REQUIRE_CUDA_KERNELS' 'Windows GUI must retain strict CUDA kernel mode.'
 Assert-Contains $installer 'Start_Vertyshka_AI.ps1' 'The installer must launch through the checkpoint import/bootstrap script.'
-if ([regex]::IsMatch($importer, '(?i)-Depth\\s+\\d+')) {
+if ([regex]::IsMatch($importer, '(?i)-Depth\s+\d+')) {
     throw 'Checkpoint importer must remain compatible with Windows PowerShell 5.1.'
 }
 Assert-Contains $workflow 'built-in Windows PowerShell 5.1' 'Windows CI must test the first-run bootstrap in the built-in PowerShell host.'
