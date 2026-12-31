@@ -105,9 +105,9 @@ namespace GPTDesktop
             Font = new Font("Segoe UI", 9F);
             AutoScaleMode = AutoScaleMode.Dpi;
             BuildLayout();
-            LoadOnlineTrainingState();
             Shown += delegate
             {
+                LoadOnlineTrainingState();
                 AppendChat("Система", "Запускаю локальный Rust-движок. Первый старт может занять несколько секунд.", TextMuted);
                 try
                 {
