@@ -486,6 +486,7 @@ namespace GPTDesktop
             toolbar.Controls.Add(MakeButton("Обновить", Accent, delegate { RefreshFiles(); }));
             toolbar.Controls.Add(MakeButton("Открыть папку проекта", CardAlt, delegate { OpenProjectFolder(); }));
             toolbar.Controls.Add(MakeButton("Создать пример sft.jsonl", CardAlt, delegate { CreateSftTemplate(); }));
+            toolbar.Controls.Add(MakeButton("Инструменты проекта", CardAlt, delegate { StartProjectManager(); }));
             page.Controls.Add(toolbar);
 
             var card = MakeCard();
@@ -1207,6 +1208,83 @@ namespace GPTDesktop
         {
             try { Process.Start("explorer.exe", "\"" + baseDir + "\""); }
             catch (Exception ex) { MessageBox.Show(ex.Message, "Папка проекта", MessageBoxButtons.OK, MessageBoxIcon.Error); }
+        }
+
+        private void StartProjectManager()
+        {
+            try
+            {
+                string manager = ResolveEmbeddedProjectManager();
+                string powershell = Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.System),
+                    @"WindowsPowerShell\\v1.0\\powershell.exe"
+                );
+                if (!File.Exists(powershell)) powershell = "powershell.exe";
+                var psi = new ProcessStartInfo();
+                psi.FileName = powershell;
+                psi.Arguments = "-NoLogo -NoProfile -ExecutionPolicy Bypass -STA -File \\"" + manager + "\\" -ProjectDirectory \\"" + baseDir + "\\"";
+                psi.WorkingDirectory = baseDir;
+                psi.UseShellExecute = true;
+                Process.Start(psi);
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show("Не удалось открыть инструменты проекта: " + ex.Message, "Инструменты проекта", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+        }
+
+        private string ResolveEmbeddedProjectManager()
+        {
+            Assembly assembly = Assembly.GetExecutingAssembly();
+            byte[] data;
+            using (Stream resource = assembly.GetManifestResourceStream("VertyshkaProjectManager"))
+            {
+                if (resource == null) throw new FileNotFoundException("В EXE отсутствует встроенный менеджер проекта.");
+                using (MemoryStream memory = new MemoryStream())
+                {
+                    resource.CopyTo(memory);
+                    data = memory.ToArray();
+                }
+            }
+            string hash;
+            using (SHA256 sha = SHA256.Create())
+            {
+                byte[] digest = sha.ComputeHash(data);
+                StringBuilder hex = new StringBuilder(digest.Length * 2);
+                foreach (byte value in digest) hex.Append(value.ToString("x2"));
+                hash = hex.ToString();
+            }
+            string root = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Vertyshka_AI", "project-tools", hash);
+            Directory.CreateDirectory(root);
+            string target = Path.Combine(root, "Project_Manager.ps1");
+            bool valid = false;
+            if (File.Exists(target))
+            {
+                try
+                {
+                    using (FileStream existing = File.OpenRead(target))
+                    using (SHA256 sha = SHA256.Create())
+                    {
+                        byte[] digest = sha.ComputeHash(existing);
+                        StringBuilder actual = new StringBuilder(digest.Length * 2);
+                        foreach (byte value in digest) actual.Append(value.ToString("x2"));
+                        valid = String.Equals(actual.ToString(), hash, StringComparison.OrdinalIgnoreCase);
+                    }
+                }
+                catch { valid = false; }
+            }
+            if (!valid)
+            {
+                string temporary = target + "." + Process.GetCurrentProcess().Id.ToString() + ".tmp";
+                try
+                {
+                    File.WriteAllBytes(temporary, data);
+                    if (File.Exists(target)) File.Replace(temporary, target, null);
+                    else File.Move(temporary, target);
+                }
+                finally { try { if (File.Exists(temporary)) File.Delete(temporary); } catch { } }
+            }
+            return target;
         }
 
         private void StartApplicationUpdate()
