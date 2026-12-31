@@ -1275,7 +1275,7 @@ namespace GPTDesktop
             if (name == "TRAIN_BEGIN")
             {
                 trainingActive = true;
-                SetTrainingInfo("Обучение запущено. Данные и checkpoint загружены.", Green);
+                SetTrainingInfo("Подготовка корпуса / обучение запущено. Можно остановить с сохранением.", Green);
             }
             else if (name == "TRAIN_END")
             {
