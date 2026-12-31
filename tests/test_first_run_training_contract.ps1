@@ -21,6 +21,7 @@ Assert-Contains $installer 'Start_Vertyshka_AI.ps1' 'The installer must launch t
 Assert-Contains $installer 'rus_corpus.txt' 'Installer is missing the starter Russian corpus.'
 Assert-Contains $installer 'rust_corpus.txt' 'Installer is missing the starter Rust corpus.'
 Assert-Contains $installer 'onlyifdoesntexist' 'Existing local corpora must never be overwritten by installer updates.'
+Assert-Contains $installer 'source-licenses' 'The installer must preserve upstream corpus license and source notices.'
 Assert-Contains $workflow 'prepare_data.py --only both' 'Windows workflow must generate both starter corpora.'
 Assert-Contains $workflow '67108864' 'Bundled starter corpora must have an explicit size cap.'
 Assert-Contains $workflow 'test_first_run_training_contract.ps1' 'Windows workflow must execute this contract test.'
