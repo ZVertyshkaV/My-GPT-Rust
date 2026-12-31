@@ -70,7 +70,7 @@ Raw pretraining по-прежнему читает два UTF-8-файла. От
 - кнопка поиска добавляет до 20 Rust-репозиториев из GitHub Search (ничего не выбирается автоматически; каждый найденный пункт нужно отметить вручную; неизвестные SPDX-лицензии отфильтровываются);
 - Rust: `tokio-rs/tokio`, `serde-rs/serde`, `BurntSushi/ripgrep`, `clap-rs/clap`, `TheAlgorithms/Rust`;
 - русский `.txt`: `d0rj/RusLit` (по умолчанию выключен; перед загрузкой требуется проверка прав на отдельные тексты);
-- SFT: `ZeroAgency/ru-instruct-conversation-v1` через Dataset Viewer API.
+- SFT через Dataset Viewer API: `ZeroAgency/ru-instruct-conversation-v1` (MIT), `ZeroAgency/ru-big-russian-dataset` (MIT), `ZeroAgency/ru-tasks-conversation` (MIT) и `d0rj/ru-instruct` (Apache-2.0; у него поле `conversations`, поддерживаемое конвертером).
 
 Лимиты: один GitHub ZIP до 200 МиБ, общий сетевой бюджет до двух выбранных raw-лимитов за запуск, каждый raw-корпус до 450 МиБ, SFT JSONL до 450 МиБ, до 20 000 диалогов. Для повторной загрузки той же версии используется SHA/ревизия в `online_sources_manifest.txt`.
 
