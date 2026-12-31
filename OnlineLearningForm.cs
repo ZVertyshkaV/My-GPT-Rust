@@ -326,8 +326,100 @@ namespace GPTDesktop
             return n;
         }
 
+        private void SearchGithubButtonClick(object sender, EventArgs e)
+        {
+            if ((searchWorker != null && searchWorker.IsAlive) || (worker != null && worker.IsAlive)) return;
+            string query = githubSearchQuery.Text.Trim();
+            if (query.Length == 0) query = "rust async";
+            githubSearchButton.Enabled = false;
+            AddLog("Ищу Rust-репозитории на GitHub: " + query);
+            totalNetworkBudgetRemaining = 20L * MiB;
+            searchWorker = new Thread(delegate()
+            {
+                try
+                {
+                    string fullQuery = query + " language:Rust";
+                    string url = "https://api.github.com/search/repositories?q=" + Uri.EscapeDataString(fullQuery) +
+                        "&sort=stars&order=desc&per_page=20";
+                    IDictionary<string, object> response = GetJson(url);
+                    IList items = GetList(response, "items");
+                    var found = new List<SourceItem>();
+                    if (items != null)
+                    {
+                        foreach (object item in items)
+                        {
+                            IDictionary<string, object> repoInfo = item as IDictionary<string, object>;
+                            if (repoInfo == null) continue;
+                            string name = GetString(repoInfo, "full_name");
+                            string language = GetString(repoInfo, "language");
+                            if (String.IsNullOrEmpty(name) || !String.Equals(language, "Rust", StringComparison.OrdinalIgnoreCase)) continue;
+                            IDictionary<string, object> licenseInfo = null;
+                            object licenseValue;
+                            if (repoInfo.TryGetValue("license", out licenseValue))
+                                licenseInfo = licenseValue as IDictionary<string, object>;
+                            string spdx = GetString(licenseInfo, "spdx_id");
+                            if (String.IsNullOrEmpty(spdx) || spdx == "NOASSERTION" || spdx == "Other") continue;
+                            found.Add(new SourceItem(name, "rust", spdx, !IsPermissiveLicense(spdx)));
+                        }
+                    }
+                    LogSafe("GitHub: найдено репозиториев с определённой SPDX-лицензией: " + found.Count.ToString("N0") + ".");
+                    if (found.Count == 0) LogSafe("Подходящих результатов нет. Измени поисковую фразу.");
+                    try
+                    {
+                        BeginInvoke((MethodInvoker)delegate
+                        {
+                            int added = 0;
+                            foreach (SourceItem candidate in found)
+                            {
+                                bool duplicate = false;
+                                foreach (object existing in githubSources.Items)
+                                {
+                                    SourceItem current = existing as SourceItem;
+                                    if (current != null && String.Equals(current.Repo, candidate.Repo, StringComparison.OrdinalIgnoreCase))
+                                    {
+                                        duplicate = true;
+                                        break;
+                                    }
+                                }
+                                if (!duplicate)
+                                {
+                                    githubSources.Items.Add(candidate, false);
+                                    added++;
+                                }
+                            }
+                            AddLog("В список добавлено новых репозиториев: " + added.ToString("N0") + ". Отметь галочками те, которые разрешаешь скачать.");
+                            githubSearchButton.Enabled = true;
+                        });
+                    }
+                    catch { }
+                }
+                catch (Exception ex)
+                {
+                    LogSafe("Ошибка поиска GitHub: " + ex.Message);
+                    try { BeginInvoke((MethodInvoker)delegate { githubSearchButton.Enabled = true; }); } catch { }
+                }
+            });
+            searchWorker.IsBackground = true;
+            searchWorker.Name = "Vertyshka GitHub search";
+            searchWorker.Start();
+        }
+
+        private bool IsPermissiveLicense(string spdx)
+        {
+            string value = (spdx ?? "").Trim().ToUpperInvariant();
+            return value == "MIT" || value == "APACHE-2.0" || value == "BSD-2-CLAUSE" ||
+                value == "BSD-3-CLAUSE" || value == "ISC" || value == "UNLICENSE" ||
+                value == "CC0-1.0" || value == "ZLIB" || value == "0BSD" ||
+                value == "BSL-1.0" || value == "MPL-2.0" || value == "CC-BY-4.0";
+        }
+
         private void StartOrClose(object sender, EventArgs e)
         {
+            if (searchWorker != null && searchWorker.IsAlive)
+            {
+                AddLog("Сначала дождись завершения поиска репозиториев.");
+                return;
+            }
             if (completed)
             {
                 if (success)
@@ -362,6 +454,7 @@ namespace GPTDesktop
             selectedRawLimitMb = Decimal.ToInt32(maxDataMb.Value);
             selectedSftRowsLimit = Decimal.ToInt32(maxSftRows.Value);
             startButton.Enabled = false;
+            githubSearchButton.Enabled = false;
             stopButton.Enabled = true;
             LogSafe("Запускаю сбор источников...");
             worker = new Thread(DoWork);
@@ -485,6 +578,7 @@ namespace GPTDesktop
                     BeginInvoke((MethodInvoker)delegate
                     {
                         startButton.Enabled = true;
+                        githubSearchButton.Enabled = true;
                         startButton.Text = success ? "ГОТОВО — ЗАКРЫТЬ" : "ЗАКРЫТЬ";
                         stopButton.Enabled = false;
                         if (!success) LogSafe("Можно закрыть окно. Проверь журнал ошибок выше.");
@@ -521,6 +615,21 @@ namespace GPTDesktop
             }
             string api = "https://api.github.com/repos/" + source.Repo;
             IDictionary<string, object> metadata = GetJson(api);
+            IDictionary<string, object> licenseInfo = null;
+            object licenseValue;
+            if (metadata.TryGetValue("license", out licenseValue))
+                licenseInfo = licenseValue as IDictionary<string, object>;
+            string actualLicense = GetString(licenseInfo, "spdx_id");
+            if (String.IsNullOrEmpty(actualLicense) || actualLicense == "NOASSERTION" || actualLicense == "Other")
+            {
+                LogSafe("Пропуск " + source.Repo + ": GitHub не сообщает SPDX-лицензию. Источник не загружается.");
+                return;
+            }
+            if (!IsPermissiveLicense(actualLicense) && !source.LicenseApproved)
+            {
+                LogSafe("Пропуск " + source.Repo + ": лицензия " + actualLicense + " требует отдельного подтверждения.");
+                return;
+            }
             string branch = GetString(metadata, "default_branch");
             if (String.IsNullOrEmpty(branch)) branch = "main";
             string sha = "";
@@ -581,7 +690,7 @@ namespace GPTDesktop
             LogSafe(source.Repo + ": добавлено файлов — " + added.ToString("N0") + ", всего в корпусе — " +
                 output.Bytes.ToString("N0") + " байт.");
             if (!String.IsNullOrEmpty(sha) && added > 0)
-                AppendManifest(manifestPath, "github", manifestSourceId, sha, source.License);
+                AppendManifest(manifestPath, "github", manifestSourceId, sha, actualLicense);
         }
 
         private bool IsSkippedRustPath(string path)
