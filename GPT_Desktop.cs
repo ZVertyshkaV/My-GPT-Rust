@@ -833,7 +833,7 @@ namespace GPTDesktop
                         ". Они будут очищены и заменены прежними файлами только после успешного обучения.", Color.FromArgb(226, 179, 111));
                 else
                 {
-                    AppendConsole("Файл состояния онлайн-очистки не содержит ожидающих данных; удаляю его.");
+                    AppendConsole("Файл состояния онлайн-очистки не содержит ожидающих данных; удаляю его.", TextMuted);
                     if (File.Exists(OnlineLearningStatePath)) File.Delete(OnlineLearningStatePath);
                 }
             }
