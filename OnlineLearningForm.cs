@@ -25,6 +25,8 @@ namespace GPTDesktop
         private readonly TextBox githubSearchQuery;
         private readonly Button githubSearchButton;
         private readonly CheckBox hfSft;
+        private readonly CheckBox hfSftBig;
+        private readonly CheckBox hfSftTasks;
         private readonly CheckBox autoRaw;
         private readonly CheckBox autoSft;
         private readonly CheckBox cleanupAfterTraining;
@@ -41,6 +43,8 @@ namespace GPTDesktop
         private long totalNetworkBudgetRemaining;
         private SourceItem[] selectedSources = new SourceItem[0];
         private bool includeHfSft;
+        private bool includeHfSftBig;
+        private bool includeHfSftTasks;
         private int selectedRawLimitMb;
         private int selectedSftRowsLimit;
         private volatile bool completed;
@@ -118,7 +122,7 @@ namespace GPTDesktop
             layout.RowCount = 6;
             layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 72));
             layout.RowStyles.Add(new RowStyle(SizeType.Percent, 48));
-            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 126));
+            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 170));
             layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 58));
             layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 48));
             layout.RowStyles.Add(new RowStyle(SizeType.Percent, 52));
@@ -190,19 +194,35 @@ namespace GPTDesktop
             hfSft.Location = new Point(14, 40);
             options.Controls.Add(hfSft);
 
-            options.Controls.Add(MakeLabel("Лимит raw-данных (МБ):", 9F, FontStyle.Regular, Color.FromArgb(147, 161, 181)).WithLocation(14, 76));
+            hfSftBig = new CheckBox();
+            hfSftBig.Text = "Большой русский диалоговый корпус: ZeroAgency/ru-big-russian-dataset";
+            hfSftBig.Checked = false;
+            hfSftBig.AutoSize = true;
+            hfSftBig.ForeColor = Color.FromArgb(235, 240, 247);
+            hfSftBig.Location = new Point(14, 64);
+            options.Controls.Add(hfSftBig);
+
+            hfSftTasks = new CheckBox();
+            hfSftTasks.Text = "Русские задачи и диалоги: ZeroAgency/ru-tasks-conversation";
+            hfSftTasks.Checked = false;
+            hfSftTasks.AutoSize = true;
+            hfSftTasks.ForeColor = Color.FromArgb(235, 240, 247);
+            hfSftTasks.Location = new Point(14, 88);
+            options.Controls.Add(hfSftTasks);
+
+            options.Controls.Add(MakeLabel("Лимит raw-данных (МБ):", 9F, FontStyle.Regular, Color.FromArgb(147, 161, 181)).WithLocation(14, 128));
             maxDataMb = MakeNumber(300, 10, 450);
-            maxDataMb.Location = new Point(180, 72);
+            maxDataMb.Location = new Point(180, 124);
             maxDataMb.Width = 100;
             options.Controls.Add(maxDataMb);
 
-            options.Controls.Add(MakeLabel("Диалогов SFT:", 9F, FontStyle.Regular, Color.FromArgb(147, 161, 181)).WithLocation(310, 76));
+            options.Controls.Add(MakeLabel("Строк SFT на источник:", 9F, FontStyle.Regular, Color.FromArgb(147, 161, 181)).WithLocation(310, 128));
             maxSftRows = MakeNumber(3000, 100, 20000);
-            maxSftRows.Location = new Point(410, 72);
+            maxSftRows.Location = new Point(460, 124);
             maxSftRows.Width = 110;
             options.Controls.Add(maxSftRows);
 
-            options.Controls.Add(MakeLabel("Ограничения: максимум 450 МБ на raw-корпус, 200 МБ на один архив, до 20 000 SFT-диалогов.", 8.5F, FontStyle.Regular, Color.FromArgb(147, 161, 181)).WithLocation(14, 106));
+            options.Controls.Add(MakeLabel("До 20 000 строк на каждый выбранный источник; общий SFT-файл ограничен 450 МиБ.", 8.5F, FontStyle.Regular, Color.FromArgb(147, 161, 181)).WithLocation(14, 152));
             layout.Controls.Add(options, 0, 2);
 
             var actions = MakeCard();
@@ -458,6 +478,8 @@ namespace GPTDesktop
                     if (source != null && source.LicenseNeedsApproval) source.LicenseApproved = true;
             }
             includeHfSft = hfSft.Checked;
+            includeHfSftBig = hfSftBig.Checked;
+            includeHfSftTasks = hfSftTasks.Checked;
             selectedRawLimitMb = Decimal.ToInt32(maxDataMb.Value);
             selectedSftRowsLimit = Decimal.ToInt32(maxSftRows.Value);
             startButton.Enabled = false;
