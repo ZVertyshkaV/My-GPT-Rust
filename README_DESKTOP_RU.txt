@@ -20,6 +20,13 @@ Start_Vertyshka_AI.ps1 из PowerShell 7. В архив входит один Ve
 PowerShell-скрипты; checkpoint и учебные корпуса не включены. Нужен CUDA
 Toolkit с cuBLAS, доступный через CUDA_PATH или PATH.
 
+При запуске `Start_Vertyshka_AI.ps1` автоматически запускается `Import_Vertyshka_Weights.ps1`.
+Он ищет checkpoint в папке приложения, рядом с ней, в Downloads/Desktop/Documents и
+в дополнительной папке `VERTYSHKA_WEIGHTS_DIR`. Найденные веса копируются в папку
+приложения с проверкой размера; оригинал сохраняется. Скрипт не перезаписывает
+существующий checkpoint. Для 100M подходит `brain_v7_100m.bin`; если его нет,
+будет найден `brain_v6_full.bin` для безопасного warm-start.
+
 Сборка и запуск — PowerShell 7
 ------------------------------
 Открой PowerShell 7 в корневой папке репозитория:
@@ -77,6 +84,18 @@ Toolkit с cuBLAS, доступный через CUDA_PATH или PATH.
   или brain_v7_100m.bin (FULL 100M). Для первого Windows 100M запуска нужен
   brain_v6_full.bin (50M FULL): GUI безопасно переносит веса в новый checkpoint,
   сбрасывает Adam state и не меняет исходный 50M файл.
+
+Если веса лежат в другой папке, укажи её перед запуском:
+
+    $env:VERTYSHKA_WEIGHTS_DIR = 'D:\\MyModels'
+    .\\Start_Vertyshka_AI.ps1
+
+Также можно выполнить поиск вручную:
+
+    .\\Import_Vertyshka_Weights.ps1 -Mode 100M -SearchRoot 'D:\\MyModels'
+
+Чтобы после проверенного копирования удалить исходник, добавь `-MoveSource` к
+ручному запуску импортера. Автоматический запуск всегда сохраняет оригинал.
 
 SFT и чат
 ---------
