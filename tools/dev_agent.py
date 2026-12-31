@@ -5,10 +5,22 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import shutil
 import urllib.request
 
-ALLOWED = {"gpt_v3_cuda.rs", "cuda_kernels.cu", "build_cuda.ps1",
-           "Vertyshka_AI_Colab.ipynb", "prepare_data.py"}
+ALLOWED = {
+    "gpt_v3_cuda.rs",
+    "cuda_kernels.cu",
+    "build_cuda.ps1",
+    "build_desktop.ps1",
+    "GPT_Desktop.cs",
+    "Project_Manager.ps1",
+    "Update_Vertyshka_AI.ps1",
+    "Vertyshka_AI_Colab.ipynb",
+    "prepare_data.py",
+    "README.md",
+    "tests/test_weight_import.ps1",
+}
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -73,14 +85,42 @@ def tests():
     for cell in data["cells"]:
         if cell["cell_type"] == "code":
             compile("".join(cell["source"]), str(notebook), "exec")
+
+    # Syntax-check every tracked Python source without executing training jobs.
+    python_files = sorted(ROOT.rglob("*.py"))
+    for path in python_files:
+        if ".git" in path.parts or path.name == "dev_agent.py":
+            continue
+        compile(path.read_text(encoding="utf-8-sig"), str(path), "exec")
+
     import tempfile
+    matrix = [
+        ("POCKET", ["--cfg", "cuda", "--cfg", "pocket"]),
+        ("FULL 50M", ["--cfg", "cuda", "--cfg", "full"]),
+        ("FULL 100M", ["--cfg", "cuda", "--cfg", "full", "--cfg", "model_100m"]),
+    ]
     with tempfile.TemporaryDirectory(prefix="vertyshka-test-") as tmp:
-        exe = str(Path(tmp) / ("tests.exe" if os.name == "nt" else "tests"))
-        run(["rustc", "--edition", "2021", "--test", "--cfg", "cuda", "--cfg", "full", "--cfg", "model_100m",
-             "gpt_v3_cuda.rs", "-o", exe])
-        result = run([exe, "--test-threads=1"])
-        print(result.stdout)
-    print("Notebook syntax and Rust unit tests passed. CUDA hardware was not validated.")
+        for index, (profile, cfg) in enumerate(matrix):
+            exe = str(Path(tmp) / (f"tests-{index}.exe" if os.name == "nt" else f"tests-{index}"))
+            command = ["rustc", "--edition", "2021", "--test", *cfg, "gpt_v3_cuda.rs", "-o", exe]
+            run(command, timeout=900)
+            result = run([exe, "--test-threads=1"], timeout=900)
+            print(f"\\n=== {profile} ===\\n{result.stdout}")
+
+    # PowerShell AST parsing is available only on Windows developer machines.
+    shell = next((name for name in ("pwsh", "powershell") if shutil.which(name)), None)
+    if os.name == "nt" and shell:
+        scripts = [ROOT / name for name in ALLOWED if name.endswith(".ps1")]
+        for script in scripts:
+            command = (
+                "$tokens=$null; $errors=$null; "
+                f"[System.Management.Automation.Language.Parser]::ParseFile('{script.as_posix()}',[ref]$tokens,[ref]$errors) | Out-Null; "
+                "if ($errors.Count -gt 0) { $errors | ForEach-Object { Write-Error $_.Message }; exit 1 }"
+            )
+            run([shell, "-NoLogo", "-NoProfile", "-Command", command], timeout=90)
+            print(f"PowerShell syntax OK: {script.name}")
+
+    print("Notebook/Python syntax and POCKET/FULL 50M/FULL 100M unit tests passed. CUDA hardware was not validated.")
 
 
 def main():
