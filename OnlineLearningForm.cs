@@ -35,7 +35,7 @@ namespace GPTDesktop
         private readonly Button stopButton;
         private Thread worker;
         private volatile bool stopRequested;
-        private long hfJsonBudgetRemaining;
+        private long totalNetworkBudgetRemaining;
         private bool completed;
         private bool success;
         private bool producedRussian;
@@ -336,9 +336,8 @@ namespace GPTDesktop
             {
                 Directory.CreateDirectory(tempRoot);
                 int rawMb = Decimal.ToInt32(maxDataMb.Value);
-                hfJsonBudgetRemaining = 200L * MiB;
-                long downloadBudgetRemaining = (long)rawMb * MiB * 2L;
-                LogSafe("Общий лимит сетевой загрузки на этот запуск: " + (downloadBudgetRemaining / MiB).ToString("N0") + " МиБ.");
+                totalNetworkBudgetRemaining = (long)rawMb * MiB * 2L;
+                LogSafe("Общий лимит всех сетевых загрузок на этот запуск: " + (totalNetworkBudgetRemaining / MiB).ToString("N0") + " МиБ.");
                 bool hasRusSource = false;
                 bool hasRustSource = false;
                 foreach (object item in githubSources.CheckedItems)
@@ -362,7 +361,7 @@ namespace GPTDesktop
                     try
                     {
                         ProcessGithubSource(source, tempRoot, manifestPath,
-                            source.Kind == "rus" ? rus : rust, 200L * MiB, ref downloadBudgetRemaining);
+                            source.Kind == "rus" ? rus : rust, 200L * MiB);
                     }
                     catch (Exception ex)
                     {
@@ -454,7 +453,7 @@ namespace GPTDesktop
             build.Writer = null;
         }
 
-        private void ProcessGithubSource(SourceItem source, string tempRoot, string manifestPath, CorpusBuild output, long maxArchiveBytes, ref long downloadBudgetRemaining)
+        private void ProcessGithubSource(SourceItem source, string tempRoot, string manifestPath, CorpusBuild output, long maxArchiveBytes)
         {
             string api = "https://api.github.com/repos/" + source.Repo;
             IDictionary<string, object> metadata = GetJson(api);
@@ -476,12 +475,11 @@ namespace GPTDesktop
 
             string zipPath = Path.Combine(tempRoot, SafeName(source.Repo) + ".zip");
             string url = "https://codeload.github.com/" + source.Repo + "/zip/refs/heads/" + Uri.EscapeDataString(branch);
-            if (downloadBudgetRemaining <= 0) throw new InvalidDataException("Исчерпан общий лимит загрузки на этот запуск.");
-            long currentArchiveLimit = Math.Min(maxArchiveBytes, downloadBudgetRemaining);
+            if (totalNetworkBudgetRemaining <= 0) throw new InvalidDataException("Исчерпан общий лимит загрузки на этот запуск.");
+            long currentArchiveLimit = Math.Min(maxArchiveBytes, totalNetworkBudgetRemaining);
             LogSafe("Скачиваю " + source.Repo + " (" + branch + "); остаток лимита: " +
-                (downloadBudgetRemaining / MiB).ToString("N0") + " МиБ...");
-            long downloadedBytes = DownloadLimited(url, zipPath, currentArchiveLimit);
-            downloadBudgetRemaining -= downloadedBytes;
+                (totalNetworkBudgetRemaining / MiB).ToString("N0") + " МиБ...");
+            DownloadLimited(url, zipPath, currentArchiveLimit);
 
             int before = output.Files;
             using (FileStream zipFile = File.OpenRead(zipPath))
@@ -843,9 +841,9 @@ namespace GPTDesktop
                 {
                     total += n;
                     if (total > maxBytes) throw new InvalidDataException("Ответ источника превысил ограничение по размеру.");
-                    if (n > hfJsonBudgetRemaining)
-                        throw new InvalidDataException("Исчерпан лимит JSON-загрузки API (200 МиБ на запуск).");
-                    hfJsonBudgetRemaining -= n;
+                    if (n > totalNetworkBudgetRemaining)
+                        throw new InvalidDataException("Исчерпан общий лимит сетевой загрузки на этот запуск.");
+                    totalNetworkBudgetRemaining -= n;
                     memory.Write(buffer, 0, n);
                 }
                 return Encoding.UTF8.GetString(memory.ToArray());
@@ -871,6 +869,9 @@ namespace GPTDesktop
                     if (stopRequested) throw new OperationCanceledException("Загрузка остановлена пользователем.");
                     total += n;
                     if (total > maxBytes) throw new InvalidDataException("ZIP-архив больше лимита " + (maxBytes / MiB).ToString() + " МиБ.");
+                    if (n > totalNetworkBudgetRemaining)
+                        throw new InvalidDataException("Исчерпан общий лимит сетевой загрузки на этот запуск.");
+                    totalNetworkBudgetRemaining -= n;
                     output.Write(buffer, 0, n);
                 }
                 output.Flush();
