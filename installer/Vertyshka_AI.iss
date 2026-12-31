@@ -22,7 +22,6 @@ ArchitecturesAllowed=x64
 ArchitecturesInstallIn64BitMode=x64
 OutputDir=..\dist
 OutputBaseFilename=Vertyshka_AI_Setup
-SetupIconFile=..\dist\Vertyshka_AI-Windows-x64-100M\Vertyshka_AI.exe
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
