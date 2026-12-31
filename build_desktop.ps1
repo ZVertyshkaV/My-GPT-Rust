@@ -1,9 +1,16 @@
 param(
     [switch]$Full,
     [switch]$Model100M,
+    [switch]$Pocket,
     [switch]$NoLaunch
 )
 
+if (($Full -and $Model100M) -or ($Pocket -and ($Full -or $Model100M))) {
+    throw 'Выбери только один профиль: -Pocket, -Full (50M) или -Model100M.'
+}
+if (-not $Full -and -not $Model100M -and -not $Pocket) {
+    $Model100M = $true
+}
 if ($Model100M) { $Full = $true }
 
 $ErrorActionPreference = 'Stop'
@@ -13,6 +20,7 @@ Write-Host 'Шаг 1/2: собираю модель CUDA/cuBLAS...' -ForegroundC
 $buildArgs = @{}
 if ($Full) { $buildArgs.Full = $true }
 if ($Model100M) { $buildArgs.Model100M = $true }
+if ($Pocket) { $buildArgs.Pocket = $true }
 & (Join-Path $PSScriptRoot 'build_cuda.ps1') @buildArgs
 if ($LASTEXITCODE -ne 0 -or -not (Test-Path (Join-Path $PSScriptRoot 'gpt_cuda.exe'))) {
     throw 'Не удалось собрать gpt_cuda.exe. Исправь ошибку CUDA/Rust выше.'
@@ -66,9 +74,11 @@ Write-Host "Rust/CUDA-движок встроен внутрь Vertyshka_AI.exe.
 Write-Host "Native CUDA kernels: $kernelDll" -ForegroundColor Green
 if (-not $NoLaunch) {
     Write-Host 'Запускаю Vertyshka_AI.exe...' -ForegroundColor Green
-    if ($Full) {
+    if ($Model100M) {
+        Start-Process -FilePath $guiExe -WorkingDirectory $PSScriptRoot -ArgumentList '-100m'
+    } elseif ($Full) {
         Start-Process -FilePath $guiExe -WorkingDirectory $PSScriptRoot -ArgumentList '-full'
     } else {
-        Start-Process -FilePath $guiExe -WorkingDirectory $PSScriptRoot
+        Start-Process -FilePath $guiExe -WorkingDirectory $PSScriptRoot -ArgumentList '-pocket'
     }
 }
