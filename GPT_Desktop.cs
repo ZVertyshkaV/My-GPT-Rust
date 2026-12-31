@@ -515,7 +515,7 @@ namespace GPTDesktop
             heading.Location = new Point(18, 14);
             heading.AutoSize = true;
             card.Controls.Add(heading);
-            var info = MakeLabel("Файлы отображаются только для проверки. Приложение не удаляет и не перезаписывает корпуса или checkpoint.", 9F, FontStyle.Regular, TextMuted);
+            var info = MakeLabel("Файлы для проверки. Онлайн-менеджер сохраняет резервные копии корпусов и не изменяет checkpoint напрямую.", 9F, FontStyle.Regular, TextMuted);
             info.Location = new Point(18, 44);
             info.AutoSize = true;
             card.Controls.Add(info);
