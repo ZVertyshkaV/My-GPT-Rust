@@ -66,7 +66,8 @@ Raw pretraining по-прежнему читает два UTF-8-файла. От
 
 В Windows-сборке есть кнопка **«Интернет / датасеты»** на странице «Файлы модели». Это встроенный WinForms-модуль: он получает GitHub ZIP и Hugging Face SFT-выборку через HTTPS, не запускает Python/Git/PowerShell и не исполняет загруженный код.
 
-Текущая allowlist:
+Встроенные источники и поиск:
+- кнопка поиска добавляет до 20 Rust-репозиториев из GitHub Search (ничего не выбирается автоматически; каждый найденный пункт нужно отметить вручную; неизвестные SPDX-лицензии отфильтровываются);
 - Rust: `tokio-rs/tokio`, `serde-rs/serde`, `BurntSushi/ripgrep`, `clap-rs/clap`, `TheAlgorithms/Rust`;
 - русский `.txt`: `d0rj/RusLit` (по умолчанию выключен; перед загрузкой требуется проверка прав на отдельные тексты);
 - SFT: `ZeroAgency/ru-instruct-conversation-v1` через Dataset Viewer API.
