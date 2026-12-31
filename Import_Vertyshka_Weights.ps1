@@ -1,4 +1,4 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param(
     [ValidateSet('POCKET', 'FULL', '100M')]
     [string]$Mode,
@@ -96,6 +96,45 @@ if ($env:USERPROFILE) {
     Add-SearchRoot (Join-Path $env:USERPROFILE 'Documents')
 }
 
+function Get-ChildFilesWithinDepth {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [Parameter(Mandatory = $true)][string]$Filter,
+        [ValidateRange(0, 20)][int]$MaxDepth = 6
+    )
+
+    # Windows PowerShell 5.1 has no Get-ChildItem -Depth parameter.
+    # Use a bounded breadth-first traversal and never follow junctions/symlinks.
+    $queue = New-Object 'System.Collections.Generic.Queue[object]'
+    $queue.Enqueue([pscustomobject]@{ Directory = $Path; Depth = 0 })
+    $skipNames = @('.git', 'node_modules', 'target', 'WindowsApps', 'System Volume Information')
+
+    while ($queue.Count -gt 0) {
+        $entry = $queue.Dequeue()
+        try {
+            Get-ChildItem -LiteralPath $entry.Directory -Filter $Filter -File -ErrorAction SilentlyContinue
+        } catch {
+            continue
+        }
+
+        if ($entry.Depth -ge $MaxDepth) { continue }
+        try {
+            $children = Get-ChildItem -LiteralPath $entry.Directory -Directory -ErrorAction SilentlyContinue
+            foreach ($child in $children) {
+                if ($skipNames -contains $child.Name) { continue }
+                if (($child.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
+                $queue.Enqueue([pscustomobject]@{
+                    Directory = $child.FullName
+                    Depth = $entry.Depth + 1
+                })
+            }
+        } catch {
+            Write-Verbose "Пропускаю недоступную вложенную папку: $($entry.Directory)"
+        }
+    }
+}
+
 $selected = $null
 foreach ($rule in $rules) {
     foreach ($root in $roots) {
@@ -115,7 +154,7 @@ foreach ($rule in $rules) {
         }
 
         $matches = @(
-            Get-ChildItem -LiteralPath $root -Filter $rule.FileName -File -Recurse -Depth 6 -ErrorAction SilentlyContinue |
+            Get-ChildFilesWithinDepth -Path $root -Filter $rule.FileName -MaxDepth 6 |
                 Where-Object {
                     $_.Length -ge $MinimumSizeBytes -and
                     -not [string]::Equals(
@@ -183,7 +222,9 @@ try {
         Write-Host 'Оригинал оставлен на месте; импорт завершён.' -ForegroundColor Green
     }
 
-    Write-Host "Импортировано: $destinationPath ($((Get-Item -LiteralPath $destinationPath).Length.ToString('N0')) байт)." -ForegroundColor Green
+    $destinationSize = (Get-Item -LiteralPath $destinationPath).Length
+    $destinationSizeText = $destinationSize.ToString('N0')
+    Write-Host ('Импортировано: {0} ({1} байт).' -f $destinationPath, $destinationSizeText) -ForegroundColor Green
 } catch {
     Remove-Item -LiteralPath $tempPath -Force -ErrorAction SilentlyContinue
     throw "Не удалось безопасно импортировать checkpoint: $($_.Exception.Message)"

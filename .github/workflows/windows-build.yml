@@ -7,6 +7,8 @@ concurrency:
 on:
   push:
     branches: [main, linux]
+  pull_request:
+    branches: [main]
   workflow_dispatch:
 
 permissions:
@@ -53,6 +55,76 @@ jobs:
           $ErrorActionPreference = 'Stop'
           .\tests\test_weight_import.ps1
 
+      - name: Verify the first-run bootstrap works in built-in Windows PowerShell 5.1
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $importer = Get-Content -LiteralPath '.\Import_Vertyshka_Weights.ps1' -Raw
+          if ($importer -match '(?i)-Depth\s+\d+') {
+              throw 'Checkpoint importer uses Get-ChildItem -Depth, which is not supported by Windows PowerShell 5.1.'
+          }
+          $powershell51 = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
+          if (-not (Test-Path -LiteralPath $powershell51)) {
+              throw 'Built-in Windows PowerShell 5.1 executable was not found.'
+          }
+          & $powershell51 -NoProfile -ExecutionPolicy Bypass -File '.\tests\test_weight_import.ps1'
+          if ($LASTEXITCODE -ne 0) { throw 'Checkpoint importer tests failed under Windows PowerShell 5.1.' }
+
+      - name: Test in-app installer update contract
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          .\tests\test_updater_contract.ps1
+
+      - name: Test first-install training and bundled corpus contract
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          .\tests\test_first_run_training_contract.ps1
+
+      - name: Set up Python for bundled training corpora
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Prepare starter Rust and Russian corpora for the one-file installer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $corpusRoot = Join-Path $PWD 'dist\corpus'
+          $workRoot = Join-Path $env:RUNNER_TEMP 'vertyshka-corpus-repos'
+          New-Item -ItemType Directory -Force -Path $corpusRoot, $workRoot | Out-Null
+          git --version
+          python -X utf8 .\prepare_data.py --only both --output-dir $corpusRoot --work-dir $workRoot --max-bytes 67108864
+          if ($LASTEXITCODE -ne 0) { throw 'Starter corpus generation failed; refusing to publish an installer that cannot train on first launch.' }
+          foreach ($name in @('rus_corpus.txt', 'rust_corpus.txt')) {
+              $file = Join-Path $corpusRoot $name
+              if (-not (Test-Path -LiteralPath $file -PathType Leaf) -or (Get-Item -LiteralPath $file).Length -lt 1048576) {
+                  throw "Starter corpus is missing or smaller than 1 MiB: $name"
+              }
+              $hash = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLowerInvariant()
+              Write-Host "$name : $((Get-Item -LiteralPath $file).Length) bytes SHA256=$hash"
+          }
+          $licenseRoot = Join-Path $corpusRoot 'source-licenses'
+          New-Item -ItemType Directory -Force -Path $licenseRoot | Out-Null
+          $licenseNames = @('LICENSE', 'LICENSE.md', 'LICENSE-MIT', 'LICENSE-APACHE', 'COPYING', 'NOTICE', 'README.md', 'info.csv')
+          foreach ($repoDirectory in (Get-ChildItem -LiteralPath $workRoot -Directory)) {
+              $repoLicenseDirectory = Join-Path $licenseRoot $repoDirectory.Name
+              $licenseFiles = @(Get-ChildItem -LiteralPath $repoDirectory.FullName -File |
+                  Where-Object { $licenseNames -contains $_.Name })
+              if ($licenseFiles.Count -gt 0) {
+                  New-Item -ItemType Directory -Force -Path $repoLicenseDirectory | Out-Null
+                  foreach ($licenseFile in $licenseFiles) {
+                      Copy-Item -LiteralPath $licenseFile.FullName -Destination $repoLicenseDirectory
+                  }
+              }
+          }
+          @(
+              'Source attribution for the bundled starter corpora.'
+              'Rust source repositories: TheAlgorithms/Rust, BurntSushi/ripgrep, tokio-rs/tokio, tokio-rs/axum, serde-rs/serde, clap-rs/clap, hyperium/hyper, rayon-rs/rayon, sharkdp/bat, sharkdp/fd, rust-lang/rust.'
+              'Russian literary source: d0rj/RusLit. Review info.csv and README.md for source-specific metadata.'
+              'License and source metadata files are preserved under this directory when present in the upstream repository.'
+          ) | Set-Content -LiteralPath (Join-Path $licenseRoot 'SOURCES.txt') -Encoding UTF8
 
       - name: Install stable Rust
         uses: dtolnay/rust-toolchain@stable
@@ -132,6 +204,13 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $dist = Join-Path $PWD 'dist'
           New-Item -ItemType Directory -Force -Path $dist | Out-Null
+          $corpusRoot = Join-Path $dist 'corpus'
+          foreach ($corpusName in @('rus_corpus.txt', 'rust_corpus.txt')) {
+              $corpusFile = Join-Path $corpusRoot $corpusName
+              if (-not (Test-Path -LiteralPath $corpusFile -PathType Leaf)) {
+                  throw "Required first-run training corpus is missing: $corpusFile"
+              }
+          }
 
           foreach ($mode in @('POCKET', 'FULL', '100M')) {
               $package = Join-Path $dist "Vertyshka_AI-Windows-x64-$mode"
@@ -202,6 +281,10 @@ jobs:
                   if (-not (Test-Path -LiteralPath $file)) { throw "Required package file is missing: $file" }
                   Copy-Item -LiteralPath $file -Destination $package
               }
+              foreach ($corpusName in @('rus_corpus.txt', 'rust_corpus.txt')) {
+                  Copy-Item -LiteralPath (Join-Path $corpusRoot $corpusName) -Destination $package
+              }
+              Copy-Item -LiteralPath (Join-Path $corpusRoot 'source-licenses') -Destination $package -Recurse -Force
 
               Set-Content -LiteralPath (Join-Path $package 'vertyshka-build-mode.txt') -Value $mode -Encoding Ascii
               Compress-Archive -Path (Join-Path $package '*') -DestinationPath (Join-Path $dist "Vertyshka_AI-Windows-x64-$mode.zip") -Force
@@ -212,6 +295,31 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           Copy-Item 'dist/Vertyshka_AI-Windows-x64-100M.zip' 'dist/Vertyshka_AI-Windows-x64.zip' -Force
+
+      - name: Install Inno Setup compiler
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $iscc = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'
+          if (-not (Test-Path -LiteralPath $iscc)) {
+              choco install innosetup -y --no-progress
+              if ($LASTEXITCODE -ne 0) { throw 'Inno Setup installation failed.' }
+          }
+          if (-not (Test-Path -LiteralPath $iscc)) {
+              throw "Inno Setup compiler not found: $iscc"
+          }
+          "VERTYSHKA_ISCC=$iscc" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Build single-file Windows installer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & $env:VERTYSHKA_ISCC "/DBuildNumber=$env:GITHUB_RUN_NUMBER" .\installer\Vertyshka_AI.iss
+          if ($LASTEXITCODE -ne 0) { throw 'Inno Setup compilation failed.' }
+          $setup = Join-Path $PWD 'dist\Vertyshka_AI_Setup.exe'
+          if (-not (Test-Path -LiteralPath $setup) -or (Get-Item -LiteralPath $setup).Length -lt 250000) {
+              throw 'The Windows installer was not produced or is too small.'
+          }
 
       - name: Upload default 100M package
         uses: actions/upload-artifact@v4
@@ -246,6 +354,14 @@ jobs:
           retention-days: 30
 
 
+      - name: Upload Windows installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: Vertyshka_AI-Setup
+          path: dist/Vertyshka_AI_Setup.exe
+          if-no-files-found: error
+          retention-days: 3
+
       - name: Publish latest Windows release for in-app updates
         if: github.ref == 'refs/heads/main'
         uses: softprops/action-gh-release@v2
@@ -255,10 +371,11 @@ jobs:
           name: Vertyshka_AI Windows ${{ github.run_number }}
           body: |
             Автоматическая стабильная Windows x64 сборка из main.
-            Основной профиль проекта — FULL 100M. Checkpoint и пользовательские корпуса в релиз не входят.
+            Основной профиль — FULL 100M. Installer содержит стартовые русские и Rust-корпуса; пользовательские checkpoint, изменённые корпуса, SFT, memory и workspace не перезаписываются. При первом запуске обучение автоматически продолжается до global step 50 000.
           make_latest: true
           files: |
             dist/Vertyshka_AI-Windows-x64.zip
+            dist/Vertyshka_AI_Setup.exe
             dist/Vertyshka_AI-Windows-x64-100M.zip
             dist/Vertyshka_AI-Windows-x64-FULL.zip
             dist/Vertyshka_AI-Windows-x64-POCKET.zip

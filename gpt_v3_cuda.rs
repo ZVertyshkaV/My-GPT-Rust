@@ -6192,7 +6192,18 @@ fn main() {
             }
             println!("Checkpoint {} несовместим или повреждён. Старая копия сохранена; создана новая модель.", BRAIN);
         } else {
-            println!("Checkpoint {} не найден. Будет создан новый checkpoint после первых шагов.", BRAIN);
+            println!("Checkpoint {} не найден. Будет создана новая модель.", BRAIN);
+            // Persist deterministic initial weights and zeroed Adam state before
+            // expensive first-run tokenization/training. A restart can then resume
+            // from global step 0 instead of reinitializing the network.
+            if args.iter().any(|a| a == "--auto-train-to") {
+                model.loss = 0.0;
+                if !model.save_report() {
+                    eprintln!("ОШИБКА: не удалось сохранить начальный checkpoint {}. Автообучение отменено.", BRAIN);
+                    return;
+                }
+                println!("INITIAL_CHECKPOINT_SAVED: {} (global step 0)", BRAIN);
+            }
         }
     }
 
@@ -6313,6 +6324,42 @@ fn main() {
 
     let mut last_prompt = String::new();
     let mut changed = false;
+
+    // A packaged Windows install resumes pretraining automatically until the
+    // configured global step. Existing checkpoints are loaded above, so this
+    // never resets trained weights and becomes a no-op after reaching target.
+    if let Some(pos) = args.iter().position(|a| a == "--auto-train-to") {
+        let target = args.get(pos + 1).and_then(|value| value.parse::<usize>().ok());
+        match target {
+            Some(target) if target > 0 && target <= MAX_STEPS => {
+                if model.t < target as u64 {
+                    let steps = target - model.t as usize;
+                    println!(
+                        "AUTO_TRAIN_START: global {} -> target {} ({} новых шагов)",
+                        model.t, target, steps
+                    );
+                    STOP_TRAINING.store(false, Ordering::Relaxed);
+                    gui_event("TRAIN_BEGIN");
+                    if let Some(data) = load_data(None) {
+                        let saved = model.train(&data, steps);
+                        if saved && !gpu::execution_failed() {
+                            changed = true;
+                            println!("AUTO_TRAIN_DONE: global step {} / {}", model.t, target);
+                        } else {
+                            eprintln!("AUTO_TRAIN_FAILED: обучение или сохранение завершилось ошибкой; global step {}.", model.t);
+                        }
+                    } else {
+                        eprintln!("AUTO_TRAIN_FAILED: не удалось загрузить оба учебных корпуса; обучение не запущено.");
+                    }
+                    gui_event("TRAIN_END");
+                } else {
+                    println!("AUTO_TRAIN_SKIPPED: global step {} уже достиг цели {}.", model.t, target);
+                }
+            }
+            _ => eprintln!("AUTO_TRAIN_FAILED: --auto-train-to ожидает число от 1 до {}.", MAX_STEPS),
+        }
+    }
+
     loop {
         print!("\n> ");
         let _ = io::stdout().flush();
