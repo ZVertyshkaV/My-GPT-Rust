@@ -14,8 +14,8 @@ using System.Windows.Forms;
 [assembly: AssemblyProduct("Vertyshka_AI")]
 [assembly: AssemblyCompany("Vertyshka_AI")]
 [assembly: AssemblyDescription("Локальная языковая модель на Rust и CUDA/cuBLAS")]
-[assembly: AssemblyVersion("2.0.0.0")]
-[assembly: AssemblyFileVersion("2.0.0.0")]
+[assembly: AssemblyVersion("2.1.0.0")]
+[assembly: AssemblyFileVersion("2.1.0.0")]
 
 namespace GPTDesktop
 {
@@ -81,7 +81,7 @@ namespace GPTDesktop
         {
             model100m = use100m;
             fullMode = full || use100m;
-            Text = "Vertyshka AI 2.0";
+            Text = "Vertyshka AI 2.1" + (model100m ? " · 100M" : (fullMode ? " · 50M" : " · POCKET"));
             StartPosition = FormStartPosition.CenterScreen;
             MinimumSize = new Size(1000, 680);
             Size = new Size(1380, 880);
@@ -168,7 +168,7 @@ namespace GPTDesktop
             logo.Location = new Point(2, 0);
             logo.AutoSize = true;
             brand.Controls.Add(logo);
-            var version = MakeLabel("AI 2.0  ·  RUST / CUDA", 8F, FontStyle.Bold, TextMuted);
+            var version = MakeLabel("AI 2.1  ·  RUST / CUDA", 8F, FontStyle.Bold, TextMuted);
             version.Location = new Point(5, 43);
             version.AutoSize = true;
             brand.Controls.Add(version);
@@ -430,6 +430,7 @@ namespace GPTDesktop
             toolbar.Controls.Add(MakeButton("Тест русского", CardAlt, delegate { SendEngineCommand("тест русский"); }));
             toolbar.Controls.Add(MakeButton("Статистика", CardAlt, delegate { SendEngineCommand("/статистика"); }));
             toolbar.Controls.Add(MakeButton("Помощь", CardAlt, delegate { SendEngineCommand("помощь"); }));
+            toolbar.Controls.Add(MakeButton("Обновить приложение → 100M", CardAlt, delegate { StartApplicationUpdate(); }));
             page.Controls.Add(toolbar);
 
             gpuDetails = MakeLabel("GPU ещё не проверена.", 9F, FontStyle.Regular, TextMuted);
@@ -785,13 +786,7 @@ namespace GPTDesktop
                     AppendConsole("Не найдены совместимые CUDA Runtime/cuBLAS DLL. Установи CUDA Toolkit с cuBLAS или добавь его bin в CUDA_PATH/PATH.", Red);
                     return;
                 }
-                string kernelDll = Path.Combine(baseDir, "vert_cuda_kernels.dll");
-                if (!File.Exists(kernelDll))
-                {
-                    SetEngineBadge("●  Движок: нет native CUDA kernels", Red);
-                    AppendConsole("Не найдена vert_cuda_kernels.dll рядом с Vertyshka_AI.exe. Пересобери приложение через build_desktop.ps1.", Red);
-                    return;
-                }
+                string kernelDll = ResolveEmbeddedKernel();
                 string currentPath = Environment.GetEnvironmentVariable("PATH") ?? "";
                 Environment.SetEnvironmentVariable("PATH", cudaBin + Path.PathSeparator + currentPath);
 
@@ -1202,6 +1197,44 @@ namespace GPTDesktop
             catch (Exception ex) { MessageBox.Show(ex.Message, "Папка проекта", MessageBoxButtons.OK, MessageBoxIcon.Error); }
         }
 
+        private void StartApplicationUpdate()
+        {
+            string updater = Path.Combine(baseDir, "Update_Vertyshka_AI.ps1");
+            if (!File.Exists(updater))
+            {
+                MessageBox.Show("В этой старой сборке нет встроенного обновления. Установи свежий пакет FULL 100M с GitHub.", "Обновление", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+
+            DialogResult answer = MessageBox.Show(
+                "Приложение загрузит последнюю проверенную сборку FULL 100M с GitHub.\n\nCheckpoint, корпуса, SFT-датасет и память будут сохранены. Перед обновлением движок завершит работу и сохранит checkpoint. Продолжить?",
+                "Обновление Vertyshka_AI",
+                MessageBoxButtons.YesNo,
+                MessageBoxIcon.Question
+            );
+            if (answer != DialogResult.Yes) return;
+
+            try
+            {
+                string powershell = Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.System),
+                    @"WindowsPowerShell\\v1.0\\powershell.exe"
+                );
+                if (!File.Exists(powershell)) powershell = "powershell.exe";
+                var psi = new ProcessStartInfo();
+                psi.FileName = powershell;
+                psi.Arguments = "-NoLogo -NoProfile -ExecutionPolicy Bypass -File \"" + updater + "\" -InstallDirectory \"" + baseDir + "\" -AppPid " + Process.GetCurrentProcess().Id.ToString() + " -Mode 100M";
+                psi.WorkingDirectory = baseDir;
+                psi.UseShellExecute = true;
+                Process.Start(psi);
+                Close();
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show("Не удалось запустить обновление: " + ex.Message, "Обновление", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+        }
+
         private string FindCudaBin()
         {
             var pairs = new[] {
@@ -1325,6 +1358,80 @@ namespace GPTDesktop
                         File.Replace(temporary, target, null);
                     else
                         File.Move(temporary, target);
+                }
+                finally { try { if (File.Exists(temporary)) File.Delete(temporary); } catch { } }
+            }
+            return target;
+        }
+
+        private string ResolveEmbeddedKernel()
+        {
+            string fallback = Path.Combine(baseDir, "vert_cuda_kernels.dll");
+            byte[] kernelBytes = null;
+            Assembly assembly = Assembly.GetExecutingAssembly();
+            using (Stream resource = assembly.GetManifestResourceStream("VertyshkaCudaKernels"))
+            {
+                if (resource != null)
+                {
+                    using (MemoryStream memory = new MemoryStream())
+                    {
+                        resource.CopyTo(memory);
+                        kernelBytes = memory.ToArray();
+                    }
+                }
+            }
+            if (kernelBytes == null)
+            {
+                if (File.Exists(fallback)) return fallback;
+                throw new FileNotFoundException("Внутри Vertyshka_AI.exe нет встроенных native CUDA kernels. Пересобери приложение.", fallback);
+            }
+
+            string hash;
+            using (SHA256 sha = SHA256.Create())
+            {
+                byte[] digest = sha.ComputeHash(kernelBytes);
+                StringBuilder hex = new StringBuilder(digest.Length * 2);
+                foreach (byte value in digest) hex.Append(value.ToString("x2"));
+                hash = hex.ToString();
+            }
+
+            string localRoot = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+            string kernelDir = Path.Combine(localRoot, "Vertyshka_AI", "kernels", hash);
+            Directory.CreateDirectory(kernelDir);
+            string target = Path.Combine(kernelDir, "vert_cuda_kernels.dll");
+            bool valid = false;
+            if (File.Exists(target))
+            {
+                try
+                {
+                    using (FileStream cached = File.OpenRead(target))
+                    using (SHA256 sha = SHA256.Create())
+                    {
+                        byte[] digest = sha.ComputeHash(cached);
+                        StringBuilder actual = new StringBuilder(digest.Length * 2);
+                        foreach (byte value in digest) actual.Append(value.ToString("x2"));
+                        valid = String.Equals(actual.ToString(), hash, StringComparison.OrdinalIgnoreCase);
+                    }
+                }
+                catch { valid = false; }
+            }
+            if (!valid)
+            {
+                string temporary = target + "." + Process.GetCurrentProcess().Id.ToString() + ".tmp";
+                try
+                {
+                    File.WriteAllBytes(temporary, kernelBytes);
+                    using (FileStream staged = File.OpenRead(temporary))
+                    using (SHA256 sha = SHA256.Create())
+                    {
+                        byte[] digest = sha.ComputeHash(staged);
+                        StringBuilder stagedHex = new StringBuilder(digest.Length * 2);
+                        foreach (byte value in digest) stagedHex.Append(value.ToString("x2"));
+                        if (!String.Equals(stagedHex.ToString(), hash, StringComparison.OrdinalIgnoreCase))
+                            throw new IOException("Хэш временной CUDA DLL не совпадает со встроенным ресурсом.");
+                    }
+                    if (File.Exists(target)) File.Replace(temporary, target, null);
+                    else File.Move(temporary, target);
                 }
                 finally { try { if (File.Exists(temporary)) File.Delete(temporary); } catch { } }
             }
