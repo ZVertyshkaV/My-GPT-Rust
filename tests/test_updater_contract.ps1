@@ -17,7 +17,7 @@ if ($gui.Contains('CheckForApplicationUpdateAsync();')) {
     throw 'Update checks must not run automatically during application startup.'
 }
 
-Assert-Contains $gui '/ExpectedBuild ' 'GUI does not pin the expected release build for the installer helper.'
+Assert-Contains $gui '-ExpectedBuild ' 'GUI does not pin the expected release build for the installer helper.'
 Assert-Contains $updater 'Vertyshka_AI_Setup.exe' 'Updater does not download the Inno Setup installer.'
 Assert-Contains $updater 'Get-FileHash' 'Updater does not verify the downloaded installer SHA-256.'
 Assert-Contains $updater '/VERYSILENT' 'Updater does not run the installer silently.'
