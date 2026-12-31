@@ -196,6 +196,10 @@ git pull --ff-only origin main
 
 Перед обновлением локальных изменений сначала сохрани свои незакоммиченные правки.
 
+В Windows-артефактах GitHub Actions профиль FULL 100M обозначен суффиксом `-100M`.
+Артефакт с суффиксом `-FULL` — это совместимая FULL 50M сборка, а не 100M.
+Основной пакет для обычной установки — `Vertyshka_AI-Windows-x64-DEFAULT-100M`.
+
 ### Сборка и запуск
 
 Из корня репозитория:
@@ -242,6 +246,15 @@ $env:VERTYSHKA_WEIGHTS_DIR = 'D:\\MyModels'
 Параметр `-MoveSource` у ручного импортера удаляет оригинал только после успешного
 копирования и проверки; автоматический запуск его не использует.
 
+### Обновление прямо из GUI
+
+В разделе «Диагностика» есть кнопка «Обновить приложение → 100M». Она скачивает
+последний Windows Release, проверяет SHA-256 ZIP, сохраняет резервную копию файлов
+приложения и обновляет программу до FULL 100M. Checkpoint, корпуса, `sft.jsonl`,
+`memory.txt` и `workspace` не заменяются. После установки приложение запускается
+повторно. Публикация Windows Release выполняется CI для `main`; если релиз ещё не
+опубликован, updater сообщит об этом.
+
 Можно отдельно собрать GUI без автоматического запуска:
 
 ```powershell
@@ -251,7 +264,7 @@ $env:VERTYSHKA_WEIGHTS_DIR = 'D:\\MyModels'
 .\build_desktop.ps1 -Model100M -NoLaunch
 ```
 
-`build_desktop.ps1` собирает Rust/CUDA engine, native kernel DLL и WinForms GUI `Vertyshka_AI.exe`. Rust engine встраивается в GUI как ресурс; отдельный `gpt_cuda.exe` является промежуточным артефактом сборки. Файл `vert_cuda_kernels.dll` должен находиться рядом с приложением. Также нужны словари, пользовательские корпуса/checkpoint и доступные CUDA Runtime/cuBLAS DLL.
+`build_desktop.ps1` собирает Rust/CUDA engine, native CUDA kernels и WinForms GUI `Vertyshka_AI.exe`. Rust engine и native kernels встраиваются в один EXE как ресурсы и извлекаются в локальный кеш с проверкой SHA-256. Рядом не нужны `gpt_cuda.exe` и `vert_cuda_kernels.dll`. Нужны словари, пользовательские корпуса/checkpoint и доступные CUDA Runtime/cuBLAS DLL.
 
 ### Данные Windows
 
