@@ -832,7 +832,10 @@ namespace GPTDesktop
                         " raw-файлов" + (String.IsNullOrEmpty(onlineSftTarget) ? "" : " и SFT JSONL") +
                         ". Они будут очищены и заменены прежними файлами только после успешного обучения.", Color.FromArgb(226, 179, 111));
                 else
+                {
                     AppendConsole("Файл состояния онлайн-очистки не содержит ожидающих данных; удаляю его.");
+                    if (File.Exists(OnlineLearningStatePath)) File.Delete(OnlineLearningStatePath);
+                }
             }
             catch (Exception ex)
             {
