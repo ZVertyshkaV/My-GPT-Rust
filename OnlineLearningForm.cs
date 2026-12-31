@@ -718,12 +718,21 @@ namespace GPTDesktop
             DownloadLimited(url, zipPath, currentArchiveLimit);
 
             int before = output.Files;
+            int visitedEntries = 0;
+            long expandedCandidateBytes = 0;
+            long maxExpandedCandidateBytes = Math.Min(1024L * MiB, output.MaxBytes * 3L);
             using (FileStream zipFile = File.OpenRead(zipPath))
             using (ZipArchive archive = new ZipArchive(zipFile, ZipArchiveMode.Read, false))
             {
                 foreach (ZipArchiveEntry entry in archive.Entries)
                 {
                     if (stopRequested) break;
+                    visitedEntries++;
+                    if (visitedEntries > 100000)
+                    {
+                        LogSafe(source.Repo + ": достигнут лимит 100 000 ZIP-записей; оставшиеся записи пропущены.");
+                        break;
+                    }
                     if (String.IsNullOrEmpty(entry.Name)) continue;
                     string path = entry.FullName.Replace('\\', '/');
                     string ext = Path.GetExtension(entry.Name);
@@ -731,19 +740,25 @@ namespace GPTDesktop
                     {
                         if (!String.Equals(ext, ".rs", StringComparison.OrdinalIgnoreCase) || IsSkippedRustPath(path)) continue;
                         if (entry.Length > 200000) continue;
+                        if (expandedCandidateBytes + entry.Length > maxExpandedCandidateBytes) break;
+                        expandedCandidateBytes += entry.Length;
                         string text;
                         try { text = ReadZipText(entry, 220000); }
                         catch { continue; }
                         AddCorpusText(output, text, 200, false);
+                        if (output.Bytes >= output.MaxBytes) break;
                     }
                     else
                     {
                         if (!String.Equals(ext, ".txt", StringComparison.OrdinalIgnoreCase)) continue;
                         if (entry.Length > 4L * MiB) continue;
+                        if (expandedCandidateBytes + entry.Length > maxExpandedCandidateBytes) break;
+                        expandedCandidateBytes += entry.Length;
                         string text;
                         try { text = ReadZipText(entry, 5L * MiB); }
                         catch { continue; }
                         AddCorpusText(output, text, 400, true);
+                        if (output.Bytes >= output.MaxBytes) break;
                     }
                 }
             }
