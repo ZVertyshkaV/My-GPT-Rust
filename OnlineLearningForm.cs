@@ -287,8 +287,8 @@ namespace GPTDesktop
                 {
                     if (success)
                     {
-                        AutoStartRaw = autoRaw.Checked && (producedRussian || producedRust);
-                        AutoStartSft = autoSft.Checked && producedSft;
+                        AutoStartRaw = !stopRequested && autoRaw.Checked && (producedRussian || producedRust);
+                        AutoStartSft = !stopRequested && autoSft.Checked && producedSft;
                     }
                     DialogResult = success ? DialogResult.OK : DialogResult.Cancel;
                 }
@@ -431,8 +431,8 @@ namespace GPTDesktop
             {
                 if (success)
                 {
-                    AutoStartRaw = autoRaw.Checked && (producedRussian || producedRust);
-                    AutoStartSft = autoSft.Checked && producedSft;
+                    AutoStartRaw = !stopRequested && autoRaw.Checked && (producedRussian || producedRust);
+                    AutoStartSft = !stopRequested && autoSft.Checked && producedSft;
                     DialogResult = DialogResult.OK;
                 }
                 else DialogResult = DialogResult.Cancel;
@@ -646,6 +646,11 @@ namespace GPTDesktop
                 sha = GetString(commit, "sha");
             }
             catch { }
+            if (String.IsNullOrEmpty(sha))
+            {
+                LogSafe("Пропуск " + source.Repo + ": не удалось получить commit SHA, источник не загружается без фиксации версии.");
+                return;
+            }
 
             string manifestSourceId = source.Repo + "#limit=" + output.MaxBytes.ToString(System.Globalization.CultureInfo.InvariantCulture);
             if (!String.IsNullOrEmpty(sha) && ManifestContains(manifestPath, "github", manifestSourceId, sha))
@@ -655,7 +660,7 @@ namespace GPTDesktop
             }
 
             string zipPath = Path.Combine(tempRoot, SafeName(source.Repo) + ".zip");
-            string url = "https://codeload.github.com/" + source.Repo + "/zip/refs/heads/" + Uri.EscapeDataString(branch);
+            string url = "https://codeload.github.com/" + source.Repo + "/zip/" + Uri.EscapeDataString(sha);
             if (totalNetworkBudgetRemaining <= 0) throw new InvalidDataException("Исчерпан общий лимит загрузки на этот запуск.");
             long currentArchiveLimit = Math.Min(maxArchiveBytes, totalNetworkBudgetRemaining);
             LogSafe("Скачиваю " + source.Repo + " (" + branch + "); остаток лимита: " +
@@ -696,8 +701,10 @@ namespace GPTDesktop
             int added = output.Files - before;
             LogSafe(source.Repo + ": добавлено файлов — " + added.ToString("N0") + ", всего в корпусе — " +
                 output.Bytes.ToString("N0") + " байт.");
-            if (!String.IsNullOrEmpty(sha) && added > 0)
+            if (!stopRequested && added > 0)
                 AppendManifest(manifestPath, "github", manifestSourceId, sha, actualLicense);
+            else if (stopRequested && added > 0)
+                LogSafe("Источник " + source.Repo + " обработан частично из-за остановки; manifest не обновлён.");
         }
 
         private bool IsSkippedRustPath(string path)
@@ -850,8 +857,10 @@ namespace GPTDesktop
                 try { File.Delete(outputPath); } catch { }
                 throw new InvalidDataException("Не получено ни одного пригодного русскоязычного диалога. Проверь доступность Dataset Viewer.");
             }
-            if (!String.IsNullOrEmpty(revision))
+            if (!String.IsNullOrEmpty(revision) && !stopRequested)
                 AppendManifest(manifestPath, "hf", manifestDatasetId, revision, "dataset card / MIT; проверьте upstream-состав");
+            else if (stopRequested)
+                LogSafe("SFT-загрузка остановлена; частичная выборка не помечена как полностью обработанная.");
             LogSafe("SFT: сформировано " + accepted.ToString("N0") + " диалогов.");
         }
 
