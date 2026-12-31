@@ -6,6 +6,14 @@ $installer = Get-Content -LiteralPath (Join-Path $root 'installer\Vertyshka_AI.i
 $importer = Get-Content -LiteralPath (Join-Path $root 'Import_Vertyshka_Weights.ps1') -Raw
 $workflow = Get-Content -LiteralPath (Join-Path $root '.github\workflows\windows-build.yml') -Raw
 
+foreach ($scriptName in @('Start_Vertyshka_AI.ps1', 'Import_Vertyshka_Weights.ps1', 'Update_Vertyshka_AI.ps1', 'Project_Manager.ps1')) {
+    $scriptPath = Join-Path $root $scriptName
+    $bytes = [System.IO.File]::ReadAllBytes($scriptPath)
+    if ($bytes.Length -lt 3 -or $bytes[0] -ne 0xEF -or $bytes[1] -ne 0xBB -or $bytes[2] -ne 0xBF) {
+        throw "$scriptName must be UTF-8 with BOM for Windows PowerShell 5.1."
+    }
+}
+
 function Assert-Contains {
     param([string]$Text, [string]$Value, [string]$Failure)
     if (-not $Text.Contains($Value)) { throw $Failure }
