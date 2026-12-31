@@ -93,6 +93,18 @@ namespace GPTDesktop
             Shown += delegate
             {
                 AppendChat("Система", "Запускаю локальный Rust-движок. Первый старт может занять несколько секунд.", TextMuted);
+                try
+                {
+                    EnsureEmbeddedFile("VertyshkaVocab", "vocab_v5.txt");
+                    EnsureEmbeddedFile("VertyshkaTokens", "tokens_v5.txt");
+                    EnsureEmbeddedFile("VertyshkaSftExample", "sft.example.jsonl");
+                }
+                catch (Exception ex)
+                {
+                    SetEngineBadge("●  Движок: ошибка ресурсов", Red);
+                    AppendConsole("Не удалось подготовить встроенные словари/ресурсы: " + ex.Message, Red);
+                    return;
+                }
                 StartEngine();
                 RefreshGpuAsync();
                 RefreshFiles();
@@ -1199,13 +1211,6 @@ namespace GPTDesktop
 
         private void StartApplicationUpdate()
         {
-            string updater = Path.Combine(baseDir, "Update_Vertyshka_AI.ps1");
-            if (!File.Exists(updater))
-            {
-                MessageBox.Show("В этой старой сборке нет встроенного обновления. Установи свежий пакет FULL 100M с GitHub.", "Обновление", MessageBoxButtons.OK, MessageBoxIcon.Information);
-                return;
-            }
-
             DialogResult answer = MessageBox.Show(
                 "Приложение загрузит последнюю проверенную сборку FULL 100M с GitHub.\n\nCheckpoint, корпуса, SFT-датасет и память будут сохранены. Перед обновлением движок завершит работу и сохранит checkpoint. Продолжить?",
                 "Обновление Vertyshka_AI",
@@ -1216,6 +1221,7 @@ namespace GPTDesktop
 
             try
             {
+                string updater = ResolveEmbeddedUpdater();
                 string powershell = Path.Combine(
                     Environment.GetFolderPath(Environment.SpecialFolder.System),
                     @"WindowsPowerShell\v1.0\powershell.exe"
@@ -1358,6 +1364,120 @@ namespace GPTDesktop
                         File.Replace(temporary, target, null);
                     else
                         File.Move(temporary, target);
+                }
+                finally { try { if (File.Exists(temporary)) File.Delete(temporary); } catch { } }
+            }
+            return target;
+        }
+
+        private void EnsureEmbeddedFile(string resourceName, string fileName)
+        {
+            Assembly assembly = Assembly.GetExecutingAssembly();
+            byte[] data;
+            using (Stream resource = assembly.GetManifestResourceStream(resourceName))
+            {
+                if (resource == null) throw new FileNotFoundException("В EXE отсутствует ресурс " + resourceName + ".");
+                using (MemoryStream memory = new MemoryStream())
+                {
+                    resource.CopyTo(memory);
+                    data = memory.ToArray();
+                }
+            }
+
+            string target = Path.Combine(baseDir, fileName);
+            bool same = false;
+            if (File.Exists(target))
+            {
+                try
+                {
+                    using (FileStream existing = File.OpenRead(target))
+                    using (SHA256 sha = SHA256.Create())
+                    {
+                        byte[] digest = sha.ComputeHash(existing);
+                        StringBuilder actual = new StringBuilder(digest.Length * 2);
+                        foreach (byte value in digest) actual.Append(value.ToString("x2"));
+                        using (SHA256 expectedSha = SHA256.Create())
+                        {
+                            byte[] expected = expectedSha.ComputeHash(data);
+                            StringBuilder expectedHex = new StringBuilder(expected.Length * 2);
+                            foreach (byte value in expected) expectedHex.Append(value.ToString("x2"));
+                            same = String.Equals(actual.ToString(), expectedHex.ToString(), StringComparison.OrdinalIgnoreCase);
+                        }
+                    }
+                }
+                catch { same = false; }
+            }
+            if (same) return;
+
+            string temporary = target + "." + Process.GetCurrentProcess().Id.ToString() + ".embedded.tmp";
+            try
+            {
+                File.WriteAllBytes(temporary, data);
+                if (File.Exists(target)) File.Replace(temporary, target, null);
+                else File.Move(temporary, target);
+            }
+            finally { try { if (File.Exists(temporary)) File.Delete(temporary); } catch { } }
+        }
+
+        private string ResolveEmbeddedUpdater()
+        {
+            Assembly assembly = Assembly.GetExecutingAssembly();
+            byte[] data;
+            using (Stream resource = assembly.GetManifestResourceStream("VertyshkaUpdater"))
+            {
+                if (resource == null) throw new FileNotFoundException("В EXE отсутствует встроенный модуль обновления.");
+                using (MemoryStream memory = new MemoryStream())
+                {
+                    resource.CopyTo(memory);
+                    data = memory.ToArray();
+                }
+            }
+
+            string hash;
+            using (SHA256 sha = SHA256.Create())
+            {
+                byte[] digest = sha.ComputeHash(data);
+                StringBuilder hex = new StringBuilder(digest.Length * 2);
+                foreach (byte value in digest) hex.Append(value.ToString("x2"));
+                hash = hex.ToString();
+            }
+            string localRoot = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+            string updaterDir = Path.Combine(localRoot, "Vertyshka_AI", "updaters", hash);
+            Directory.CreateDirectory(updaterDir);
+            string target = Path.Combine(updaterDir, "Update_Vertyshka_AI.ps1");
+            bool valid = false;
+            if (File.Exists(target))
+            {
+                try
+                {
+                    using (FileStream existing = File.OpenRead(target))
+                    using (SHA256 sha = SHA256.Create())
+                    {
+                        byte[] digest = sha.ComputeHash(existing);
+                        StringBuilder actual = new StringBuilder(digest.Length * 2);
+                        foreach (byte value in digest) actual.Append(value.ToString("x2"));
+                        valid = String.Equals(actual.ToString(), hash, StringComparison.OrdinalIgnoreCase);
+                    }
+                }
+                catch { valid = false; }
+            }
+            if (!valid)
+            {
+                string temporary = target + "." + Process.GetCurrentProcess().Id.ToString() + ".tmp";
+                try
+                {
+                    File.WriteAllBytes(temporary, data);
+                    using (FileStream staged = File.OpenRead(temporary))
+                    using (SHA256 sha = SHA256.Create())
+                    {
+                        byte[] digest = sha.ComputeHash(staged);
+                        StringBuilder actual = new StringBuilder(digest.Length * 2);
+                        foreach (byte value in digest) actual.Append(value.ToString("x2"));
+                        if (!String.Equals(actual.ToString(), hash, StringComparison.OrdinalIgnoreCase))
+                            throw new IOException("Хэш встроенного обновлятора не совпадает.");
+                    }
+                    if (File.Exists(target)) File.Replace(temporary, target, null);
+                    else File.Move(temporary, target);
                 }
                 finally { try { if (File.Exists(temporary)) File.Delete(temporary); } catch { } }
             }
