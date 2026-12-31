@@ -79,6 +79,7 @@ namespace GPTDesktop
         private long lastGlobalStep;
         private string cachedTokenizerFingerprint;
         private bool tokenizerFingerprintLoaded;
+        private bool updateCheckRunning;
 
         public MainForm(bool full, bool use100m)
         {
@@ -114,7 +115,6 @@ namespace GPTDesktop
                 uiTimer.Interval = 5000;
                 uiTimer.Tick += delegate { RefreshFiles(); UpdateEngineBadge(); };
                 uiTimer.Start();
-                CheckForApplicationUpdateAsync();
             };
             FormClosing += OnFormClosing;
         }
@@ -446,7 +446,7 @@ namespace GPTDesktop
             toolbar.Controls.Add(MakeButton("Тест русского", CardAlt, delegate { SendEngineCommand("тест русский"); }));
             toolbar.Controls.Add(MakeButton("Статистика", CardAlt, delegate { SendEngineCommand("/статистика"); }));
             toolbar.Controls.Add(MakeButton("Помощь", CardAlt, delegate { SendEngineCommand("помощь"); }));
-            toolbar.Controls.Add(MakeButton("Обновить приложение → 100M", CardAlt, delegate { StartApplicationUpdate(); }));
+            toolbar.Controls.Add(MakeButton("Проверить обновления", CardAlt, delegate { CheckForApplicationUpdateAsync(true); }));
             page.Controls.Add(toolbar);
 
             gpuDetails = MakeLabel("GPU ещё не проверена.", 9F, FontStyle.Regular, TextMuted);
@@ -1642,11 +1642,27 @@ namespace GPTDesktop
             catch { return 0; }
         }
 
-        private void CheckForApplicationUpdateAsync()
+        private void CheckForApplicationUpdateAsync(bool showNoUpdate)
         {
-            int installedBuild = GetEmbeddedBuildNumber();
-            if (installedBuild <= 0) return; // Local developer builds do not nag about releases.
+            if (updateCheckRunning || closing || IsDisposed) return;
 
+            int installedBuild = GetEmbeddedBuildNumber();
+            if (installedBuild <= 0)
+            {
+                if (showNoUpdate)
+                {
+                    MessageBox.Show(
+                        "Эта сборка не содержит номера релизной версии. Установи релизный Vertyshka_AI_Setup.exe, чтобы проверять обновления прямо из приложения.",
+                        "Проверка обновлений",
+                        MessageBoxButtons.OK,
+                        MessageBoxIcon.Information
+                    );
+                }
+                return;
+            }
+
+            updateCheckRunning = true;
+            UseWaitCursor = true;
             ThreadPool.QueueUserWorkItem(delegate(object state)
             {
                 try
@@ -1657,8 +1673,9 @@ namespace GPTDesktop
                     request.Method = "GET";
                     request.UserAgent = "Vertyshka_AI-UpdateCheck";
                     request.Accept = "application/vnd.github+json";
-                    request.Timeout = 8000;
-                    request.ReadWriteTimeout = 8000;
+                    request.Timeout = 15000;
+                    request.ReadWriteTimeout = 15000;
+
                     string json;
                     using (var response = (System.Net.HttpWebResponse)request.GetResponse())
                     using (var reader = new StreamReader(response.GetResponseStream(), Encoding.UTF8))
@@ -1666,67 +1683,100 @@ namespace GPTDesktop
                         json = reader.ReadToEnd();
                     }
 
-                    Match tag = Regex.Match(json, "\"tag_name\"\\s*:\\s*\"windows-build-(\\d+)\"");
+                    Match tag = Regex.Match(json, "\\"tag_name\\"\\s*:\\s*\\"windows-build-(\\d+)\\"");
                     int availableBuild;
-                    if (!tag.Success || !Int32.TryParse(tag.Groups[1].Value, out availableBuild) || availableBuild <= installedBuild)
-                        return;
+                    if (!tag.Success || !Int32.TryParse(tag.Groups[1].Value, out availableBuild))
+                        throw new InvalidDataException("GitHub не вернул корректный номер стабильной Windows-сборки.");
 
                     BeginInvoke((MethodInvoker)delegate
                     {
+                        updateCheckRunning = false;
+                        UseWaitCursor = false;
                         if (closing || IsDisposed) return;
+
+                        if (availableBuild <= installedBuild)
+                        {
+                            if (showNoUpdate)
+                            {
+                                MessageBox.Show(
+                                    "Обновлений нет. У тебя установлена последняя версия (build " + installedBuild.ToString() + ").",
+                                    "Vertyshka_AI обновлена",
+                                    MessageBoxButtons.OK,
+                                    MessageBoxIcon.Information
+                                );
+                            }
+                            return;
+                        }
+
                         DialogResult answer = MessageBox.Show(
-                            "На GitHub опубликована новая сборка Vertyshka_AI (build " + availableBuild.ToString() + "). Установленная сборка: " + installedBuild.ToString() + ".\n\nОбновить приложение до FULL 100M сейчас? Checkpoint и пользовательские данные сохраняются.",
+                            "Доступно обновление Vertyshka_AI.\\n\\nУстановленная сборка: " + installedBuild.ToString() +
+                            "\\nНовая сборка: " + availableBuild.ToString() +
+                            "\\n\\nСкачать установщик с GitHub и установить обновление? " +
+                            "Checkpoint, корпуса, SFT, память и рабочая папка сохраняются.",
                             "Доступно обновление Vertyshka_AI",
                             MessageBoxButtons.YesNo,
                             MessageBoxIcon.Information
                         );
-                        if (answer == DialogResult.Yes) StartApplicationUpdate(false);
+                        if (answer == DialogResult.Yes) StartApplicationUpdate(availableBuild);
                     });
                 }
-                catch
+                catch (Exception ex)
                 {
-                    // Offline use must not be interrupted by a failed update check.
+                    try
+                    {
+                        BeginInvoke((MethodInvoker)delegate
+                        {
+                            updateCheckRunning = false;
+                            UseWaitCursor = false;
+                            if (closing || IsDisposed) return;
+                            MessageBox.Show(
+                                "Не удалось проверить обновления GitHub. Проверь подключение к интернету и повтори попытку.\\n\\n" + ex.Message,
+                                "Ошибка проверки обновлений",
+                                MessageBoxButtons.OK,
+                                MessageBoxIcon.Warning
+                            );
+                        });
+                    }
+                    catch
+                    {
+                        updateCheckRunning = false;
+                    }
                 }
             });
         }
 
-        private void StartApplicationUpdate()
+        private void StartApplicationUpdate(int expectedBuild)
         {
-            StartApplicationUpdate(true);
-        }
-
-        private void StartApplicationUpdate(bool askBeforeInstall)
-        {
-            if (askBeforeInstall)
-            {
-                DialogResult answer = MessageBox.Show(
-                    "Приложение загрузит последнюю проверенную сборку FULL 100M с GitHub.\n\nCheckpoint, корпуса, SFT-датасет и память будут сохранены. Перед обновлением движок завершит работу и сохранит checkpoint. Продолжить?",
-                    "Обновление Vertyshka_AI",
-                    MessageBoxButtons.YesNo,
-                    MessageBoxIcon.Question
-                );
-                if (answer != DialogResult.Yes) return;
-            }
-
             try
             {
                 string updater = ResolveEmbeddedUpdater();
                 string powershell = Path.Combine(
                     Environment.GetFolderPath(Environment.SpecialFolder.System),
-                    @"WindowsPowerShell\v1.0\powershell.exe"
+                    @"WindowsPowerShell\\v1.0\\powershell.exe"
                 );
                 if (!File.Exists(powershell)) powershell = "powershell.exe";
+
                 var psi = new ProcessStartInfo();
                 psi.FileName = powershell;
-                psi.Arguments = "-NoLogo -NoProfile -ExecutionPolicy Bypass -File \"" + updater + "\" -InstallDirectory \"" + baseDir + "\" -AppPid " + Process.GetCurrentProcess().Id.ToString() + " -Mode 100M";
+                psi.Arguments = "-NoLogo -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File \\"" +
+                    updater + "\\" -InstallDirectory \\"" + baseDir + "\\" -AppPid " +
+                    Process.GetCurrentProcess().Id.ToString() + " -ExpectedBuild " + expectedBuild.ToString() + " -Mode 100M";
                 psi.WorkingDirectory = baseDir;
                 psi.UseShellExecute = true;
+                psi.WindowStyle = ProcessWindowStyle.Hidden;
                 Process.Start(psi);
+
+                MessageBox.Show(
+                    "Приложение закроется, сохранит checkpoint и автоматически запустит установщик. Дальше вручную открывать или заменять файлы не потребуется.",
+                    "Установка обновления",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Information
+                );
                 Close();
             }
             catch (Exception ex)
             {
-                MessageBox.Show("Не удалось запустить обновление: " + ex.Message, "Обновление", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                MessageBox.Show("Не удалось запустить установщик обновления: " + ex.Message, "Обновление", MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
         }
 
