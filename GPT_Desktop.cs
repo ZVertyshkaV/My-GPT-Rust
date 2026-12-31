@@ -1397,27 +1397,62 @@ namespace GPTDesktop
         [STAThread]
         private static void Main(string[] args)
         {
+            // The desktop app defaults to FULL 100M. Packaged build metadata
+            // selects POCKET/FULL 50M/100M, and explicit CLI switches take priority.
             bool full = false;
-            bool model100m = false;
+            bool model100m = true;
+            bool modeArgument = false;
             if (args != null)
             {
                 foreach (string arg in args)
                 {
-                    if (String.Equals(arg, "-full", StringComparison.OrdinalIgnoreCase)) full = true;
-                    if (String.Equals(arg, "-100m", StringComparison.OrdinalIgnoreCase)) model100m = true;
+                    if (String.Equals(arg, "-pocket", StringComparison.OrdinalIgnoreCase))
+                    {
+                        full = false;
+                        model100m = false;
+                        modeArgument = true;
+                    }
+                    else if (String.Equals(arg, "-full", StringComparison.OrdinalIgnoreCase))
+                    {
+                        full = true;
+                        model100m = false;
+                        modeArgument = true;
+                    }
+                    else if (String.Equals(arg, "-100m", StringComparison.OrdinalIgnoreCase))
+                    {
+                        full = true;
+                        model100m = true;
+                        modeArgument = true;
+                    }
                 }
             }
-            string modeFile = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "vertyshka-build-mode.txt");
-            try
+            if (!modeArgument)
             {
-                if (File.Exists(modeFile))
+                string modeFile = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "vertyshka-build-mode.txt");
+                try
                 {
-                    string builtMode = File.ReadAllText(modeFile).Trim();
-                    if (String.Equals(builtMode, "100M", StringComparison.OrdinalIgnoreCase)) model100m = true;
-                    if (String.Equals(builtMode, "FULL", StringComparison.OrdinalIgnoreCase)) full = true;
+                    if (File.Exists(modeFile))
+                    {
+                        string builtMode = File.ReadAllText(modeFile).Trim();
+                        if (String.Equals(builtMode, "POCKET", StringComparison.OrdinalIgnoreCase))
+                        {
+                            full = false;
+                            model100m = false;
+                        }
+                        else if (String.Equals(builtMode, "FULL", StringComparison.OrdinalIgnoreCase))
+                        {
+                            full = true;
+                            model100m = false;
+                        }
+                        else if (String.Equals(builtMode, "100M", StringComparison.OrdinalIgnoreCase))
+                        {
+                            full = true;
+                            model100m = true;
+                        }
+                    }
                 }
+                catch { }
             }
-            catch { }
             if (model100m) full = true;
             bool createdNewInstance;
             using (Mutex instance = new Mutex(true, "Local\\Vertyshka_AI_GUI", out createdNewInstance))
