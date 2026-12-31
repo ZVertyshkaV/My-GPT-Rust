@@ -61,6 +61,35 @@ jobs:
           $ErrorActionPreference = 'Stop'
           .\tests\test_updater_contract.ps1
 
+      - name: Test first-install training and bundled corpus contract
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          .\tests\test_first_run_training_contract.ps1
+
+      - name: Set up Python for bundled training corpora
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Prepare starter Rust and Russian corpora for the one-file installer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $corpusRoot = Join-Path $PWD 'dist\corpus'
+          $workRoot = Join-Path $env:RUNNER_TEMP 'vertyshka-corpus-repos'
+          New-Item -ItemType Directory -Force -Path $corpusRoot, $workRoot | Out-Null
+          git --version
+          python .\prepare_data.py --only both --output-dir $corpusRoot --work-dir $workRoot --max-bytes 67108864
+          if ($LASTEXITCODE -ne 0) { throw 'Starter corpus generation failed; refusing to publish an installer that cannot train on first launch.' }
+          foreach ($name in @('rus_corpus.txt', 'rust_corpus.txt')) {
+              $file = Join-Path $corpusRoot $name
+              if (-not (Test-Path -LiteralPath $file -PathType Leaf) -or (Get-Item -LiteralPath $file).Length -lt 1048576) {
+                  throw "Starter corpus is missing or smaller than 1 MiB: $name"
+              }
+              $hash = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLowerInvariant()
+              Write-Host "$name : $((Get-Item -LiteralPath $file).Length) bytes SHA256=$hash"
+          }
 
       - name: Install stable Rust
         uses: dtolnay/rust-toolchain@stable
@@ -140,6 +169,13 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $dist = Join-Path $PWD 'dist'
           New-Item -ItemType Directory -Force -Path $dist | Out-Null
+          $corpusRoot = Join-Path $dist 'corpus'
+          foreach ($corpusName in @('rus_corpus.txt', 'rust_corpus.txt')) {
+              $corpusFile = Join-Path $corpusRoot $corpusName
+              if (-not (Test-Path -LiteralPath $corpusFile -PathType Leaf)) {
+                  throw "Required first-run training corpus is missing: $corpusFile"
+              }
+          }
 
           foreach ($mode in @('POCKET', 'FULL', '100M')) {
               $package = Join-Path $dist "Vertyshka_AI-Windows-x64-$mode"
@@ -209,6 +245,9 @@ jobs:
               foreach ($file in $files) {
                   if (-not (Test-Path -LiteralPath $file)) { throw "Required package file is missing: $file" }
                   Copy-Item -LiteralPath $file -Destination $package
+              }
+              foreach ($corpusName in @('rus_corpus.txt', 'rust_corpus.txt')) {
+                  Copy-Item -LiteralPath (Join-Path $corpusRoot $corpusName) -Destination $package
               }
 
               Set-Content -LiteralPath (Join-Path $package 'vertyshka-build-mode.txt') -Value $mode -Encoding Ascii
@@ -296,7 +335,7 @@ jobs:
           name: Vertyshka_AI Windows ${{ github.run_number }}
           body: |
             Автоматическая стабильная Windows x64 сборка из main.
-            Основной профиль проекта — FULL 100M. Checkpoint и пользовательские корпуса в релиз не входят. Для первой установки и обновления используй Vertyshka_AI_Setup.exe.
+            Основной профиль — FULL 100M. Installer содержит стартовые русские и Rust-корпуса; пользовательские checkpoint, изменённые корпуса, SFT, memory и workspace не перезаписываются. При первом запуске обучение автоматически продолжается до global step 50 000.
           make_latest: true
           files: |
             dist/Vertyshka_AI-Windows-x64.zip
