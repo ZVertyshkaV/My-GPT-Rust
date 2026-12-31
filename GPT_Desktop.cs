@@ -90,6 +90,7 @@ namespace GPTDesktop
         private ulong onlineTrainingStartStep;
         private int pendingOnlineSftSteps;
         private string pendingOnlineSftFile;
+        private string OnlineLearningStatePath { get { return Path.Combine(baseDir, "online_learning_pending.txt"); } }
 
         public MainForm(bool full, bool use100m)
         {
@@ -104,6 +105,7 @@ namespace GPTDesktop
             Font = new Font("Segoe UI", 9F);
             AutoScaleMode = AutoScaleMode.Dpi;
             BuildLayout();
+            LoadOnlineTrainingState();
             Shown += delegate
             {
                 AppendChat("Система", "Запускаю локальный Rust-движок. Первый старт может занять несколько секунд.", TextMuted);
@@ -561,6 +563,7 @@ namespace GPTDesktop
                 onlineSftBackup = form.ProducedSft ? form.SftBackupPath : null;
                 onlineCleanupRequested = form.CleanupAfterTraining;
                 if (form.ProducedSft && sftFile != null) sftFile.Text = form.SftFileName;
+                PersistOnlineTrainingState();
                 RefreshFiles();
 
                 bool startRaw = form.AutoStartRaw &&
@@ -706,6 +709,7 @@ namespace GPTDesktop
             onlineCorpusTargets.Clear();
             onlineCorpusBackups.Clear();
             cleanupOnlineRawAfterTrain = false;
+            PersistOnlineTrainingState();
             RefreshFiles();
         }
 
@@ -715,7 +719,111 @@ namespace GPTDesktop
             onlineSftTarget = null;
             onlineSftBackup = null;
             cleanupOnlineSftAfterTrain = false;
+            PersistOnlineTrainingState();
             RefreshFiles();
+        }
+
+        private string EncodeStatePath(string value)
+        {
+            return String.IsNullOrEmpty(value) ? "" : Convert.ToBase64String(Encoding.UTF8.GetBytes(value));
+        }
+
+        private string DecodeStatePath(string value)
+        {
+            return String.IsNullOrEmpty(value) ? "" : Encoding.UTF8.GetString(Convert.FromBase64String(value));
+        }
+
+        private void PersistOnlineTrainingState()
+        {
+            try
+            {
+                if (!onlineCleanupRequested || (onlineCorpusTargets.Count == 0 && String.IsNullOrEmpty(onlineSftTarget)))
+                {
+                    if (File.Exists(OnlineLearningStatePath)) File.Delete(OnlineLearningStatePath);
+                    return;
+                }
+                var lines = new List<string>();
+                lines.Add("VERTYSHKA_ONLINE_STATE_V1");
+                lines.Add("CLEANUP\t1");
+                foreach (string target in onlineCorpusTargets)
+                {
+                    string backup;
+                    onlineCorpusBackups.TryGetValue(target, out backup);
+                    lines.Add("RAW\t" + EncodeStatePath(target) + "\t" + EncodeStatePath(backup));
+                }
+                if (!String.IsNullOrEmpty(onlineSftTarget))
+                    lines.Add("SFT\t" + EncodeStatePath(onlineSftTarget) + "\t" + EncodeStatePath(onlineSftBackup));
+                string temp = OnlineLearningStatePath + ".tmp";
+                File.WriteAllLines(temp, lines.ToArray(), new UTF8Encoding(false));
+                if (File.Exists(OnlineLearningStatePath)) File.Delete(OnlineLearningStatePath);
+                File.Move(temp, OnlineLearningStatePath);
+            }
+            catch (Exception ex)
+            {
+                AppendConsole("Не удалось сохранить состояние онлайн-очистки: " + ex.Message +
+                    ". Загруженные данные не удаляются автоматически после перезапуска.", Red);
+            }
+        }
+
+        private void LoadOnlineTrainingState()
+        {
+            if (!File.Exists(OnlineLearningStatePath)) return;
+            try
+            {
+                string[] lines = File.ReadAllLines(OnlineLearningStatePath, Encoding.UTF8);
+                if (lines.Length == 0 || lines[0] != "VERTYSHKA_ONLINE_STATE_V1")
+                    throw new InvalidDataException("неизвестный формат файла");
+                onlineCorpusTargets.Clear();
+                onlineCorpusBackups.Clear();
+                onlineSftTarget = null;
+                onlineSftBackup = null;
+                onlineCleanupRequested = false;
+                foreach (string line in lines)
+                {
+                    string[] parts = line.Split('\t');
+                    if (parts.Length < 2) continue;
+                    if (parts[0] == "CLEANUP" && parts[1] == "1")
+                        onlineCleanupRequested = true;
+                    else if ((parts[0] == "RAW" || parts[0] == "SFT") && parts.Length >= 3)
+                    {
+                        string target = DecodeStatePath(parts[1]);
+                        string backup = DecodeStatePath(parts[2]);
+                        if (String.IsNullOrEmpty(target)) continue;
+                        if (!String.Equals(Path.GetDirectoryName(Path.GetFullPath(target)),
+                            Path.GetFullPath(baseDir).TrimEnd(Path.DirectorySeparatorChar),
+                            StringComparison.OrdinalIgnoreCase))
+                            throw new InvalidDataException("путь онлайн-данных находится вне папки приложения");
+                        if (parts[0] == "RAW")
+                        {
+                            onlineCorpusTargets.Add(target);
+                            onlineCorpusBackups[target] = backup;
+                        }
+                        else
+                        {
+                            onlineSftTarget = target;
+                            onlineSftBackup = backup;
+                        }
+                    }
+                }
+                if (onlineSftTarget != null && sftFile != null)
+                    sftFile.Text = Path.GetFileName(onlineSftTarget);
+                if (onlineCleanupRequested && (onlineCorpusTargets.Count > 0 || !String.IsNullOrEmpty(onlineSftTarget)))
+                    AppendConsole("Восстановлено состояние онлайн-данных: " + onlineCorpusTargets.Count.ToString() +
+                        " raw-файлов" + (String.IsNullOrEmpty(onlineSftTarget) ? "" : " и SFT JSONL") +
+                        ". Они будут очищены и заменены прежними файлами только после успешного обучения.", Color.FromArgb(226, 179, 111));
+                else
+                    AppendConsole("Файл состояния онлайн-очистки не содержит ожидающих данных; удаляю его.");
+            }
+            catch (Exception ex)
+            {
+                onlineCorpusTargets.Clear();
+                onlineCorpusBackups.Clear();
+                onlineSftTarget = null;
+                onlineSftBackup = null;
+                onlineCleanupRequested = false;
+                AppendConsole("Не удалось прочитать состояние онлайн-очистки: " + ex.Message +
+                    ". Ничего не удаляю; проверь online_learning_pending.txt вручную.", Red);
+            }
         }
 
         private long ExpectedCheckpointParameters()
