@@ -940,6 +940,9 @@ namespace GPTDesktop
                 string content = GetString(message, "content");
                 if (String.IsNullOrWhiteSpace(content) || content.Length > 32768) continue;
                 content = content.Replace("\0", "").Trim();
+                content = Regex.Replace(content, @"[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}", "[email redacted]", RegexOptions.IgnoreCase);
+                content = Regex.Replace(content, @"(?<!\d)(?:\+?7|8)[\s().-]*\d{3}[\s().-]*\d{3}[\s().-]*\d{2}[\s().-]*\d{2}(?!\d)", "[phone redacted]");
+                content = Regex.Replace(content, @"(?i)(паспорт|снилс|инн)\s*[:№]?\s*[0-9 -]{8,}", "$1 [redacted]");
                 if (content.Length < 2) continue;
                 if (messages.Count > 0 && messages[messages.Count - 1].Key == role)
                 {
