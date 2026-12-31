@@ -1683,7 +1683,7 @@ namespace GPTDesktop
                         json = reader.ReadToEnd();
                     }
 
-                    Match tag = Regex.Match(json, "\\"tag_name\\"\\s*:\\s*\\"windows-build-(\\d+)\\"");
+                    Match tag = Regex.Match(json, "\"tag_name\"\\s*:\\s*\"windows-build-(\\d+)\"");
                     int availableBuild;
                     if (!tag.Success || !Int32.TryParse(tag.Groups[1].Value, out availableBuild))
                         throw new InvalidDataException("GitHub не вернул корректный номер стабильной Windows-сборки.");
@@ -1752,14 +1752,14 @@ namespace GPTDesktop
                 string updater = ResolveEmbeddedUpdater();
                 string powershell = Path.Combine(
                     Environment.GetFolderPath(Environment.SpecialFolder.System),
-                    @"WindowsPowerShell\\v1.0\\powershell.exe"
+                    @"WindowsPowerShell\v1.0\powershell.exe"
                 );
                 if (!File.Exists(powershell)) powershell = "powershell.exe";
 
                 var psi = new ProcessStartInfo();
                 psi.FileName = powershell;
-                psi.Arguments = "-NoLogo -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File \\"" +
-                    updater + "\\" -InstallDirectory \\"" + baseDir + "\\" -AppPid " +
+                psi.Arguments = "-NoLogo -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File \"" +
+                    updater + "\" -InstallDirectory \"" + baseDir + "\" -AppPid " +
                     Process.GetCurrentProcess().Id.ToString() + " -ExpectedBuild " + expectedBuild.ToString() + " -Mode 100M";
                 psi.WorkingDirectory = baseDir;
                 psi.UseShellExecute = true;
