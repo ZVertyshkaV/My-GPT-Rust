@@ -41,16 +41,20 @@ Name: "russian"; MessagesFile: "compiler:Languages\Russian.isl"
 Name: "desktopicon"; Description: "Создать ярлык на рабочем столе"; GroupDescription: "Дополнительные задачи:"; Flags: unchecked
 
 [Files]
-; Только файлы приложения. Checkpoint, корпуса, SFT, memory и workspace в установщик не входят.
+; Приложение и стартовые raw-корпуса. onlyifdoesntexist сохраняет локальные
+; корпуса при повторной установке и обновлениях. Checkpoint/SFT/memory/workspace
+; никогда не включаются в установщик.
 Source: "..\dist\Vertyshka_AI-Windows-x64-100M\Vertyshka_AI.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\dist\Vertyshka_AI-Windows-x64-100M\Start_Vertyshka_AI.ps1"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\dist\Vertyshka_AI-Windows-x64-100M\Import_Vertyshka_Weights.ps1"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\dist\Vertyshka_AI-Windows-x64-100M\README_DESKTOP_RU.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\dist\Vertyshka_AI-Windows-x64-100M\vertyshka-build-mode.txt"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\dist\Vertyshka_AI-Windows-x64-100M\rus_corpus.txt"; DestDir: "{app}"; Flags: onlyifdoesntexist
+Source: "..\dist\Vertyshka_AI-Windows-x64-100M\rust_corpus.txt"; DestDir: "{app}"; Flags: onlyifdoesntexist
 
 [Icons]
-Name: "{autoprograms}\Vertyshka_AI"; Filename: "{app}\Vertyshka_AI.exe"; WorkingDir: "{app}"
-Name: "{autodesktop}\Vertyshka_AI"; Filename: "{app}\Vertyshka_AI.exe"; WorkingDir: "{app}"; Tasks: desktopicon
+Name: "{autoprograms}\Vertyshka_AI"; Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\Start_Vertyshka_AI.ps1"""; WorkingDir: "{app}"; IconFilename: "{app}\Vertyshka_AI.exe"
+Name: "{autodesktop}\Vertyshka_AI"; Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\Start_Vertyshka_AI.ps1"""; WorkingDir: "{app}"; IconFilename: "{app}\Vertyshka_AI.exe"; Tasks: desktopicon
 
 [Run]
-Filename: "{app}\Vertyshka_AI.exe"; Description: "Запустить Vertyshka_AI"; WorkingDir: "{app}"; Flags: postinstall nowait skipifsilent
+Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\Start_Vertyshka_AI.ps1"""; Description: "Запустить Vertyshka_AI"; WorkingDir: "{app}"; Flags: postinstall nowait skipifsilent
