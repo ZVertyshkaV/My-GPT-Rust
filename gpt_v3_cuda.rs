@@ -4534,7 +4534,7 @@ fn t_workspace_search_query_guard() -> bool {
     let valid = workspace_search_query(&args).map(|q| q == "CUDA").unwrap_or(false);
     args.insert("query".to_string(), JsonValue::String("   ".to_string()));
     let empty = workspace_search_query(&args).is_err();
-    args.insert("query".to_string(), JsonValue::String("bad\\nquery".to_string()));
+    args.insert("query".to_string(), JsonValue::String(String::from_utf8(vec![98,97,100,10,113,117,101,114,121]).unwrap()));
     let control = workspace_search_query(&args).is_err();
     args.insert("query".to_string(), JsonValue::String("x".repeat(257)));
     let too_long = workspace_search_query(&args).is_err();
@@ -4929,23 +4929,23 @@ fn search_workspace_files(query: &str) -> Result<String, String> {
             if !line.to_lowercase().contains(&needle) { continue; }
             let snippet = line.trim().replace('\t', " ");
             let compact: String = snippet.chars().take(180).collect();
-            let record = format!("{}:{}: {}\\n", entry.file_name().to_string_lossy(), line_index + 1, compact);
+            let record = format!("{}:{}: {}\n", entry.file_name().to_string_lossy(), line_index + 1, compact);
             if output.len() + record.len() > MAX_OUTPUT_BYTES {
-                output.push_str("[результат обрезан по лимиту размера]\\n");
+                output.push_str("[результат обрезан по лимиту размера]\n");
                 return Ok(output);
             }
             output.push_str(&record);
             matches += 1;
             if matches >= MAX_MATCHES {
-                output.push_str("[показаны первые 20 совпадений]\\n");
+                output.push_str("[показаны первые 20 совпадений]\n");
                 return Ok(output);
             }
         }
     }
     if matches == 0 {
-        Ok(format!("Совпадений нет. Проверено текстовых файлов: {}.\\nЛимиты: до 500 файлов, до 1 MiB на файл.", scanned))
+        Ok(format!("Совпадений нет. Проверено текстовых файлов: {}.\nЛимиты: до 500 файлов, до 1 MiB на файл.", scanned))
     } else {
-        Ok(format!("Совпадений: {}. Проверено текстовых файлов: {}.\\n{}", matches, scanned, output))
+        Ok(format!("Совпадений: {}. Проверено текстовых файлов: {}.\n{}", matches, scanned, output))
     }
 }
 #[cfg(windows)]
