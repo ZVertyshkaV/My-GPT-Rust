@@ -1,8 +1,13 @@
 param(
     [switch]$Full,
     [switch]$Model100M,
+    [switch]$Pocket,
     [switch]$Rebuild
 )
+
+if (($Full -and $Model100M) -or ($Pocket -and ($Full -or $Model100M))) {
+    throw 'Выбери только один профиль: -Pocket, -Full (50M) или -Model100M.'
+}
 
 $ErrorActionPreference = 'Stop'
 Set-Location -LiteralPath $PSScriptRoot
@@ -71,11 +76,13 @@ if ($Model100M) {
     $requestedMode = '100M'
 } elseif ($Full) {
     $requestedMode = 'FULL'
+} elseif ($Pocket) {
+    $requestedMode = 'POCKET'
 } elseif ($builtMode -in @('POCKET', 'FULL', '100M')) {
-    # Respect the package/build mode when no explicit switch was supplied.
+    # Respect an explicitly packaged artifact's mode.
     $requestedMode = $builtMode
 } else {
-    $requestedMode = 'POCKET'
+    $requestedMode = '100M'
 }
 
 # Не запускаем GUI в одном режиме, когда Rust EXE был собран в другом.
@@ -89,6 +96,7 @@ if ($mustBuild) {
     $buildArgs = @{ NoLaunch = $true }
     if ($requestedMode -in @('FULL', '100M')) { $buildArgs.Full = $true }
     if ($requestedMode -eq '100M') { $buildArgs.Model100M = $true }
+    if ($requestedMode -eq 'POCKET') { $buildArgs.Pocket = $true }
 
     Write-Host "Собираю Vertyshka_AI ($requestedMode) через PowerShell..." -ForegroundColor Cyan
     & $build @buildArgs
