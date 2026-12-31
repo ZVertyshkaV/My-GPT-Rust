@@ -1144,20 +1144,18 @@ namespace GPTDesktop
                 psi.FileName = exe;
                 // Refuse to silently replace an incompatible checkpoint. A 100M
                 // Windows profile warm-starts from the existing 50M FULL file once.
-                psi.Arguments = "--require-checkpoint";
+                psi.Arguments = "--require-checkpoint --auto-train-to 50000";
                 if (model100m)
                 {
                     string targetCheckpoint = Path.Combine(baseDir, CheckpointName);
                     string sourceCheckpoint = Path.Combine(baseDir, "brain_v6_full.bin");
-                    if (!File.Exists(targetCheckpoint))
+                    if (!File.Exists(targetCheckpoint) && File.Exists(sourceCheckpoint))
                     {
-                        if (!File.Exists(sourceCheckpoint))
-                        {
-                            SetEngineBadge("●  Движок: нет исходного checkpoint", Red);
-                            AppendConsole("Для первого запуска Windows 100M нужен brain_v6_full.bin (50M FULL) или заранее созданный brain_v7_100m.bin. Запуск с нуля отключён.", Red);
-                            return;
-                        }
                         psi.Arguments += " --import-v6-checkpoint brain_v6_full.bin";
+                    }
+                    else if (!File.Exists(targetCheckpoint))
+                    {
+                        AppendConsole("Checkpoint 100M не найден. Создаю новую модель; после загрузки движка начнётся первое raw pretraining до global step 50 000.", TextMuted);
                     }
                 }
                 psi.WorkingDirectory = baseDir;
