@@ -172,7 +172,16 @@ jobs:
               if (-not $csc) { throw 'C# compiler csc.exe was not found on windows-latest.' }
 
               $guiPath = Join-Path $package 'Vertyshka_AI.exe'
-              & $csc /nologo /target:winexe /platform:x64 /codepage:65001 "/out:$guiPath" "/resource:$enginePath,VertyshkaEngine" "/resource:$kernelDll,VertyshkaCudaKernels" "/resource:$(Join-Path $PWD 'vocab_v5.txt'),VertyshkaVocab" "/resource:$(Join-Path $PWD 'tokens_v5.txt'),VertyshkaTokens" "/resource:$(Join-Path $PWD 'sft.example.jsonl'),VertyshkaSftExample" "/resource:$(Join-Path $PWD 'Update_Vertyshka_AI.ps1'),VertyshkaUpdater" /reference:System.dll /reference:System.Core.dll /reference:System.Drawing.dll /reference:System.Windows.Forms.dll .\GPT_Desktop.cs
+              $vocabResource = Join-Path $PWD 'vocab_v5.txt'
+              $tokensResource = Join-Path $PWD 'tokens_v5.txt'
+              $sftResource = Join-Path $PWD 'sft.example.jsonl'
+              $updaterResource = Join-Path $PWD 'Update_Vertyshka_AI.ps1'
+              foreach ($resourcePath in @($vocabResource, $tokensResource, $sftResource, $updaterResource)) {
+                  if (-not (Test-Path -LiteralPath $resourcePath -PathType Leaf)) {
+                      throw "Required embedded resource is missing: $resourcePath"
+                  }
+              }
+              & $csc /nologo /target:winexe /platform:x64 /codepage:65001 "/out:$guiPath" "/resource:$enginePath,VertyshkaEngine" "/resource:$kernelDll,VertyshkaCudaKernels" "/resource:$vocabResource,VertyshkaVocab" "/resource:$tokensResource,VertyshkaTokens" "/resource:$sftResource,VertyshkaSftExample" "/resource:$updaterResource,VertyshkaUpdater" /reference:System.dll /reference:System.Core.dll /reference:System.Drawing.dll /reference:System.Windows.Forms.dll .\GPT_Desktop.cs
               if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $guiPath)) {
                   throw "$mode Vertyshka_AI.exe build with embedded engine failed."
               }
