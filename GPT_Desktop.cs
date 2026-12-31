@@ -1298,7 +1298,7 @@ namespace GPTDesktop
                     using (StreamReader reader = new StreamReader(resource, Encoding.ASCII))
                     {
                         string info = reader.ReadToEnd();
-                        Match match = Regex.Match(info, @"(?m)^run=(\\d+)\\s*$");
+                        Match match = Regex.Match(info, @"(?m)^run=(\d+)\s*$");
                         int value;
                         return match.Success && Int32.TryParse(match.Groups[1].Value, out value) ? value : 0;
                     }
@@ -1340,7 +1340,7 @@ namespace GPTDesktop
                     {
                         if (closing || IsDisposed) return;
                         DialogResult answer = MessageBox.Show(
-                            "На GitHub опубликована новая сборка Vertyshka_AI (build " + availableBuild.ToString() + "). Установленная сборка: " + installedBuild.ToString() + ".\\n\\nОбновить приложение до FULL 100M сейчас? Checkpoint и пользовательские данные сохраняются.",
+                            "На GitHub опубликована новая сборка Vertyshka_AI (build " + availableBuild.ToString() + "). Установленная сборка: " + installedBuild.ToString() + ".\n\nОбновить приложение до FULL 100M сейчас? Checkpoint и пользовательские данные сохраняются.",
                             "Доступно обновление Vertyshka_AI",
                             MessageBoxButtons.YesNo,
                             MessageBoxIcon.Information
@@ -1365,7 +1365,7 @@ namespace GPTDesktop
             if (askBeforeInstall)
             {
                 DialogResult answer = MessageBox.Show(
-                    "Приложение загрузит последнюю проверенную сборку FULL 100M с GitHub.\\n\\nCheckpoint, корпуса, SFT-датасет и память будут сохранены. Перед обновлением движок завершит работу и сохранит checkpoint. Продолжить?",
+                    "Приложение загрузит последнюю проверенную сборку FULL 100M с GitHub.\n\nCheckpoint, корпуса, SFT-датасет и память будут сохранены. Перед обновлением движок завершит работу и сохранит checkpoint. Продолжить?",
                     "Обновление Vertyshka_AI",
                     MessageBoxButtons.YesNo,
                     MessageBoxIcon.Question
@@ -1378,7 +1378,7 @@ namespace GPTDesktop
                 string updater = ResolveEmbeddedUpdater();
                 string powershell = Path.Combine(
                     Environment.GetFolderPath(Environment.SpecialFolder.System),
-                    @"WindowsPowerShell\\v1.0\\powershell.exe"
+                    @"WindowsPowerShell\v1.0\powershell.exe"
                 );
                 if (!File.Exists(powershell)) powershell = "powershell.exe";
                 var psi = new ProcessStartInfo();
