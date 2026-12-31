@@ -43,6 +43,12 @@ jobs:
           }
           if ($parseFailed) { throw 'PowerShell parser found syntax errors.' }
 
+      - name: Test automatic checkpoint discovery and safe import
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          .\tests\test_weight_import.ps1
+
 
       - name: Install stable Rust
         uses: dtolnay/rust-toolchain@stable
@@ -176,6 +182,7 @@ jobs:
                   'build_cuda.ps1',
                   'build_desktop.ps1',
                   'Start_Vertyshka_AI.ps1',
+                  'Import_Vertyshka_Weights.ps1',
                   'vocab_v5.txt',
                   'tokens_v5.txt',
                   'sft.example.jsonl',
