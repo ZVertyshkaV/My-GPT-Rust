@@ -46,15 +46,17 @@ $rules = switch ($Mode) {
     }
 }
 
-# An exact target checkpoint always wins. For 100M, an existing FULL 50M
-# checkpoint is also sufficient because the GUI performs the warm-start.
-$targetNames = @($rules | Select-Object -ExpandProperty DestinationName -Unique)
-foreach ($name in $targetNames) {
-    $alreadyThere = Join-Path $targetDirectory $name
-    if (Test-Path -LiteralPath $alreadyThere -PathType Leaf) {
-        Write-Host "Веса уже находятся в папке приложения: $alreadyThere" -ForegroundColor Green
-        return
-    }
+# Prefer the exact checkpoint for the selected profile. In 100M mode,
+# still search for a native 100M file before accepting an existing 50M warm-start.
+$preferredTargetName = $rules[0].DestinationName
+$preferredTargetPath = Join-Path $targetDirectory $preferredTargetName
+if (Test-Path -LiteralPath $preferredTargetPath -PathType Leaf) {
+    Write-Host "Веса уже находятся в папке приложения: $preferredTargetPath" -ForegroundColor Green
+    return
+}
+$fallbackCheckpointPath = $null
+if ($Mode -eq '100M') {
+    $fallbackCheckpointPath = Join-Path $targetDirectory 'brain_v6_full.bin'
 }
 
 $roots = [System.Collections.Generic.List[string]]::new()
@@ -77,14 +79,6 @@ function Add-SearchRoot {
 }
 
 Add-SearchRoot $targetDirectory
-$parentDirectory = Split-Path -Parent $targetDirectory
-if ($parentDirectory) { Add-SearchRoot $parentDirectory }
-
-if ($env:USERPROFILE) {
-    Add-SearchRoot (Join-Path $env:USERPROFILE 'Downloads')
-    Add-SearchRoot (Join-Path $env:USERPROFILE 'Desktop')
-    Add-SearchRoot (Join-Path $env:USERPROFILE 'Documents')
-}
 if ($env:VERTYSHKA_WEIGHTS_DIR) {
     foreach ($path in ($env:VERTYSHKA_WEIGHTS_DIR -split ';')) {
         Add-SearchRoot $path
@@ -93,14 +87,25 @@ if ($env:VERTYSHKA_WEIGHTS_DIR) {
 foreach ($path in $SearchRoot) {
     Add-SearchRoot $path
 }
+$parentDirectory = Split-Path -Parent $targetDirectory
+if ($parentDirectory) { Add-SearchRoot $parentDirectory }
+
+if ($env:USERPROFILE) {
+    Add-SearchRoot (Join-Path $env:USERPROFILE 'Downloads')
+    Add-SearchRoot (Join-Path $env:USERPROFILE 'Desktop')
+    Add-SearchRoot (Join-Path $env:USERPROFILE 'Documents')
+}
 
 $selected = $null
 foreach ($rule in $rules) {
     foreach ($root in $roots) {
         $directPath = Join-Path $root $rule.FileName
+        $ruleDestination = [System.IO.Path]::GetFullPath((Join-Path $targetDirectory $rule.DestinationName))
         if (Test-Path -LiteralPath $directPath -PathType Leaf) {
             $candidate = Get-Item -LiteralPath $directPath
-            if ($candidate.Length -ge $MinimumSizeBytes) {
+            $candidateFullPath = [System.IO.Path]::GetFullPath($candidate.FullName)
+            if ($candidate.Length -ge $MinimumSizeBytes -and
+                -not [string]::Equals($candidateFullPath, $ruleDestination, [System.StringComparison]::OrdinalIgnoreCase)) {
                 $selected = [pscustomobject]@{
                     File = $candidate
                     DestinationName = $rule.DestinationName
@@ -111,7 +116,14 @@ foreach ($rule in $rules) {
 
         $matches = @(
             Get-ChildItem -LiteralPath $root -Filter $rule.FileName -File -Recurse -Depth 6 -ErrorAction SilentlyContinue |
-                Where-Object { $_.Length -ge $MinimumSizeBytes } |
+                Where-Object {
+                    $_.Length -ge $MinimumSizeBytes -and
+                    -not [string]::Equals(
+                        [System.IO.Path]::GetFullPath($_.FullName),
+                        $ruleDestination,
+                        [System.StringComparison]::OrdinalIgnoreCase
+                    )
+                } |
                 Sort-Object @{ Expression = { $_.FullName.Length } }, @{ Expression = { $_.LastWriteTimeUtc }; Descending = $true }
         )
         if ($matches.Count -gt 0) {
@@ -126,6 +138,10 @@ foreach ($rule in $rules) {
 }
 
 if (-not $selected) {
+    if ($fallbackCheckpointPath -and (Test-Path -LiteralPath $fallbackCheckpointPath -PathType Leaf)) {
+        Write-Host "Для 100M уже имеется совместимый brain_v6_full.bin; GUI выполнит warm-start: $fallbackCheckpointPath" -ForegroundColor Green
+        return
+    }
     $expected = if ($Mode -eq '100M') {
         'brain_v7_100m.bin или совместимый brain_v6_full.bin'
     } elseif ($Mode -eq 'FULL') {
