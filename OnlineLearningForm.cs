@@ -550,16 +550,23 @@ namespace GPTDesktop
                     }
                 }
 
-                if (!stopRequested && includeHfSft)
+                if (!stopRequested && (includeHfSft || includeHfSftBig || includeHfSftTasks))
                 {
-                    try
+                    sftTemp = Path.Combine(tempRoot, "sft_online.jsonl.tmp");
+                    if (includeHfSft)
                     {
-                        sftTemp = Path.Combine(tempRoot, "sft_online.jsonl.tmp");
-                        ProcessHuggingFaceSft(sftTemp, manifestPath, selectedSftRowsLimit);
+                        try { ProcessHuggingFaceSft("ZeroAgency/ru-instruct-conversation-v1", "mit", sftTemp, manifestPath, selectedSftRowsLimit); }
+                        catch (Exception ex) { LogSafe("ОШИБКА Hugging Face (ru-instruct): " + ex.Message); }
                     }
-                    catch (Exception ex)
+                    if (!stopRequested && includeHfSftBig)
                     {
-                        LogSafe("ОШИБКА Hugging Face: " + ex.Message);
+                        try { ProcessHuggingFaceSft("ZeroAgency/ru-big-russian-dataset", "mit", sftTemp, manifestPath, selectedSftRowsLimit); }
+                        catch (Exception ex) { LogSafe("ОШИБКА Hugging Face (Big Russian): " + ex.Message); }
+                    }
+                    if (!stopRequested && includeHfSftTasks)
+                    {
+                        try { ProcessHuggingFaceSft("ZeroAgency/ru-tasks-conversation", "mit", sftTemp, manifestPath, selectedSftRowsLimit); }
+                        catch (Exception ex) { LogSafe("ОШИБКА Hugging Face (Russian tasks): " + ex.Message); }
                     }
                 }
 
@@ -787,17 +794,21 @@ namespace GPTDesktop
             return letters >= 20 && cyrillic >= 20 && cyrillic * 100 >= letters * 8;
         }
 
-        private void ProcessHuggingFaceSft(string outputPath, string manifestPath, int maxRows)
+        private void ProcessHuggingFaceSft(string datasetId, string expectedLicense, string outputPath, string manifestPath, int maxRows)
         {
-            string apiBase = "https://huggingface.co/api/datasets/" + HfDataset;
+            string apiBase = "https://huggingface.co/api/datasets/" + datasetId;
             string revision = "";
-            try
-            {
-                IDictionary<string, object> info = GetJson(apiBase);
-                revision = GetString(info, "sha");
-            }
-            catch { }
-            string manifestDatasetId = HfDataset + "#rows=" + maxRows.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            string actualLicense = "";
+            IDictionary<string, object> info = GetJson(apiBase);
+            object cardValue;
+            IDictionary<string, object> cardData = info.TryGetValue("cardData", out cardValue) ? cardValue as IDictionary<string, object> : null;
+            actualLicense = GetString(cardData, "license").Trim().ToLowerInvariant();
+            if (!String.Equals(actualLicense, expectedLicense, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException("Ожидалась лицензия " + expectedLicense + ", но API карточки сообщает '" + actualLicense + "'. Источник пропущен.");
+            revision = GetString(info, "sha");
+            if (String.IsNullOrEmpty(revision))
+                throw new InvalidDataException("Hugging Face не вернул SHA ревизии датасета; загрузка без фиксации версии запрещена.");
+            string manifestDatasetId = datasetId + "#rows=" + maxRows.ToString(System.Globalization.CultureInfo.InvariantCulture);
             if (!String.IsNullOrEmpty(revision) && ManifestContains(manifestPath, "hf", manifestDatasetId, revision))
             {
                 LogSafe("Пропуск Hugging Face: эта ревизия SFT уже загружалась (" + revision.Substring(0, Math.Min(8, revision.Length)) + ").");
@@ -808,7 +819,7 @@ namespace GPTDesktop
             string split = "train";
             try
             {
-                string splitUrl = "https://datasets-server.huggingface.co/splits?dataset=" + Uri.EscapeDataString(HfDataset);
+                string splitUrl = "https://datasets-server.huggingface.co/splits?dataset=" + Uri.EscapeDataString(datasetId);
                 IDictionary<string, object> splitResponse = GetJson(splitUrl);
                 IList splits = GetList(splitResponse, "splits");
                 if (splits != null && splits.Count > 0)
@@ -835,15 +846,16 @@ namespace GPTDesktop
 
             int offset = 0;
             int accepted = 0;
-            long outputBytes = 0;
+            bool outputAlreadyExisted = File.Exists(outputPath);
+            long outputBytes = outputAlreadyExisted ? new FileInfo(outputPath).Length : 0L;
             const long maxSftBytes = 450L * MiB;
-            using (StreamWriter writer = new StreamWriter(new FileStream(outputPath, FileMode.CreateNew, FileAccess.Write, FileShare.Read), new UTF8Encoding(false)))
+            using (StreamWriter writer = new StreamWriter(new FileStream(outputPath, FileMode.Append, FileAccess.Write, FileShare.Read), new UTF8Encoding(false)))
             {
                 while (offset < maxRows && !stopRequested)
                 {
                     int length = Math.Min(100, maxRows - offset);
                     string rowsUrl = "https://datasets-server.huggingface.co/rows?dataset=" +
-                        Uri.EscapeDataString(HfDataset) + "&config=" + Uri.EscapeDataString(config) +
+                        Uri.EscapeDataString(datasetId) + "&config=" + Uri.EscapeDataString(config) +
                         "&split=" + Uri.EscapeDataString(split) + "&offset=" + offset.ToString() + "&length=" + length.ToString();
                     IDictionary<string, object> response = GetJson(rowsUrl);
                     IList rows = GetList(response, "rows");
@@ -876,14 +888,18 @@ namespace GPTDesktop
             }
             if (accepted == 0)
             {
-                try { File.Delete(outputPath); } catch { }
-                throw new InvalidDataException("Не получено ни одного пригодного русскоязычного диалога. Проверь доступность Dataset Viewer.");
+                if (!outputAlreadyExisted)
+                {
+                    try { if (File.Exists(outputPath) && new FileInfo(outputPath).Length == 0) File.Delete(outputPath); } catch { }
+                }
+                LogSafe(datasetId + ": не получено новых пригодных русскоязычных диалогов.");
+                return;
             }
-            if (!String.IsNullOrEmpty(revision) && !stopRequested)
-                AppendManifest(manifestPath, "hf", manifestDatasetId, revision, "dataset card / MIT; проверьте upstream-состав");
+            if (!stopRequested)
+                AppendManifest(manifestPath, "hf", manifestDatasetId, revision, actualLicense);
             else if (stopRequested)
                 LogSafe("SFT-загрузка остановлена; частичная выборка не помечена как полностью обработанная.");
-            LogSafe("SFT: сформировано " + accepted.ToString("N0") + " диалогов.");
+            LogSafe(datasetId + ": добавлено SFT-диалогов — " + accepted.ToString("N0") + ".");
         }
 
         private string ConvertConversation(object value)
