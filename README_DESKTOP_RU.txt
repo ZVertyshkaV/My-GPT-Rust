@@ -26,34 +26,40 @@ Toolkit с cuBLAS, доступный через CUDA_PATH или PATH.
 
     Set-ExecutionPolicy -Scope Process Bypass -Force
 
-Собрать POCKET и запустить:
+Собрать основную FULL 100M и запустить (по умолчанию):
 
     .\build_desktop.ps1
 
-Собрать FULL 50M и запустить:
+Собрать совместимую FULL 50M:
 
     .\build_desktop.ps1 -Full
 
-Собрать отдельную FULL 100M и запустить:
+Собрать компактную POCKET 50M:
 
-    .\build_desktop.ps1 -Model100M
+    .\build_desktop.ps1 -Pocket
 
 Запустить готовую сборку; при отсутствии exe или несовпадении режима будет
 автоматическая пересборка:
 
     .\Start_Vertyshka_AI.ps1
 
+Принудительная пересборка основной FULL 100M:
+
+    .\Start_Vertyshka_AI.ps1 -Model100M -Rebuild
+
 Принудительная пересборка POCKET:
 
-    .\Start_Vertyshka_AI.ps1 -Rebuild
+    .\Start_Vertyshka_AI.ps1 -Pocket -Rebuild
 
 Запуск FULL 50M:
 
     .\Start_Vertyshka_AI.ps1 -Full
 
-Запуск отдельной FULL 100M:
+Запуск FULL 100M:
 
     .\Start_Vertyshka_AI.ps1 -Model100M
+
+Если в папке есть vertyshka-build-mode.txt, лаунчер сохраняет профиль готового артефакта. В чистом исходном checkout без файла режима профиль по умолчанию — FULL 100M. Для смены режима используй -Pocket, -Full или -Model100M.
 
 Ни один BAT/CMD-лаунчер не требуется. Сборку выполняют PowerShell-скрипты.
 
@@ -119,6 +125,7 @@ function schemas; запросы обслуживаются последоват
 --------------------
 Windows CI собирает три отдельные конфигурации: POCKET, FULL 50M и FULL 100M.
 Фактическую работу на пользовательской GTX 1650 нужно подтвердить отдельно.
-GTX 1650 (4 GB) не имеет Tensor Cores и будет использовать FP32 SGEMM; для
-локального Windows ПК рекомендуется POCKET/FULL 50M. Профиль 100M рассчитан
-прежде всего на Colab T4 и может не поместиться в доступную память GTX 1650.
+GTX 1650 (4 GB) не имеет Tensor Cores и будет использовать FP32 SGEMM.
+100M — основной профиль репозитория и Colab T4; на GTX 1650 он может
+работать медленнее и потреблять больше системной памяти. Для старого ПК
+оставлены совместимые варианты POCKET/FULL 50M.
