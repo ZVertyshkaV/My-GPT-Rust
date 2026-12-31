@@ -14,8 +14,8 @@ using System.Windows.Forms;
 [assembly: AssemblyProduct("Vertyshka_AI")]
 [assembly: AssemblyCompany("Vertyshka_AI")]
 [assembly: AssemblyDescription("Локальная языковая модель на Rust и CUDA/cuBLAS")]
-[assembly: AssemblyVersion("2.1.0.0")]
-[assembly: AssemblyFileVersion("2.1.0.0")]
+[assembly: AssemblyVersion("1.0.2.0")]
+[assembly: AssemblyFileVersion("1.0.2.0")]
 
 namespace GPTDesktop
 {
@@ -81,7 +81,7 @@ namespace GPTDesktop
         {
             model100m = use100m;
             fullMode = full || use100m;
-            Text = "Vertyshka AI 2.1" + (model100m ? " · 100M" : (fullMode ? " · 50M" : " · POCKET"));
+            Text = "Vertyshka AI 1.0.2" + (model100m ? " · 100M" : (fullMode ? " · 50M" : " · POCKET"));
             StartPosition = FormStartPosition.CenterScreen;
             MinimumSize = new Size(1000, 680);
             Size = new Size(1380, 880);
@@ -168,7 +168,7 @@ namespace GPTDesktop
             logo.Location = new Point(2, 0);
             logo.AutoSize = true;
             brand.Controls.Add(logo);
-            var version = MakeLabel("AI 2.1  ·  RUST / CUDA", 8F, FontStyle.Bold, TextMuted);
+            var version = MakeLabel("AI 1.0.2  ·  RUST / CUDA", 8F, FontStyle.Bold, TextMuted);
             version.Location = new Point(5, 43);
             version.AutoSize = true;
             brand.Controls.Add(version);
@@ -1218,7 +1218,7 @@ namespace GPTDesktop
             {
                 string powershell = Path.Combine(
                     Environment.GetFolderPath(Environment.SpecialFolder.System),
-                    @"WindowsPowerShell\\v1.0\\powershell.exe"
+                    @"WindowsPowerShell\v1.0\powershell.exe"
                 );
                 if (!File.Exists(powershell)) powershell = "powershell.exe";
                 var psi = new ProcessStartInfo();
