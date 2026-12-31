@@ -1558,7 +1558,7 @@ namespace GPTDesktop
                 if (!File.Exists(powershell)) powershell = "powershell.exe";
                 var psi = new ProcessStartInfo();
                 psi.FileName = powershell;
-                psi.Arguments = "-NoLogo -NoProfile -ExecutionPolicy Bypass -STA -File \\"" + manager + "\\" -ProjectDirectory \\"" + baseDir + "\\"";
+                psi.Arguments = "-NoLogo -NoProfile -ExecutionPolicy Bypass -STA -File \"" + manager + "\" -ProjectDirectory \"" + baseDir + "\"";
                 psi.WorkingDirectory = baseDir;
                 psi.UseShellExecute = true;
                 Process.Start(psi);
