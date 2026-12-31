@@ -34,7 +34,6 @@ VersionInfoCompany=ZVertyshkaV
 VersionInfoDescription=Vertyshka_AI Windows installer
 VersionInfoProductName=Vertyshka_AI
 VersionInfoProductVersion={#AppVersion}
-OutputManifestFile=no
 
 [Languages]
 Name: "russian"; MessagesFile: "compiler:Languages\Russian.isl"
