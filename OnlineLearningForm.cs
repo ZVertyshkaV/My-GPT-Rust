@@ -22,6 +22,8 @@ namespace GPTDesktop
         private const long MiB = 1024L * 1024L;
         private readonly string root;
         private readonly CheckedListBox githubSources;
+        private readonly TextBox githubSearchQuery;
+        private readonly Button githubSearchButton;
         private readonly CheckBox hfSft;
         private readonly CheckBox autoRaw;
         private readonly CheckBox autoSft;
@@ -34,6 +36,7 @@ namespace GPTDesktop
         private readonly Button startButton;
         private readonly Button stopButton;
         private Thread worker;
+        private Thread searchWorker;
         private volatile bool stopRequested;
         private long totalNetworkBudgetRemaining;
         private SourceItem[] selectedSources = new SourceItem[0];
@@ -54,15 +57,19 @@ namespace GPTDesktop
             public string Repo;
             public string Kind;
             public string License;
-            public SourceItem(string repo, string kind, string license)
+            public bool LicenseNeedsApproval;
+            public bool LicenseApproved;
+            public SourceItem(string repo, string kind, string license, bool needsApproval)
             {
                 Repo = repo;
                 Kind = kind;
                 License = license;
+                LicenseNeedsApproval = needsApproval;
             }
             public override string ToString()
             {
-                return Repo + "  ·  " + (Kind == "rust" ? "Rust-код" : "русские тексты") + "  ·  " + License;
+                return Repo + "  ·  " + (Kind == "rust" ? "Rust-код" : "русские тексты") +
+                    "  ·  " + License + (LicenseNeedsApproval ? "  ⚠ требуется подтверждение лицензии" : "");
             }
         }
 
@@ -135,6 +142,22 @@ namespace GPTDesktop
             sourceTitle.Location = new Point(14, 10);
             sourceTitle.AutoSize = true;
             sourceCard.Controls.Add(sourceTitle);
+            githubSearchQuery = new TextBox();
+            githubSearchQuery.Location = new Point(250, 7);
+            githubSearchQuery.Size = new Size(360, 26);
+            githubSearchQuery.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
+            githubSearchQuery.Text = "async runtime";
+            githubSearchQuery.BackColor = Color.FromArgb(29, 39, 53);
+            githubSearchQuery.ForeColor = Color.FromArgb(235, 240, 247);
+            githubSearchQuery.BorderStyle = BorderStyle.FixedSingle;
+            sourceCard.Controls.Add(githubSearchQuery);
+            githubSearchButton = new Button();
+            githubSearchButton.Text = "НАЙТИ REPOSITORIES";
+            githubSearchButton.Location = new Point(620, 5);
+            githubSearchButton.Size = new Size(205, 30);
+            githubSearchButton.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+            githubSearchButton.Click += SearchGithubButtonClick;
+            sourceCard.Controls.Add(githubSearchButton);
             githubSources = new CheckedListBox();
             githubSources.Location = new Point(14, 38);
             githubSources.Size = new Size(830, 150);
@@ -143,12 +166,12 @@ namespace GPTDesktop
             githubSources.BorderStyle = BorderStyle.FixedSingle;
             githubSources.BackColor = Color.FromArgb(29, 39, 53);
             githubSources.ForeColor = Color.FromArgb(235, 240, 247);
-            githubSources.Items.Add(new SourceItem("tokio-rs/tokio", "rust", "MIT"), true);
-            githubSources.Items.Add(new SourceItem("serde-rs/serde", "rust", "MIT OR Apache-2.0"), true);
-            githubSources.Items.Add(new SourceItem("BurntSushi/ripgrep", "rust", "MIT OR UNLICENSE"), true);
-            githubSources.Items.Add(new SourceItem("clap-rs/clap", "rust", "MIT OR Apache-2.0"), true);
-            githubSources.Items.Add(new SourceItem("TheAlgorithms/Rust", "rust", "MIT"), true);
-            githubSources.Items.Add(new SourceItem("d0rj/RusLit", "rus", "Проверить лицензию отдельных текстов"), false);
+            githubSources.Items.Add(new SourceItem("tokio-rs/tokio", "rust", "MIT", false), true);
+            githubSources.Items.Add(new SourceItem("serde-rs/serde", "rust", "MIT OR Apache-2.0", false), true);
+            githubSources.Items.Add(new SourceItem("BurntSushi/ripgrep", "rust", "MIT OR UNLICENSE", false), true);
+            githubSources.Items.Add(new SourceItem("clap-rs/clap", "rust", "MIT OR Apache-2.0", false), true);
+            githubSources.Items.Add(new SourceItem("TheAlgorithms/Rust", "rust", "MIT", false), true);
+            githubSources.Items.Add(new SourceItem("d0rj/RusLit", "rus", "Проверить лицензию отдельных текстов", true), false);
             sourceCard.Controls.Add(githubSources);
             layout.Controls.Add(sourceCard, 0, 1);
 
@@ -254,7 +277,7 @@ namespace GPTDesktop
 
             FormClosing += delegate(object sender, FormClosingEventArgs e)
             {
-                if (worker != null && worker.IsAlive)
+                if ((worker != null && worker.IsAlive) || (searchWorker != null && searchWorker.IsAlive))
                 {
                     stopRequested = true;
                     e.Cancel = true;
@@ -320,8 +343,21 @@ namespace GPTDesktop
             if (worker != null && worker.IsAlive) return;
             stopRequested = false;
             selectedSources = new SourceItem[githubSources.CheckedItems.Count];
+            bool needsLicenseApproval = false;
             for (int i = 0; i < githubSources.CheckedItems.Count; i++)
+            {
                 selectedSources[i] = githubSources.CheckedItems[i] as SourceItem;
+                if (selectedSources[i] != null && selectedSources[i].LicenseNeedsApproval)
+                    needsLicenseApproval = true;
+            }
+            if (needsLicenseApproval)
+            {
+                if (MessageBox.Show("Выбраны репозитории с лицензией, требующей отдельной проверки/подтверждения. Проверь условия использования исходного проекта и разрешаешь загрузку этих источников?",
+                    "Проверка лицензий", MessageBoxButtons.YesNo, MessageBoxIcon.Warning) != DialogResult.Yes)
+                    return;
+                foreach (SourceItem source in selectedSources)
+                    if (source != null && source.LicenseNeedsApproval) source.LicenseApproved = true;
+            }
             includeHfSft = hfSft.Checked;
             selectedRawLimitMb = Decimal.ToInt32(maxDataMb.Value);
             selectedSftRowsLimit = Decimal.ToInt32(maxSftRows.Value);
