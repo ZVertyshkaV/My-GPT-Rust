@@ -6,6 +6,7 @@ using System.IO;
 using System.Reflection;
 using System.Security.Cryptography;
 using System.Text;
+using System.Globalization;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Windows.Forms;
@@ -76,6 +77,8 @@ namespace GPTDesktop
         private bool trainingActive;
         private int requestedSteps;
         private long lastGlobalStep;
+        private string cachedTokenizerFingerprint;
+        private bool tokenizerFingerprintLoaded;
 
         public MainForm(bool full, bool use100m)
         {
@@ -487,6 +490,8 @@ namespace GPTDesktop
             toolbar.Controls.Add(MakeButton("Обновить", Accent, delegate { RefreshFiles(); }));
             toolbar.Controls.Add(MakeButton("Открыть папку проекта", CardAlt, delegate { OpenProjectFolder(); }));
             toolbar.Controls.Add(MakeButton("Создать пример sft.jsonl", CardAlt, delegate { CreateSftTemplate(); }));
+            toolbar.Controls.Add(MakeButton("Менеджер checkpoint", CardAlt, delegate { ShowCheckpointManager(); }));
+            toolbar.Controls.Add(MakeButton("Экспорт GGUF", CardAlt, delegate { ExportGguf(); }));
             toolbar.Controls.Add(MakeButton("Инструменты проекта", CardAlt, delegate { StartProjectManager(); }));
             page.Controls.Add(toolbar);
 
@@ -518,6 +523,343 @@ namespace GPTDesktop
             page.Controls.Add(card);
             toolbar.BringToFront();
             return page;
+        }
+
+        private long ExpectedCheckpointParameters()
+        {
+            if (model100m) return 99605184L;
+            if (fullMode) return 50342784L;
+            return 49163136L;
+        }
+
+        private string ExpectedCheckpointVersion()
+        {
+            if (model100m) return "v7f100";
+            if (fullMode) return "v6f";
+            return "v6p";
+        }
+
+        private bool TryHashFileFNV1a(string path, out ulong hash)
+        {
+            hash = 0xcbf29ce484222325UL;
+            if (!File.Exists(path)) return false;
+            try
+            {
+                using (FileStream stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read))
+                {
+                    byte[] buffer = new byte[8192];
+                    int read;
+                    while ((read = stream.Read(buffer, 0, buffer.Length)) > 0)
+                    {
+                        unchecked
+                        {
+                            for (int i = 0; i < read; i++)
+                            {
+                                hash ^= buffer[i];
+                                hash *= 0x100000001b3UL;
+                            }
+                        }
+                    }
+                }
+                return true;
+            }
+            catch { return false; }
+        }
+
+        private string GetTokenizerFingerprint()
+        {
+            if (tokenizerFingerprintLoaded) return cachedTokenizerFingerprint;
+            tokenizerFingerprintLoaded = true;
+            ulong merges;
+            ulong tokens;
+            if (!TryHashFileFNV1a(Path.Combine(baseDir, "vocab_v5.txt"), out merges) ||
+                !TryHashFileFNV1a(Path.Combine(baseDir, "tokens_v5.txt"), out tokens))
+            {
+                cachedTokenizerFingerprint = null;
+                return null;
+            }
+            cachedTokenizerFingerprint = "morphbpe-v2:" + merges.ToString("x16", CultureInfo.InvariantCulture) +
+                "-" + tokens.ToString("x16", CultureInfo.InvariantCulture);
+            return cachedTokenizerFingerprint;
+        }
+
+        private string InspectCheckpoint(string path, out bool compatible)
+        {
+            compatible = false;
+            try
+            {
+                using (FileStream stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read))
+                {
+                    StringBuilder header = new StringBuilder();
+                    bool newline = false;
+                    int value;
+                    while ((value = stream.ReadByte()) >= 0)
+                    {
+                        if (value == 10) { newline = true; break; }
+                        if (header.Length >= 512) return "Некорректный заголовок";
+                        header.Append((char)value);
+                    }
+                    if (!newline) return "Нет конца заголовка";
+                    string[] parts = header.ToString().Trim('\r').Split((char[])null, StringSplitOptions.RemoveEmptyEntries);
+                    if (parts.Length != 4 && parts.Length != 5) return "Неизвестный формат заголовка";
+
+                    long parameterCount;
+                    ulong step;
+                    float loss;
+                    if (!Int64.TryParse(parts[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out parameterCount) ||
+                        !UInt64.TryParse(parts[2], NumberStyles.Integer, CultureInfo.InvariantCulture, out step) ||
+                        !Single.TryParse(parts[3], NumberStyles.Float, CultureInfo.InvariantCulture, out loss) ||
+                        Single.IsNaN(loss) || Single.IsInfinity(loss) || parameterCount < 1 ||
+                        parameterCount > (Int64.MaxValue / 12))
+                        return "Некорректные поля заголовка";
+
+                    long expectedBody = parameterCount * 12L;
+                    long actualBody = stream.Length - stream.Position;
+                    if (actualBody != expectedBody) return "Размер тела не совпадает с заголовком";
+                    if (!String.Equals(parts[0], ExpectedCheckpointVersion(), StringComparison.Ordinal) ||
+                        parameterCount != ExpectedCheckpointParameters())
+                        return String.Format(CultureInfo.InvariantCulture, "Другой профиль: {0}, {1:N0} параметров", parts[0], parameterCount);
+
+                    if (parts.Length == 5)
+                    {
+                        string currentFingerprint = GetTokenizerFingerprint();
+                        if (String.IsNullOrEmpty(currentFingerprint)) return "Не найден словарь для проверки fingerprint";
+                        if (!String.Equals(parts[4], currentFingerprint, StringComparison.Ordinal))
+                            return "Другой tokenizer fingerprint";
+                        compatible = true;
+                        return String.Format(CultureInfo.InvariantCulture, "Совместим · шаг {0:N0} · loss {1:0.0000}", step, loss);
+                    }
+
+                    // Старые файлы без fingerprint всё ещё принимаются движком, но он выдаёт предупреждение.
+                    compatible = true;
+                    return String.Format(CultureInfo.InvariantCulture, "Legacy без fingerprint · шаг {0:N0} · loss {1:0.0000}", step, loss);
+                }
+            }
+            catch (Exception ex)
+            {
+                return "Ошибка чтения: " + ex.Message;
+            }
+        }
+
+        private void RefreshCheckpointList(ListView list, Label status)
+        {
+            if (list == null || list.IsDisposed) return;
+            list.BeginUpdate();
+            list.Items.Clear();
+            int found = 0;
+            try
+            {
+                string[] files = Directory.GetFiles(baseDir, "brain*", SearchOption.TopDirectoryOnly);
+                Array.Sort(files, StringComparer.OrdinalIgnoreCase);
+                foreach (string file in files)
+                {
+                    string name = Path.GetFileName(file);
+                    bool isCandidate = name.EndsWith(".bin", StringComparison.OrdinalIgnoreCase) ||
+                        Regex.IsMatch(name, @"^brain\.old[0-9]*$", RegexOptions.IgnoreCase) ||
+                        name.IndexOf(".restore_backup_", StringComparison.OrdinalIgnoreCase) >= 0;
+                    if (!isCandidate) continue;
+                    FileInfo info = new FileInfo(file);
+                    bool compatible;
+                    string check = InspectCheckpoint(file, out compatible);
+                    ListViewItem item = new ListViewItem(name);
+                    item.SubItems.Add(FormatBytes(info.Length));
+                    item.SubItems.Add(info.LastWriteTime.ToString("yyyy-MM-dd HH:mm"));
+                    item.SubItems.Add(String.Equals(name, CheckpointName, StringComparison.OrdinalIgnoreCase) ? "АКТИВНЫЙ · " + check : check);
+                    item.Tag = file;
+                    if (compatible) item.ForeColor = Green;
+                    else item.ForeColor = Red;
+                    list.Items.Add(item);
+                    found++;
+                }
+            }
+            catch (Exception ex)
+            {
+                status.Text = "Ошибка чтения checkpoint: " + ex.Message;
+            }
+            finally { list.EndUpdate(); }
+            if (found == 0) status.Text = "Checkpoint-файлы brain* не найдены в папке приложения.";
+            else status.Text = "Найдено файлов: " + found.ToString() + ". Совместимость проверяется по версии, числу параметров, размеру и tokenizer fingerprint.";
+        }
+
+        private string SelectedCheckpointPath(ListView list)
+        {
+            if (list.SelectedItems.Count == 0) return null;
+            return list.SelectedItems[0].Tag as string;
+        }
+
+        private void CreateCheckpointBackup(ListView list, Label status)
+        {
+            string source = SelectedCheckpointPath(list);
+            if (String.IsNullOrEmpty(source))
+            {
+                MessageBox.Show("Сначала выбери checkpoint в списке.", "Резервная копия", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+            try
+            {
+                FileInfo info = new FileInfo(source);
+                string root = Path.GetPathRoot(baseDir);
+                DriveInfo drive = new DriveInfo(root);
+                if (drive.IsReady && drive.AvailableFreeSpace < info.Length + 64L * 1024L * 1024L)
+                {
+                    MessageBox.Show("На диске недостаточно свободного места для полной копии checkpoint.", "Резервная копия", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    return;
+                }
+                string stem = Path.GetFileNameWithoutExtension(source);
+                string backupName = stem + ".manual_backup_" + DateTime.Now.ToString("yyyyMMdd-HHmmss-fff", CultureInfo.InvariantCulture) + ".bin";
+                string destination = Path.Combine(baseDir, backupName);
+                File.Copy(source, destination, false);
+                if (new FileInfo(destination).Length != info.Length)
+                {
+                    try { File.Delete(destination); } catch { }
+                    throw new IOException("Размер созданной резервной копии не совпадает с оригиналом.");
+                }
+                status.Text = "Создана копия: " + backupName;
+                RefreshCheckpointList(list, status);
+                MessageBox.Show("Резервная копия создана без изменения исходного файла:\n" + destination, "Резервная копия", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show("Не удалось создать резервную копию: " + ex.Message, "Резервная копия", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+        }
+
+        private void RestoreSelectedCheckpoint(ListView list, Label status)
+        {
+            if (trainingActive)
+            {
+                MessageBox.Show("Нельзя менять checkpoint во время обучения. Сначала останови обучение и дождись сохранения.", "Восстановление", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+            string source = SelectedCheckpointPath(list);
+            if (String.IsNullOrEmpty(source))
+            {
+                MessageBox.Show("Сначала выбери checkpoint в списке.", "Восстановление", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+            string name = Path.GetFileName(source);
+            if (String.Equals(name, CheckpointName, StringComparison.OrdinalIgnoreCase))
+            {
+                MessageBox.Show("Этот файл уже является активным checkpoint.", "Восстановление", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+            bool compatible;
+            string detail = InspectCheckpoint(source, out compatible);
+            if (!compatible)
+            {
+                MessageBox.Show("Этот файл нельзя восстановить в текущий профиль.\n\n" + detail, "Восстановление", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+            DialogResult answer = MessageBox.Show(
+                "Загрузить выбранные веса в активную модель?\n\n" + name + "\n" + detail +
+                "\n\nПеред заменой движок автоматически сохранит текущий checkpoint как .restore_backup_N. Исходный файл останется на месте.",
+                "Подтверждение восстановления",
+                MessageBoxButtons.YesNo,
+                MessageBoxIcon.Warning
+            );
+            if (answer != DialogResult.Yes) return;
+            if (SendEngineCommand("восстанови " + name))
+                status.Text = "Команда восстановления отправлена. Результат и резервная копия появятся в журнале движка.";
+        }
+
+        private void ShowCheckpointManager()
+        {
+            var form = new Form();
+            form.Text = "Vertyshka_AI — менеджер checkpoint";
+            form.StartPosition = FormStartPosition.CenterParent;
+            form.Size = new Size(1000, 560);
+            form.MinimumSize = new Size(820, 420);
+            form.BackColor = Bg;
+            form.ForeColor = TextMain;
+            form.Font = new Font("Segoe UI", 9F);
+
+            var layout = new TableLayoutPanel();
+            layout.Dock = DockStyle.Fill;
+            layout.Padding = new Padding(12);
+            layout.ColumnCount = 1;
+            layout.RowCount = 3;
+            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 44));
+            layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 68));
+            form.Controls.Add(layout);
+
+            var intro = MakeLabel("Checkpoint, SFT backups и ручные копии. Восстановление проверяет архитектуру и tokenizer fingerprint.", 9F, FontStyle.Regular, TextMuted);
+            intro.Dock = DockStyle.Fill;
+            layout.Controls.Add(intro, 0, 0);
+
+            var list = new ListView();
+            list.Dock = DockStyle.Fill;
+            list.View = View.Details;
+            list.FullRowSelect = true;
+            list.GridLines = true;
+            list.MultiSelect = false;
+            list.HideSelection = false;
+            list.BackColor = CardBg;
+            list.ForeColor = TextMain;
+            list.Columns.Add("Файл", 330);
+            list.Columns.Add("Размер", 100);
+            list.Columns.Add("Изменён", 140);
+            list.Columns.Add("Проверка", 360);
+            layout.Controls.Add(list, 0, 1);
+
+            var bottom = new TableLayoutPanel();
+            bottom.Dock = DockStyle.Fill;
+            bottom.ColumnCount = 1;
+            bottom.RowCount = 2;
+            bottom.RowStyles.Add(new RowStyle(SizeType.Absolute, 34));
+            bottom.RowStyles.Add(new RowStyle(SizeType.Absolute, 34));
+            layout.Controls.Add(bottom, 0, 2);
+
+            var status = MakeLabel("Проверка checkpoint...", 9F, FontStyle.Regular, TextMuted);
+            status.Dock = DockStyle.Fill;
+            bottom.Controls.Add(status, 0, 0);
+
+            var actions = new FlowLayoutPanel();
+            actions.Dock = DockStyle.Fill;
+            actions.WrapContents = false;
+            var refresh = MakeButton("Обновить список", Accent, delegate { RefreshCheckpointList(list, status); });
+            var backup = MakeButton("Создать резервную копию", CardAlt, delegate { CreateCheckpointBackup(list, status); });
+            var restore = MakeButton("Восстановить выбранный", Red, delegate { RestoreSelectedCheckpoint(list, status); });
+            actions.Controls.Add(refresh);
+            actions.Controls.Add(backup);
+            actions.Controls.Add(restore);
+            bottom.Controls.Add(actions, 0, 1);
+
+            RefreshCheckpointList(list, status);
+            form.ShowDialog(this);
+        }
+
+        private void ExportGguf()
+        {
+            if (!File.Exists(Path.Combine(baseDir, CheckpointName)))
+            {
+                MessageBox.Show("Checkpoint текущего профиля не найден. Сначала импортируй или обучи модель.", "Экспорт GGUF", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+            if (fullMode)
+            {
+                MessageBox.Show(
+                    "Текущий FULL-профиль нельзя корректно экспортировать этим GGUF-конвертером. Он рассчитан только на POCKET-архитектуру Qwen3. FULL использует локальные окна, гейты и attention residual; простой переименованный GGUF не будет рабочей моделью.",
+                    "Экспорт GGUF недоступен для FULL",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Information
+                );
+                return;
+            }
+
+            using (SaveFileDialog dialog = new SaveFileDialog())
+            {
+                dialog.Title = "Экспорт Vertyshka_AI в GGUF";
+                dialog.Filter = "GGUF model (*.gguf)|*.gguf";
+                dialog.DefaultExt = "gguf";
+                dialog.AddExtension = true;
+                dialog.OverwritePrompt = true;
+                dialog.FileName = "Vertyshka_AI-Pocket.gguf";
+                dialog.InitialDirectory = baseDir;
+                if (dialog.ShowDialog(this) != DialogResult.OK) return;
+                if (SendEngineCommand("экспорт " + dialog.FileName))
+                    AppendConsole("Экспорт GGUF запущен. Дождись строки GGUF_EXPORT_DONE в журнале.", TextMuted);
+            }
         }
 
         private void AddFileRow(Control parent, string title, string file, int top)
