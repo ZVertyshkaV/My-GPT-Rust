@@ -42,3 +42,6 @@ data_repos/
 web_corpus.txt
 web_done.txt
 links.txt
+
+# Local model evaluation outputs
+eval-results/
