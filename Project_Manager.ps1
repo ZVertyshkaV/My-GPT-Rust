@@ -90,10 +90,54 @@ function Export-ProjectAudit {
     $nvidia = Get-Command nvidia-smi -ErrorAction SilentlyContinue
     if ($nvidia) {
         $gpu = & $nvidia.Source --query-gpu=name,driver_version,memory.total,memory.used,utilization.gpu --format=csv,noheader 2>&1
-        $lines.Add(($gpu | Out-String).Trim())
+        $lines.Add(('GPU query: ' + ($gpu | Out-String).Trim()))
     } else { $lines.Add('nvidia-smi: NOT FOUND') }
+
+    # Check runtime DLLs separately from nvcc: Toolkit compiler and runtime are different components.
+    $cudaCandidates = [System.Collections.Generic.List[string]]::new()
+    if ($env:CUDA_PATH) {
+        $cudaCandidates.Add((Join-Path $env:CUDA_PATH 'bin'))
+        $cudaCandidates.Add((Join-Path $env:CUDA_PATH 'bin\x64'))
+    }
+    $cudaRoot = Join-Path $env:ProgramFiles 'NVIDIA GPU Computing Toolkit\CUDA'
+    if (Test-Path -LiteralPath $cudaRoot) {
+        Get-ChildItem -LiteralPath $cudaRoot -Directory -ErrorAction SilentlyContinue |
+            Sort-Object Name -Descending |
+            ForEach-Object {
+                $cudaCandidates.Add((Join-Path $_.FullName 'bin'))
+                $cudaCandidates.Add((Join-Path $_.FullName 'bin\x64'))
+            }
+    }
+    foreach ($pathEntry in ($env:PATH -split ';')) {
+        if ($pathEntry) { $cudaCandidates.Add($pathEntry.Trim('"')) }
+    }
+    $cudaPairs = @(
+        @{ Runtime = 'cudart64_13.dll'; Blas = 'cublas64_13.dll' },
+        @{ Runtime = 'cudart64_12.dll'; Blas = 'cublas64_12.dll' },
+        @{ Runtime = 'cudart64_110.dll'; Blas = 'cublas64_11.dll' },
+        @{ Runtime = 'cudart64_102.dll'; Blas = 'cublas64_10.dll' },
+        @{ Runtime = 'cudart64_101.dll'; Blas = 'cublas64_10.dll' }
+    )
+    $cudaReady = $false
+    foreach ($candidate in ($cudaCandidates | Select-Object -Unique)) {
+        foreach ($pair in $cudaPairs) {
+            $runtimePath = Join-Path $candidate $pair.Runtime
+            $blasPath = Join-Path $candidate $pair.Blas
+            if ((Test-Path -LiteralPath $runtimePath -PathType Leaf) -and (Test-Path -LiteralPath $blasPath -PathType Leaf)) {
+                $lines.Add(('CUDA Runtime: ' + $runtimePath))
+                $lines.Add(('cuBLAS: ' + $blasPath))
+                $cudaReady = $true
+                break
+            }
+        }
+        if ($cudaReady) { break }
+    }
+    if (-not $cudaReady) {
+        $lines.Add('CUDA Runtime + cuBLAS DLL pair: NOT FOUND in app folder, CUDA_PATH, standard Toolkit folders or PATH')
+    }
+
     $nvcc = Get-Command nvcc -ErrorAction SilentlyContinue
-    if ($nvcc) { $lines.Add(('nvcc: ' + $nvcc.Source)) } else { $lines.Add('nvcc: NOT FOUND in PATH') }
+    if ($nvcc) { $lines.Add(('nvcc compiler: ' + $nvcc.Source)) } else { $lines.Add('nvcc compiler: NOT FOUND in PATH (required only for local builds)') }
     $lines.Add('')
     $lines.Add('[Source repository]')
     if (Test-Path -LiteralPath (Join-Path $sourceRoot '.git')) {
