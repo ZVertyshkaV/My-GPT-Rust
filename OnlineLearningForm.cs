@@ -36,6 +36,10 @@ namespace GPTDesktop
         private Thread worker;
         private volatile bool stopRequested;
         private long totalNetworkBudgetRemaining;
+        private SourceItem[] selectedSources = new SourceItem[0];
+        private bool includeHfSft;
+        private int selectedRawLimitMb;
+        private int selectedSftRowsLimit;
         private bool completed;
         private bool success;
         private bool producedRussian;
@@ -315,6 +319,12 @@ namespace GPTDesktop
             }
             if (worker != null && worker.IsAlive) return;
             stopRequested = false;
+            selectedSources = new SourceItem[githubSources.CheckedItems.Count];
+            for (int i = 0; i < githubSources.CheckedItems.Count; i++)
+                selectedSources[i] = githubSources.CheckedItems[i] as SourceItem;
+            includeHfSft = hfSft.Checked;
+            selectedRawLimitMb = Decimal.ToInt32(maxDataMb.Value);
+            selectedSftRowsLimit = Decimal.ToInt32(maxSftRows.Value);
             startButton.Enabled = false;
             stopButton.Enabled = true;
             LogSafe("Запускаю сбор источников...");
@@ -335,14 +345,13 @@ namespace GPTDesktop
             try
             {
                 Directory.CreateDirectory(tempRoot);
-                int rawMb = Decimal.ToInt32(maxDataMb.Value);
+                int rawMb = selectedRawLimitMb;
                 totalNetworkBudgetRemaining = (long)rawMb * MiB * 2L;
                 LogSafe("Общий лимит всех сетевых загрузок на этот запуск: " + (totalNetworkBudgetRemaining / MiB).ToString("N0") + " МиБ.");
                 bool hasRusSource = false;
                 bool hasRustSource = false;
-                foreach (object item in githubSources.CheckedItems)
+                foreach (SourceItem src in selectedSources)
                 {
-                    SourceItem src = item as SourceItem;
                     if (src == null) continue;
                     if (src.Kind == "rus") hasRusSource = true;
                     if (src.Kind == "rust") hasRustSource = true;
@@ -353,10 +362,9 @@ namespace GPTDesktop
 
                 rus = CreateCorpusBuild(Path.Combine(root, "rus_corpus.txt"), tempRoot, perCorpusLimit);
                 rust = CreateCorpusBuild(Path.Combine(root, "rust_corpus.txt"), tempRoot, perCorpusLimit);
-                foreach (object item in githubSources.CheckedItems)
+                foreach (SourceItem source in selectedSources)
                 {
                     if (stopRequested) break;
-                    SourceItem source = item as SourceItem;
                     if (source == null) continue;
                     try
                     {
@@ -369,12 +377,12 @@ namespace GPTDesktop
                     }
                 }
 
-                if (!stopRequested && hfSft.Checked)
+                if (!stopRequested && includeHfSft)
                 {
                     try
                     {
                         sftTemp = Path.Combine(tempRoot, "sft_online.jsonl.tmp");
-                        ProcessHuggingFaceSft(sftTemp, manifestPath, Decimal.ToInt32(maxSftRows.Value));
+                        ProcessHuggingFaceSft(sftTemp, manifestPath, selectedSftRowsLimit);
                     }
                     catch (Exception ex)
                     {
