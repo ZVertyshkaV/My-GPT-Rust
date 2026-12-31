@@ -4894,8 +4894,9 @@ fn workspace_search_query(args: &HashMap<String, JsonValue>) -> Result<String, S
 }
 
 fn search_workspace_files(query: &str) -> Result<String, String> {
-    const MAX_ENTRIES: usize = 500;
+    const MAX_ENTRIES: usize = 100;
     const MAX_FILE_BYTES: u64 = 1024 * 1024;
+    const MAX_TOTAL_BYTES: u64 = 16 * 1024 * 1024;
     const MAX_MATCHES: usize = 20;
     const MAX_OUTPUT_BYTES: usize = 8192;
 
@@ -4914,16 +4915,18 @@ fn search_workspace_files(query: &str) -> Result<String, String> {
     let mut output = String::new();
     let mut matches = 0usize;
     let mut scanned = 0usize;
+    let mut scanned_bytes = 0u64;
     for entry in entries {
         let path = entry.path();
         let canonical = match fs::canonicalize(&path) { Ok(p) => p, Err(_) => continue };
         if !canonical.starts_with(&root) || !workspace_file_has_single_link(&canonical) { continue; }
         let file = match File::open(&canonical) { Ok(f) => f, Err(_) => continue };
         let metadata = match file.metadata() { Ok(m) => m, Err(_) => continue };
-        if !metadata.is_file() || metadata.len() > MAX_FILE_BYTES { continue; }
+        if !metadata.is_file() || metadata.len() > MAX_FILE_BYTES || scanned_bytes.saturating_add(metadata.len()) > MAX_TOTAL_BYTES { continue; }
         let mut bytes = Vec::with_capacity(metadata.len() as usize);
         if file.take(MAX_FILE_BYTES + 1).read_to_end(&mut bytes).is_err() || bytes.len() as u64 > MAX_FILE_BYTES { continue; }
         let content = match String::from_utf8(bytes) { Ok(s) => s, Err(_) => continue };
+        scanned_bytes = scanned_bytes.saturating_add(metadata.len());
         scanned += 1;
         for (line_index, line) in content.lines().enumerate() {
             if !line.to_lowercase().contains(&needle) { continue; }
@@ -4943,7 +4946,7 @@ fn search_workspace_files(query: &str) -> Result<String, String> {
         }
     }
     if matches == 0 {
-        Ok(format!("Совпадений нет. Проверено текстовых файлов: {}.\nЛимиты: до 500 файлов, до 1 MiB на файл.", scanned))
+        Ok(format!("Совпадений нет. Проверено текстовых файлов: {}.\nЛимиты: до 100 файлов, до 1 MiB на файл и до 16 MiB суммарно.", scanned))
     } else {
         Ok(format!("Совпадений: {}. Проверено текстовых файлов: {}.\n{}", matches, scanned, output))
     }
@@ -5131,7 +5134,7 @@ fn local_tools_system_prompt() -> &'static str {
 When local file or Windows desktop access is needed, you may call only these tools: \
 get_system_info{}; list_workspace{}; search_workspace{query}; read_workspace_file{name}; \
 write_workspace_file{name,content}; open_in_notepad{name}. \
-search_workspace ищет только по обычным текстовым файлам верхнего уровня внутри ./workspace, не более 500 файлов и 1 MiB на файл. \
+search_workspace ищет только по обычным текстовым файлам верхнего уровня внутри ./workspace, не более 100 файлов, 1 MiB на файл и 16 MiB суммарно. \
 Call a tool by emitting exactly <tool_call>{\"name\":\"tool_name\",\"arguments\":{...}}</tool_call>. \
 Never claim a tool ran unless a tool result is supplied. The workspace is a dedicated ./workspace folder. \
 No arbitrary shell, PowerShell, CMD, registry, network, or unrestricted filesystem access is available.\n"
