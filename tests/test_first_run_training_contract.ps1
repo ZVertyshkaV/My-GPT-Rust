@@ -12,6 +12,7 @@ function Assert-Contains {
 }
 
 Assert-Contains $gui '--require-checkpoint --auto-train-to 50000' 'Windows GUI must request automatic resumable pretraining to global step 50,000.'
+Assert-Contains $gui 'if (model100m) ShowPage("Обучение");' 'The 100M install must open its live training dashboard on startup.'
 Assert-Contains $rust '--auto-train-to' 'Rust engine does not implement the automatic training target argument.'
 Assert-Contains $rust 'AUTO_TRAIN_START:' 'Rust engine does not report automatic training start.'
 Assert-Contains $rust 'INITIAL_CHECKPOINT_SAVED:' 'Fresh model weights must be checkpointed before first-run tokenization/training.'
