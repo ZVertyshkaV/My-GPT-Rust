@@ -1,10 +1,10 @@
 # Vertyshka_AI 100M Agent — технический план
 
-Дата сверки репозитория: 2026-12-30  
-Целевая ветка: `linux`  
-Сверенный HEAD: `f8ce92aa9ec04d47d20f43bc6e21076ad80bdaa9`
+Дата обновления: 2026-12-31  
+Основная ветка: `main`  
+Профиль по умолчанию: FULL 100M
 
-> Это спецификация следующего поколения, а не утверждение, что модель 100M уже реализована или проверена на T4. Изменения ядра следует делать отдельной серией коммитов в `linux`; `main` и текущие файлы checkpoint не трогать.
+> Статус: архитектура FULL 100M реализована в `main`; Windows и Colab используют её как профиль по умолчанию, а POCKET/FULL 50M оставлены для совместимости. Linux Rust/CUDA checks, Python tests и Windows build/package CI прошли. Это не доказывает производительность на настоящей Tesla T4 и не заменяет проверку миграции на пользовательском checkpoint: эти два runtime-гейта остаются открытыми.
 
 ## 1. Цель
 
@@ -16,22 +16,21 @@ Vertyshka_AI должна стать компактной русскоязычн
 
 Модель не должна изображать выполненную операцию: если инструмент не запускался или проверка не прошла, агент обязан так и сообщить.
 
-## 2. Что фактически есть в текущей ветке
+## 2. Что фактически реализовано в main
 
-В `gpt_v3_cuda.rs` на момент сверки:
+В `gpt_v3_cuda.rs` поддерживаются три отдельные конфигурации:
 
-- `N_LAYER=6`, `LOOP=2`, `D=768`, `F=1856`;
-- `N_HEAD=8`, `N_KV=4`, `HD=96`, словарь `VOCAB=8192`, контекст `2048`;
-- `TOTAL=50,342,784` параметра в FULL;
-- два прохода повторно используют общие веса — параметры от этого не удваиваются;
-- есть RMSNorm, QK-Norm, RoPE, SwiGLU, GQA, gated attention, attention residual и MTP;
-- checkpoint имеет формат, жёстко привязанный к версии/размеру модели и отпечатку токенизатора.
+- POCKET 50M: 49,163,136 параметров, 6 слоёв, `D=768`, `F=1856`, checkpoint `brain_v6.bin`;
+- FULL 50M: 50,342,784 параметра, 6 слоёв, `D=768`, `F=1856`, checkpoint `brain_v6_full.bin`;
+- FULL 100M: **99,605,184** параметра, 13 слоёв, `D=768`, `F=2048`, checkpoint `brain_v7_100m.bin`.
 
-В CUDA-пути уже объявлен `CUBLAS_COMPUTE_32F_FAST_16F`. GEMM передаёт типы данных `CUDA_R_32F`, использует FP32 accumulation и может перейти на обычный SGEMM при недоступности быстрого режима. Это **FP32-хранение с быстрым FP16 Tensor Core multiply**, а не полноценное FP16-хранение весов. Пользовательская CUDA-часть `cuda_kernels.cu` в основном использует `float`. Любое изменение точности нужно сопровождать сравнением loss, градиентов и результатов forward/backward.
+Общие параметры: `N_HEAD=8`, `N_KV=4`, `HD=96`, словарь MorphBPE `VOCAB=8192`, контекст 2048, RMSNorm, QK-Norm, RoPE, SwiGLU, GQA и MTP. `LOOP=2` повторно использует общие веса и не удваивает parameter count. Основные build/launcher scripts и Colab notebook выбирают 100M по умолчанию; POCKET и FULL 50M остаются явными режимами.
 
-В текущем `prepare_data.py` перечислены Rust-репозитории и `d0rj/RusLit`; скрипт ограничивает размер корпуса, но не проверяет лицензию каждого репозитория/файла. До следующей сборки корпуса нужен отдельный license gate.
+Для 100M добавлены отдельная версия checkpoint и явный импорт `--import-v6-checkpoint <path>`. Импорт валидирует формат и MorphBPE fingerprint, сохраняет совместимые части V6, расширяет FFN и добавляет нейтрально инициализированные слои. Исходный checkpoint 50M не перезаписывается. Adam moments и global step сбрасываются: это warm-start новой архитектуры, а не точное продолжение оптимизационной траектории.
 
-В текущем Colab notebook в ячейке конфигурации установлено `TARGET_STEPS=50000`; SFT seed — 22 диалога, первый проход — 25 шагов. Это стартовая проверка парсера/маски, а не достаточный объём для хорошего агента. Перед масштабным запуском надо согласовать target steps между notebook, Rust CLI и планировщиком.
+В CUDA-пути используется `CUBLAS_COMPUTE_32F_FAST_16F` при распознанном Tensor Core GPU. Хранение весов, master parameters, gradients, Adam states и checkpoint остаётся FP32; обычный SGEMM является отдельным fallback. Это **не полноценное FP16-хранение модели**. Реальная производительность и peak VRAM 100M на Tesla T4 ещё не измерены.
+
+В репозитории есть manifest источников корпуса с deny-until-verified policy и безопасные базовые сборщики. Однако полный per-file license gate, масштабный provenance-aware streaming corpus builder и 1000-книжный каталог ещё не реализованы. Colab использует `TARGET_STEPS=50000`; SFT seed — 22 диалога и первый smoke pass — 25 шагов. Это техническая проверка конвейера, а не достаточный объём для сильного instruction following.
 
 ## 3. Целевая архитектура около 100M
 
@@ -73,7 +72,7 @@ Vertyshka_AI должна стать компактной русскоязычн
 
 **Второй этап (после тестов):** добавить отдельные FP16 device weights/activations и FP32 accumulation. После шага Adam обновлять FP32 master weights и синхронизировать FP16-копию на GPU. Для нестабильных участков предусмотреть loss scaling, проверку NaN/Inf и skip update при overflow. FP16-файл не должен становиться единственным master checkpoint.
 
-Постоянные FP32-массивы модели 99,634,176 параметров: один массив ≈398.5 MB (≈380 MiB). Четыре массива `p + grad + Adam m + Adam v` занимают около 1.59 GB (≈1.49 GiB), не считая Work/activations/attention scratch. Это оценка постоянных массивов, а не полное потребление VRAM. Реальную память и скорость надо измерить на T4; по одной формуле нельзя обещать, что длинный контекст и полный backward поместятся в VRAM.
+Постоянные FP32-массивы модели 99,605,184 параметров: один массив ≈398.5 MB (≈380 MiB). Четыре массива `p + grad + Adam m + Adam v` занимают около 1.59 GB (≈1.49 GiB), не считая Work/activations/attention scratch. Это оценка постоянных массивов, а не полное потребление VRAM. Реальную память и скорость надо измерить на T4; по одной формуле нельзя обещать, что длинный контекст и полный backward поместятся в VRAM.
 
 ## 5. Как учить именно агента
 
@@ -206,7 +205,7 @@ Seed из 22 диалогов сохранить как smoke-test, но не с
 
 ## 10. Проверки перед любым большим запуском
 
-1. Unit tests: parameter count ровно 99,634,176; правильные layout offsets; новый checkpoint header; несовместимый v6 checkpoint явно отвергается.
+1. Unit tests: parameter count ровно 99,605,184; правильные layout offsets; новый checkpoint header; несовместимый v6 checkpoint явно отвергается.
 2. Numerical tests: CPU reference vs CUDA; FP32 reference vs FAST_16F; finite loss/grad; gradient check на малом тензоре; no silent fallback в strict mode.
 3. Training smoke test: синтетический batch, затем небольшой корпус; loss уменьшается на train, validation не деградирует, checkpoint сохраняется и загружается.
 4. Resume test: остановка посередине raw pretraining и SFT продолжает точный оставшийся шаг; старый 50M checkpoint остаётся неизменным.
@@ -214,16 +213,15 @@ Seed из 22 диалогов сохранить как smoke-test, но не с
 6. Agent tests: корректный JSON tool call, отказ на запрещённый путь, timeout, цикл, tool error, ложный tool result, подтверждение перед опасным действием.
 7. T4 benchmark: одинаковые checkpoint, corpus, sequence length и 5 warmup + 20 measured steps; сравнить tokens/sec, peak VRAM, GPU utilization, H2D/D2H, sync count и число CPU fallback. Не объявлять ускорение без измерения.
 
-## 11. Очерёдность реализации в ветке linux
+## 11. Статус реализации и оставшиеся этапы
 
-1. Добавить эту спецификацию и corpus manifest; провести license audit существующих источников.
-2. Добавить конфигурацию 100M за отдельным build flag, не меняя 50M defaults: 13 слоёв, D=768, F=2048.
-3. Добавить parameter-layout tests (99,605,184), новый checkpoint version и безопасный resume; отдельно тестировать импорт v6 50M.
-4. Сделать FP16/Tensor Core режим наблюдаемым: логировать выбранный GEMM path, precision, fallback и overflow. Не менять master checkpoint precision.
-5. Добавить новый потоковый corpus builder с per-file license gate, provenance, dedup и shard-индексом.
-6. Расширить JSONL parser для tool calls/tool results и явных assistant masks.
-7. Реализовать sandboxed tool runtime и end-to-end agent loop.
-8. Добавить SFT на расширенном диалоговом наборе, затем tool trajectories; preference training — только после появления проверяемых chosen/rejected пар.
-9. Провести CPU/CUDA CI, затем короткий T4 test. Длинное обучение разрешать только после прохождения всех gate.
+1. **Базовая архитектура 100M — реализована.** 13 слоёв, D=768, F=2048; exact parameter count 99,605,184 закреплён тестами. 50M/Pocket режимы сохранены.
+2. **Checkpoint V7 и warm-start V6→V7 — реализованы в коде.** Автоматизированный importer и safety guards добавлены. Остаётся прогнать миграцию на реальном пользовательском checkpoint и выполнить post-import validation/forward smoke test.
+3. **Сборки и CI — реализованы.** Linux Rust/CUDA compile checks и Windows сборки/test jobs для POCKET, FULL 50M и FULL 100M проходят. Это compile/unit coverage, не CUDA hardware validation.
+4. **Precision/telemetry — частично реализованы.** FP32 storage + FAST_16F Tensor Core path, transfer counters, sync counts и fallback counters присутствуют. Нужны CUDA events, строгая политика обязательных GPU ops и device-side time attribution.
+5. **Corpus governance — частично реализован.** Source manifest содержит 21 источник и deny-until-verified policy; стартовые builder scripts есть. Per-file license gate, streaming shards, provenance/dedup index и reproducible large-corpus pipeline остаются задачей.
+6. **SFT — assistant-only masking реализован.** Seed из 22 диалогов — только smoke test. Нужен большой курируемый набор, robust validation split и проверка качества ответов.
+7. **Tool-use обучение и полноценный end-to-end sandboxed agent loop — остаются открытыми.** Нужны trajectory schema, error/timeout tests и строгая проверка фактического результата инструментов.
+8. **T4 runtime benchmark — открыт.** Измерить 5 warmup + 20 measured steps, tokens/sec, peak VRAM, GPU utilization, H2D/D2H, sync count и fallback. Не объявлять ускорение без измерения.
 
-**Критерий готовности:** модель 100M запускается отдельной сборкой, checkpoint 50M не затронут, T4 precision path подтверждён логом, новый корпус воспроизводим по manifest, а агент умеет вызвать разрешённый инструмент, проверить фактический ответ и безопасно остановиться при ошибке.
+**Критерий завершения проекта:** реальная миграция checkpoint проходит с сохранением старого файла; 100M проходит forward/backward and resume validation; T4 benchmark воспроизводим; corpus shards имеют проверяемые source/license metadata; агентские tool calls ограничены sandbox и проверяются end-to-end.
