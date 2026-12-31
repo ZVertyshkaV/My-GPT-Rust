@@ -147,18 +147,31 @@ function Export-ProjectAudit {
         $lines.Add(('Git for Windows: ' + ($gitVersion | Out-String).Trim()))
     } else { $lines.Add('Git for Windows: NOT FOUND') }
     $cscCommand = Get-Command csc.exe -ErrorAction SilentlyContinue
-    if ($cscCommand) { $lines.Add(('C# compiler: ' + $cscCommand.Source)) }
+    if ($cscCommand) { $cscFound = $cscCommand.Source }
     else {
         $cscCandidates = @(
             (Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'),
             (Join-Path $env:WINDIR 'Microsoft.NET\Framework\v4.0.30319\csc.exe')
         )
         $cscFound = $cscCandidates | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
-        $lines.Add(('C# compiler: ' + $(if ($cscFound) { $cscFound } else { 'NOT FOUND (required only for local GUI builds)' })))
+        if (-not $cscFound) {
+            $vsRoot = Join-Path $env:ProgramFiles 'Microsoft Visual Studio'
+            if (Test-Path -LiteralPath $vsRoot) {
+                $cscFound = Get-ChildItem -LiteralPath $vsRoot -Filter csc.exe -File -Recurse -ErrorAction SilentlyContinue |
+                    Where-Object { $_.FullName -match 'Roslyn' } |
+                    Select-Object -First 1 -ExpandProperty FullName
+            }
+        }
     }
+    $lines.Add(('C# compiler: ' + $(if ($cscFound) { $cscFound } else { 'NOT FOUND (required only for local GUI builds)' })))
     $clCommand = Get-Command cl.exe -ErrorAction SilentlyContinue
-    if ($clCommand) { $lines.Add(('MSVC C++ compiler: ' + $clCommand.Source)) }
-    else { $lines.Add('MSVC C++ compiler: NOT FOUND in current PATH (required only for local CUDA builds)') }
+    $clFound = if ($clCommand) { $clCommand.Source } else { $null }
+    if (-not $clFound -and $env:VCToolsInstallDir) {
+        $candidateCl = Join-Path $env:VCToolsInstallDir 'bin\Hostx64\x64\cl.exe'
+        if (Test-Path -LiteralPath $candidateCl) { $clFound = $candidateCl }
+    }
+    if ($clFound) { $lines.Add(('MSVC C++ compiler: ' + $clFound)) }
+    else { $lines.Add('MSVC C++ compiler: NOT FOUND in current PATH / VCToolsInstallDir (required only for local CUDA builds)') }
     $lines.Add('')
     $lines.Add('[Source repository]')
     if (Test-Path -LiteralPath (Join-Path $sourceRoot '.git')) {
@@ -254,7 +267,7 @@ $hashBox=New-Object Windows.Forms.TextBox; $hashBox.Dock='Fill'
 $grid.Controls.Add($urlBox,1,0); $grid.Controls.Add($nameBox,1,1); $grid.Controls.Add($hashBox,1,2)
 $note=New-Object Windows.Forms.Label; $note.Text='Только HTTPS и официальные GitHub-хосты. Существующие файлы не перезаписываются.'; $note.Dock='Fill'; $note.ForeColor=[Drawing.Color]::LightGray; $grid.Controls.Add($note,1,3)
 $group.Controls.Add($grid); $layout.Controls.Add($group,0,2)
-$actions=New-Object Windows.Forms.FlowLayoutPanel; $actions.Dock='Fill'; $actions.WrapContents=$false
+$actions=New-Object Windows.Forms.FlowLayoutPanel; $actions.Dock='Fill'; $actions.WrapContents=$false; $actions.AutoScroll=$true
 $downloadButton=New-Object Windows.Forms.Button; $downloadButton.Text='Скачать файл'; $downloadButton.AutoSize=$true; $downloadButton.Height=34
 $actions.Controls.Add($downloadButton)
 $openDownloads=New-Object Windows.Forms.Button; $openDownloads.Text='Открыть ProjectDownloads'; $openDownloads.AutoSize=$true; $openDownloads.Height=34
