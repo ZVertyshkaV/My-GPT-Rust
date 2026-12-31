@@ -79,6 +79,15 @@ namespace GPTDesktop
         private long lastGlobalStep;
         private string cachedTokenizerFingerprint;
         private bool tokenizerFingerprintLoaded;
+        private readonly Dictionary<string, string> onlineCorpusBackups = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        private readonly List<string> onlineCorpusTargets = new List<string>();
+        private string onlineSftTarget;
+        private string onlineSftBackup;
+        private bool cleanupOnlineRawAfterTrain;
+        private bool cleanupOnlineSftAfterTrain;
+        private bool onlineSftAfterRaw;
+        private int pendingOnlineSftSteps;
+        private string pendingOnlineSftFile;
 
         public MainForm(bool full, bool use100m)
         {
@@ -493,6 +502,7 @@ namespace GPTDesktop
             toolbar.Controls.Add(MakeButton("Менеджер checkpoint", CardAlt, delegate { ShowCheckpointManager(); }));
             toolbar.Controls.Add(MakeButton("Экспорт GGUF", CardAlt, delegate { ExportGguf(); }));
             toolbar.Controls.Add(MakeButton("Инструменты проекта", CardAlt, delegate { StartProjectManager(); }));
+            toolbar.Controls.Add(MakeButton("Интернет / датасеты", Accent, delegate { OpenOnlineLearning(); }));
             page.Controls.Add(toolbar);
 
             var card = MakeCard();
@@ -523,6 +533,152 @@ namespace GPTDesktop
             page.Controls.Add(card);
             toolbar.BringToFront();
             return page;
+        }
+
+        private void OpenOnlineLearning()
+        {
+            if (trainingActive)
+            {
+                MessageBox.Show("Нельзя менять обучающие корпуса во время активной тренировки. Сначала останови обучение и дождись сохранения checkpoint.",
+                    "Интернет-обучение", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+
+            using (OnlineLearningForm form = new OnlineLearningForm(baseDir))
+            {
+                if (form.ShowDialog(this) != DialogResult.OK) return;
+
+                onlineCorpusBackups.Clear();
+                onlineCorpusTargets.Clear();
+                foreach (string target in form.CorpusTargetPaths)
+                    onlineCorpusTargets.Add(target);
+                foreach (KeyValuePair<string, string> pair in form.CorpusBackupPaths)
+                    onlineCorpusBackups[pair.Key] = pair.Value;
+
+                onlineSftTarget = form.ProducedSft ? form.SftTargetPath : null;
+                onlineSftBackup = form.ProducedSft ? form.SftBackupPath : null;
+                RefreshFiles();
+
+                bool startRaw = form.AutoStartRaw &&
+                    File.Exists(Path.Combine(baseDir, "rus_corpus.txt")) &&
+                    File.Exists(Path.Combine(baseDir, "rust_corpus.txt"));
+                bool startSft = form.AutoStartSft && !String.IsNullOrEmpty(onlineSftTarget) &&
+                    File.Exists(onlineSftTarget);
+
+                if (form.AutoStartRaw && !startRaw)
+                    AppendConsole("Автозапуск raw пропущен: нужны оба файла rus_corpus.txt и rust_corpus.txt. Загруженные файлы оставлены на диске.", Red);
+
+                if (startRaw)
+                {
+                    cleanupOnlineRawAfterTrain = form.CleanupAfterTraining;
+                    onlineSftAfterRaw = startSft;
+                    if (startSft)
+                    {
+                        cleanupOnlineSftAfterTrain = form.CleanupAfterTraining;
+                        pendingOnlineSftSteps = form.SftTrainingSteps;
+                        pendingOnlineSftFile = form.SftFileName;
+                    }
+                    StartOnlineRawTraining(form.RawTrainingSteps);
+                }
+                else if (startSft)
+                {
+                    cleanupOnlineRawAfterTrain = form.CleanupAfterTraining && onlineCorpusTargets.Count > 0;
+                    cleanupOnlineSftAfterTrain = form.CleanupAfterTraining;
+                    StartOnlineSftTraining(form.SftFileName, form.SftTrainingSteps);
+                }
+                else
+                {
+                    onlineSftAfterRaw = false;
+                    AppendConsole("Данные подготовлены. Запусти raw pretraining или SFT на вкладке «Обучение».", Green);
+                }
+            }
+        }
+
+        private void StartOnlineRawTraining(int steps)
+        {
+            if (trainingActive) return;
+            requestedSteps = steps;
+            trainingProgress.Value = 0;
+            trainingInfo.Text = "Онлайн-данные готовы. Запуск raw pretraining...";
+            if (SendEngineCommand("обучи " + steps.ToString()))
+            {
+                trainingActive = true;
+                AppendConsole("Онлайн-pretraining запущен. Временные корпуса будут очищены после TRAIN_END, старые файлы восстановятся.", Green);
+            }
+            else
+            {
+                SetTrainingInfo("Не удалось запустить raw pretraining. Загруженные файлы сохранены.", Red);
+                cleanupOnlineRawAfterTrain = false;
+                onlineSftAfterRaw = false;
+            }
+        }
+
+        private void StartOnlineSftTraining(string file, int steps)
+        {
+            if (trainingActive) return;
+            if (String.IsNullOrEmpty(file) || file.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0 ||
+                !File.Exists(Path.Combine(baseDir, file)))
+            {
+                SetTrainingInfo("Онлайн SFT-файл не найден. Файл оставлен без удаления.", Red);
+                cleanupOnlineSftAfterTrain = false;
+                return;
+            }
+            requestedSteps = steps;
+            trainingProgress.Value = 0;
+            trainingInfo.Text = "Запуск assistant-only SFT на загруженных диалогах...";
+            if (SendEngineCommand("sft " + file + " " + steps.ToString()))
+            {
+                trainingActive = true;
+                AppendConsole("Онлайн SFT запущен на " + file + ".", Green);
+            }
+            else
+            {
+                SetTrainingInfo("Не удалось запустить онлайн SFT. Датасет сохранён.", Red);
+                cleanupOnlineRawAfterTrain = false;
+                cleanupOnlineSftAfterTrain = false;
+                onlineSftAfterRaw = false;
+            }
+        }
+
+        private void RestoreOnlineFile(string target, string backup)
+        {
+            if (String.IsNullOrEmpty(target)) return;
+            try
+            {
+                if (File.Exists(target)) File.Delete(target);
+                if (!String.IsNullOrEmpty(backup) && File.Exists(backup))
+                    File.Move(backup, target);
+                AppendConsole("Временные обучающие данные очищены: " + Path.GetFileName(target) +
+                    (String.IsNullOrEmpty(backup) ? "" : "; исходный файл восстановлен."), TextMuted);
+            }
+            catch (Exception ex)
+            {
+                AppendConsole("Не удалось очистить онлайн-файл " + Path.GetFileName(target) + ": " + ex.Message +
+                    ". Файл и резервная копия сохранены для ручного восстановления.", Red);
+            }
+        }
+
+        private void CleanupOnlineCorpora()
+        {
+            foreach (string target in onlineCorpusTargets)
+            {
+                string backup;
+                onlineCorpusBackups.TryGetValue(target, out backup);
+                RestoreOnlineFile(target, backup);
+            }
+            onlineCorpusTargets.Clear();
+            onlineCorpusBackups.Clear();
+            cleanupOnlineRawAfterTrain = false;
+            RefreshFiles();
+        }
+
+        private void CleanupOnlineSft()
+        {
+            RestoreOnlineFile(onlineSftTarget, onlineSftBackup);
+            onlineSftTarget = null;
+            onlineSftBackup = null;
+            cleanupOnlineSftAfterTrain = false;
+            RefreshFiles();
         }
 
         private long ExpectedCheckpointParameters()
@@ -1284,6 +1440,21 @@ namespace GPTDesktop
                 trainingActive = false;
                 SetProgress(1000); // clamp to ProgressBar.Minimum..Maximum (default maximum is 100)
                 SetTrainingInfo("Сессия обучения завершена. Checkpoint сохранён движком.", Green);
+                if (cleanupOnlineRawAfterTrain) CleanupOnlineCorpora();
+
+                if (onlineSftAfterRaw)
+                {
+                    onlineSftAfterRaw = false;
+                    string nextFile = pendingOnlineSftFile;
+                    int nextSteps = pendingOnlineSftSteps;
+                    pendingOnlineSftFile = null;
+                    pendingOnlineSftSteps = 0;
+                    AppendConsole("Raw pretraining завершён. Перехожу к онлайн SFT.", Green);
+                    StartOnlineSftTraining(nextFile, nextSteps);
+                    return;
+                }
+
+                if (cleanupOnlineSftAfterTrain) CleanupOnlineSft();
                 RefreshFiles();
             }
         }
