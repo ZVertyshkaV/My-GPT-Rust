@@ -1,0 +1,899 @@
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.Drawing;
+using System.IO;
+using System.IO.Compression;
+using System.Net;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.RegularExpressions;
+using System.Threading;
+using System.Web.Script.Serialization;
+using System.Windows.Forms;
+
+namespace GPTDesktop
+{
+    // Online data collection runs inside Vertyshka_AI.exe. It does not invoke Git,
+    // Python, PowerShell, external downloaders, or shell commands.
+    public sealed class OnlineLearningForm : Form
+    {
+        private const string HfDataset = "ZeroAgency/ru-instruct-conversation-v1";
+        private const long MiB = 1024L * 1024L;
+        private readonly string root;
+        private readonly CheckedListBox githubSources;
+        private readonly CheckBox hfSft;
+        private readonly CheckBox autoRaw;
+        private readonly CheckBox autoSft;
+        private readonly CheckBox cleanupAfterTraining;
+        private readonly NumericUpDown maxDataMb;
+        private readonly NumericUpDown maxSftRows;
+        private readonly NumericUpDown rawSteps;
+        private readonly NumericUpDown sftSteps;
+        private readonly TextBox logBox;
+        private readonly Button startButton;
+        private readonly Button stopButton;
+        private Thread worker;
+        private volatile bool stopRequested;
+        private bool completed;
+        private bool success;
+        private bool producedRussian;
+        private bool producedRust;
+        private bool producedSft;
+        private string sftBackup;
+        private readonly Dictionary<string, string> corpusBackups = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        private readonly List<string> corpusTargets = new List<string>();
+
+        private sealed class SourceItem
+        {
+            public string Repo;
+            public string Kind;
+            public string License;
+            public SourceItem(string repo, string kind, string license)
+            {
+                Repo = repo;
+                Kind = kind;
+                License = license;
+            }
+            public override string ToString()
+            {
+                return Repo + "  ·  " + (Kind == "rust" ? "Rust-код" : "русские тексты") + "  ·  " + License;
+            }
+        }
+
+        private sealed class CorpusBuild
+        {
+            public string Target;
+            public string Temp;
+            public long MaxBytes;
+            public long Bytes;
+            public int Files;
+            public StreamWriter Writer;
+            public readonly HashSet<string> Hashes = new HashSet<string>(StringComparer.Ordinal);
+        }
+
+        public bool AutoStartRaw { get; private set; }
+        public bool AutoStartSft { get; private set; }
+        public bool CleanupAfterTraining { get { return cleanupAfterTraining.Checked; } }
+        public int RawTrainingSteps { get { return Decimal.ToInt32(rawSteps.Value); } }
+        public int SftTrainingSteps { get { return Decimal.ToInt32(sftSteps.Value); } }
+        public string SftFileName { get { return "sft_online.jsonl"; } }
+        public string SftTargetPath { get { return Path.Combine(root, SftFileName); } }
+        public string SftBackupPath { get { return sftBackup; } }
+        public IList<string> CorpusTargetPaths { get { return corpusTargets.AsReadOnly(); } }
+        public IDictionary<string, string> CorpusBackupPaths
+        {
+            get { return new Dictionary<string, string>(corpusBackups, StringComparer.OrdinalIgnoreCase); }
+        }
+        public bool ProducedSft { get { return producedSft; } 
+
+        public OnlineLearningForm(string applicationDirectory)
+        {
+            root = Path.GetFullPath(applicationDirectory);
+            Text = "Vertyshka_AI — интернет и обучение";
+            StartPosition = FormStartPosition.CenterParent;
+            Size = new Size(920, 740);
+            MinimumSize = new Size(780, 620);
+            BackColor = Color.FromArgb(13, 17, 24);
+            ForeColor = Color.FromArgb(235, 240, 247);
+            Font = new Font("Segoe UI", 9F);
+
+            var layout = new TableLayoutPanel();
+            layout.Dock = DockStyle.Fill;
+            layout.Padding = new Padding(16);
+            layout.ColumnCount = 1;
+            layout.RowCount = 5;
+            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 72));
+            layout.RowStyles.Add(new RowStyle(SizeType.Percent, 48));
+            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 126));
+            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 58));
+            layout.RowStyles.Add(new RowStyle(SizeType.Percent, 52));
+            Controls.Add(layout);
+
+            var header = new Panel();
+            header.Dock = DockStyle.Fill;
+            var title = MakeLabel("ONLINE DATA MANAGER", 16F, FontStyle.Bold, Color.FromArgb(91, 156, 245));
+            title.Location = new Point(2, 0);
+            title.AutoSize = true;
+            header.Controls.Add(title);
+            var subtitle = MakeLabel("Сбор данных внутри Vertyshka_AI.exe · без Python, Git и внешних скриптов", 9F, FontStyle.Regular, Color.FromArgb(147, 161, 181));
+            subtitle.Location = new Point(4, 36);
+            subtitle.AutoSize = true;
+            header.Controls.Add(subtitle);
+            layout.Controls.Add(header, 0, 0);
+
+            var sourceCard = MakeCard();
+            sourceCard.Dock = DockStyle.Fill;
+            var sourceTitle = MakeLabel("Источники GitHub", 11F, FontStyle.Bold, Color.FromArgb(235, 240, 247));
+            sourceTitle.Location = new Point(14, 10);
+            sourceTitle.AutoSize = true;
+            sourceCard.Controls.Add(sourceTitle);
+            githubSources = new CheckedListBox();
+            githubSources.Location = new Point(14, 38);
+            githubSources.Size = new Size(830, 150);
+            githubSources.Anchor = AnchorStyles.Top | AnchorStyles.Bottom | AnchorStyles.Left | AnchorStyles.Right;
+            githubSources.CheckOnClick = true;
+            githubSources.BorderStyle = BorderStyle.FixedSingle;
+            githubSources.BackColor = Color.FromArgb(29, 39, 53);
+            githubSources.ForeColor = Color.FromArgb(235, 240, 247);
+            githubSources.Items.Add(new SourceItem("tokio-rs/tokio", "rust", "MIT"), true);
+            githubSources.Items.Add(new SourceItem("serde-rs/serde", "rust", "MIT OR Apache-2.0"), true);
+            githubSources.Items.Add(new SourceItem("BurntSushi/ripgrep", "rust", "MIT OR UNLICENSE"), true);
+            githubSources.Items.Add(new SourceItem("clap-rs/clap", "rust", "MIT OR Apache-2.0"), true);
+            githubSources.Items.Add(new SourceItem("TheAlgorithms/Rust", "rust", "MIT"), true);
+            githubSources.Items.Add(new SourceItem("d0rj/RusLit", "rus", "Проверить лицензию отдельных текстов"), true);
+            sourceCard.Controls.Add(githubSources);
+            layout.Controls.Add(sourceCard, 0, 1);
+
+            var options = MakeCard();
+            options.Dock = DockStyle.Fill;
+            var optionsTitle = MakeLabel("Hugging Face и параметры", 11F, FontStyle.Bold, Color.FromArgb(235, 240, 247));
+            optionsTitle.Location = new Point(14, 10);
+            optionsTitle.AutoSize = true;
+            options.Controls.Add(optionsTitle);
+
+            hfSft = new CheckBox();
+            hfSft.Text = "Скачать русскоязычные диалоги для SFT: " + HfDataset;
+            hfSft.Checked = true;
+            hfSft.AutoSize = true;
+            hfSft.ForeColor = Color.FromArgb(235, 240, 247);
+            hfSft.Location = new Point(14, 40);
+            options.Controls.Add(hfSft);
+
+            options.Controls.Add(MakeLabel("Лимит raw-данных (МБ):", 9F, FontStyle.Regular, Color.FromArgb(147, 161, 181)).WithLocation(14, 76));
+            maxDataMb = MakeNumber(300, 10, 450);
+            maxDataMb.Location = new Point(180, 72);
+            maxDataMb.Width = 100;
+            options.Controls.Add(maxDataMb);
+
+            options.Controls.Add(MakeLabel("Диалогов SFT:", 9F, FontStyle.Regular, Color.FromArgb(147, 161, 181)).WithLocation(310, 76));
+            maxSftRows = MakeNumber(3000, 100, 20000);
+            maxSftRows.Location = new Point(410, 72);
+            maxSftRows.Width = 110;
+            options.Controls.Add(maxSftRows);
+
+            options.Controls.Add(MakeLabel("Ограничения: максимум 450 МБ на raw-корпус, 200 МБ на один архив, до 20 000 SFT-диалогов.", 8.5F, FontStyle.Regular, Color.FromArgb(147, 161, 181)).WithLocation(14, 106));
+            layout.Controls.Add(options, 0, 2);
+
+            var actions = MakeCard();
+            actions.Dock = DockStyle.Fill;
+            autoRaw = new CheckBox();
+            autoRaw.Text = "После загрузки запустить pretraining";
+            autoRaw.AutoSize = true;
+            autoRaw.ForeColor = Color.FromArgb(235, 240, 247);
+            autoRaw.Location = new Point(12, 12);
+            actions.Controls.Add(autoRaw);
+
+            autoSft = new CheckBox();
+            autoSft.Text = "После raw запустить SFT (или только SFT, если raw выключен)";
+            autoSft.AutoSize = true;
+            autoSft.ForeColor = Color.FromArgb(235, 240, 247);
+            autoSft.Location = new Point(12, 34);
+            actions.Controls.Add(autoSft);
+
+            cleanupAfterTraining = new CheckBox();
+            cleanupAfterTraining.Text = "После завершения обучения удалить новые корпуса и восстановить прежние файлы";
+            cleanupAfterTraining.Checked = true;
+            cleanupAfterTraining.AutoSize = true;
+            cleanupAfterTraining.ForeColor = Color.FromArgb(147, 161, 181);
+            cleanupAfterTraining.Location = new Point(420, 12);
+            actions.Controls.Add(cleanupAfterTraining);
+
+            actions.Controls.Add(MakeLabel("Raw steps:", 8.5F, FontStyle.Regular, Color.FromArgb(147, 161, 181)).WithLocation(420, 38));
+            rawSteps = MakeNumber(5000, 1, 10000000);
+            rawSteps.Location = new Point(490, 34);
+            rawSteps.Width = 95;
+            actions.Controls.Add(rawSteps);
+
+            actions.Controls.Add(MakeLabel("SFT steps:", 8.5F, FontStyle.Regular, Color.FromArgb(147, 161, 181)).WithLocation(600, 38));
+            sftSteps = MakeNumber(1000, 1, 10000000);
+            sftSteps.Location = new Point(670, 34);
+            sftSteps.Width = 95;
+            actions.Controls.Add(sftSteps);
+            layout.Controls.Add(actions, 0, 3);
+
+            logBox = new TextBox();
+            logBox.Dock = DockStyle.Fill;
+            logBox.Multiline = true;
+            logBox.ReadOnly = true;
+            logBox.ScrollBars = ScrollBars.Vertical;
+            logBox.BackColor = Color.FromArgb(17, 23, 32);
+            logBox.ForeColor = Color.FromArgb(220, 229, 240);
+            logBox.BorderStyle = BorderStyle.FixedSingle;
+            logBox.Font = new Font("Consolas", 9F);
+            layout.Controls.Add(logBox, 0, 4);
+
+            var footer = new Panel();
+            footer.Dock = DockStyle.Bottom;
+            footer.Height = 48;
+            footer.BackColor = Color.Transparent;
+            startButton = new Button();
+            startButton.Text = "СКАЧАТЬ И ПОДГОТОВИТЬ";
+            startButton.Width = 230;
+            startButton.Height = 36;
+            startButton.Location = new Point(0, 5);
+            startButton.Click += StartOrClose;
+            footer.Controls.Add(startButton);
+            stopButton = new Button();
+            stopButton.Text = "ОСТАНОВИТЬ";
+            stopButton.Width = 130;
+            stopButton.Height = 36;
+            stopButton.Location = new Point(240, 5);
+            stopButton.Enabled = false;
+            stopButton.Click += delegate { stopRequested = true; AddLog("Получен запрос остановки. Текущий сетевой запрос завершится по тайм-ауту, новые источники запускаться не будут."); };
+            footer.Controls.Add(stopButton);
+            layout.Controls.Add(footer, 0, 4);
+            logBox.BringToFront();
+
+            FormClosing += delegate(object sender, FormClosingEventArgs e)
+            {
+                if (worker != null && worker.IsAlive)
+                {
+                    stopRequested = true;
+                    e.Cancel = true;
+                    AddLog("Закрытие отложено до безопасной остановки текущей операции.");
+                }
+            };
+            AddLog("Источники ограничены заранее заданным списком. Перед использованием проверь лицензии файлов.");
+            AddLog("Временные ZIP удаляются после обработки; checkpoint и словари приложения не изменяются.");
+        }
+
+        private Panel MakeCard()
+        {
+            var p = new Panel();
+            p.BackColor = Color.FromArgb(23, 31, 43);
+            p.Padding = new Padding(12);
+            p.Margin = new Padding(0, 0, 0, 8);
+            return p;
+        }
+
+        private Label MakeLabel(string text, float size, FontStyle style, Color color)
+        {
+            var label = new Label();
+            label.Text = text;
+            label.Font = new Font("Segoe UI", size, style);
+            label.ForeColor = color;
+            label.BackColor = Color.Transparent;
+            return label;
+        }
+
+        private NumericUpDown MakeNumber(int value, int min, int max)
+        {
+            var n = new NumericUpDown();
+            n.Minimum = min;
+            n.Maximum = max;
+            n.Value = value;
+            n.Width = 100;
+            n.Font = new Font("Segoe UI", 9F);
+            n.BackColor = Color.FromArgb(29, 39, 53);
+            n.ForeColor = Color.FromArgb(235, 240, 247);
+            n.BorderStyle = BorderStyle.FixedSingle;
+            n.ThousandsSeparator = true;
+            return n;
+        }
+
+        private void StartOrClose(object sender, EventArgs e)
+        {
+            if (completed)
+            {
+                if (success)
+                {
+                    AutoStartRaw = autoRaw.Checked && (producedRussian || producedRust);
+                    AutoStartSft = autoSft.Checked && producedSft;
+                    DialogResult = DialogResult.OK;
+                }
+                else DialogResult = DialogResult.Cancel;
+                Close();
+                return;
+            }
+            if (worker != null && worker.IsAlive) return;
+            stopRequested = false;
+            startButton.Enabled = false;
+            stopButton.Enabled = true;
+            LogSafe("Запускаю сбор источников...");
+            worker = new Thread(DoWork);
+            worker.IsBackground = true;
+            worker.Name = "Vertyshka online data";
+            worker.Start();
+        }
+
+        private void DoWork()
+        {
+            string tempRoot = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "Vertyshka_AI", "online-staging", Guid.NewGuid().ToString("N"));
+            CorpusBuild rus = null;
+            CorpusBuild rust = null;
+            string sftTemp = null;
+            string manifestPath = Path.Combine(root, "online_sources_manifest.txt");
+            try
+            {
+                Directory.CreateDirectory(tempRoot);
+                int rawMb = Decimal.ToInt32(maxDataMb.Value);
+                int selectedKinds = 0;
+                foreach (object item in githubSources.CheckedItems)
+                {
+                    SourceItem src = item as SourceItem;
+                    if (src != null && (src.Kind == "rus" || src.Kind == "rust")) selectedKinds++;
+                }
+                long perCorpusLimit = Math.Max(5L * MiB, (long)rawMb * MiB / Math.Max(1, selectedKinds > 1 ? 2 : 1));
+                if (perCorpusLimit > 450L * MiB) perCorpusLimit = 450L * MiB;
+
+                rus = CreateCorpusBuild(Path.Combine(root, "rus_corpus.txt"), tempRoot, perCorpusLimit);
+                rust = CreateCorpusBuild(Path.Combine(root, "rust_corpus.txt"), tempRoot, perCorpusLimit);
+                foreach (object item in githubSources.CheckedItems)
+                {
+                    if (stopRequested) break;
+                    SourceItem source = item as SourceItem;
+                    if (source == null) continue;
+                    try
+                    {
+                        ProcessGithubSource(source, tempRoot, manifestPath,
+                            source.Kind == "rus" ? rus : rust, 200L * MiB);
+                    }
+                    catch (Exception ex)
+                    {
+                        LogSafe("ОШИБКА GitHub " + source.Repo + ": " + ex.Message);
+                    }
+                }
+
+                if (!stopRequested && hfSft.Checked)
+                {
+                    try
+                    {
+                        sftTemp = Path.Combine(tempRoot, "sft_online.jsonl.tmp");
+                        ProcessHuggingFaceSft(sftTemp, manifestPath, Decimal.ToInt32(maxSftRows.Value));
+                    }
+                    catch (Exception ex)
+                    {
+                        LogSafe("ОШИБКА Hugging Face: " + ex.Message);
+                    }
+                }
+
+                CloseWriter(rus);
+                CloseWriter(rust);
+                if (stopRequested) LogSafe("Загрузка остановлена пользователем.");
+
+                if (rus.Files > 0 && new FileInfo(rus.Temp).Length >= MiB)
+                {
+                    CommitCorpus(rus);
+                    producedRussian = true;
+                }
+                else LogSafe("Русский корпус не заменён: нет минимум 1 МиБ пригодного нового текста.");
+
+                if (rust.Files > 0 && new FileInfo(rust.Temp).Length >= MiB)
+                {
+                    CommitCorpus(rust);
+                    producedRust = true;
+                }
+                else LogSafe("Rust-корпус не заменён: нет минимум 1 МиБ пригодного нового кода.");
+
+                if (!String.IsNullOrEmpty(sftTemp) && File.Exists(sftTemp) && new FileInfo(sftTemp).Length > 1024)
+                {
+                    CommitSft(sftTemp);
+                    producedSft = true;
+                }
+                success = producedRussian || producedRust || producedSft;
+                if (success)
+                    LogSafe("ПОДГОТОВКА ЗАВЕРШЕНА. Корпуса готовы; временные ZIP будут удалены.");
+                else
+                    LogSafe("Не получено пригодных данных. Существующие обучающие файлы не затронуты.");
+            }
+            catch (Exception ex)
+            {
+                LogSafe("КРИТИЧЕСКАЯ ОШИБКА: " + ex.Message);
+            }
+            finally
+            {
+                CloseWriter(rus);
+                CloseWriter(rust);
+                try { if (Directory.Exists(tempRoot)) Directory.Delete(tempRoot, true); } catch { }
+                try
+                {
+                    BeginInvoke((MethodInvoker)delegate
+                    {
+                        completed = true;
+                        startButton.Enabled = true;
+                        startButton.Text = success ? "ГОТОВО — ЗАКРЫТЬ" : "ЗАКРЫТЬ";
+                        stopButton.Enabled = false;
+                        if (!success) LogSafe("Можно закрыть окно. Проверь журнал ошибок выше.");
+                    });
+                }
+                catch { }
+            }
+        }
+
+        private CorpusBuild CreateCorpusBuild(string target, string tempRoot, long maxBytes)
+        {
+            CorpusBuild build = new CorpusBuild();
+            build.Target = target;
+            build.Temp = Path.Combine(tempRoot, Path.GetFileName(target) + ".new");
+            build.MaxBytes = maxBytes;
+            build.Writer = new StreamWriter(new FileStream(build.Temp, FileMode.CreateNew, FileAccess.Write, FileShare.Read),
+                new UTF8Encoding(false));
+            return build;
+        }
+
+        private void CloseWriter(CorpusBuild build)
+        {
+            if (build == null || build.Writer == null) return;
+            try { build.Writer.Flush(); build.Writer.Dispose(); } catch { }
+            build.Writer = null;
+        }
+
+        private void ProcessGithubSource(SourceItem source, string tempRoot, string manifestPath, CorpusBuild output, long maxArchiveBytes)
+        {
+            string api = "https://api.github.com/repos/" + source.Repo;
+            IDictionary<string, object> metadata = GetJson(api);
+            string branch = GetString(metadata, "default_branch");
+            if (String.IsNullOrEmpty(branch)) branch = "main";
+            string sha = "";
+            try
+            {
+                IDictionary<string, object> commit = GetJson(api + "/commits/" + Uri.EscapeDataString(branch));
+                sha = GetString(commit, "sha");
+            }
+            catch { }
+
+            if (!String.IsNullOrEmpty(sha) && ManifestContains(manifestPath, "github", source.Repo, sha))
+            {
+                LogSafe("Пропуск " + source.Repo + ": эта версия уже обработана (" + sha.Substring(0, Math.Min(8, sha.Length)) + ").");
+                return;
+            }
+
+            string zipPath = Path.Combine(tempRoot, SafeName(source.Repo) + ".zip");
+            string url = "https://codeload.github.com/" + source.Repo + "/zip/refs/heads/" + Uri.EscapeDataString(branch);
+            LogSafe("Скачиваю " + source.Repo + " (" + branch + ")...");
+            DownloadLimited(url, zipPath, maxArchiveBytes);
+
+            int before = output.Files;
+            using (FileStream zipFile = File.OpenRead(zipPath))
+            using (ZipArchive archive = new ZipArchive(zipFile, ZipArchiveMode.Read, false))
+            {
+                foreach (ZipArchiveEntry entry in archive.Entries)
+                {
+                    if (stopRequested) break;
+                    if (String.IsNullOrEmpty(entry.Name)) continue;
+                    string path = entry.FullName.Replace('\\', '/');
+                    string ext = Path.GetExtension(entry.Name);
+                    if (source.Kind == "rust")
+                    {
+                        if (!String.Equals(ext, ".rs", StringComparison.OrdinalIgnoreCase) || IsSkippedRustPath(path)) continue;
+                        if (entry.Length > 200000) continue;
+                        string text = ReadZipText(entry, 220000);
+                        AddCorpusText(output, text, 200, false);
+                    }
+                    else
+                    {
+                        if (!String.Equals(ext, ".txt", StringComparison.OrdinalIgnoreCase)) continue;
+                        if (entry.Length > 4L * MiB) continue;
+                        string text = ReadZipText(entry, 5L * MiB);
+                        AddCorpusText(output, text, 400, true);
+                    }
+                }
+            }
+            try { File.Delete(zipPath); } catch { }
+            int added = output.Files - before;
+            LogSafe(source.Repo + ": добавлено файлов — " + added.ToString("N0") + ", всего в корпусе — " +
+                output.Bytes.ToString("N0") + " байт.");
+            if (!String.IsNullOrEmpty(sha) && added > 0)
+                AppendManifest(manifestPath, "github", source.Repo, sha, source.License);
+        }
+
+        private bool IsSkippedRustPath(string path)
+        {
+            string p = "/" + path.ToLowerInvariant() + "/";
+            string[] blocked = { "/.git/", "/target/", "/tests/", "/test/", "/fixtures/", "/vendor/",
+                "/node_modules/", "/.github/", "/.idea/", "/.vscode/", "/benches/" };
+            foreach (string part in blocked) if (p.Contains(part)) return true;
+            return false;
+        }
+
+        private string ReadZipText(ZipArchiveEntry entry, long maxBytes)
+        {
+            using (Stream stream = entry.Open())
+            using (MemoryStream memory = new MemoryStream())
+            {
+                byte[] buffer = new byte[8192];
+                int n;
+                long total = 0;
+                while ((n = stream.Read(buffer, 0, buffer.Length)) > 0)
+                {
+                    total += n;
+                    if (total > maxBytes) throw new InvalidDataException("Файл архива превысил лимит чтения.");
+                    memory.Write(buffer, 0, n);
+                }
+                return new UTF8Encoding(false, true).GetString(memory.ToArray());
+            }
+        }
+
+        private void AddCorpusText(CorpusBuild output, string text, int minChars, bool russian)
+        {
+            if (output == null || output.Writer == null || String.IsNullOrWhiteSpace(text)) return;
+            text = text.Replace("\0", "").Replace("\r\n", "\n").Replace('\r', '\n').Trim();
+            if (text.Length < minChars || text.IndexOf("@generated", StringComparison.OrdinalIgnoreCase) >= 0) return;
+            if (russian && !LooksRussian(text)) return;
+            string digest = Sha256Text(text);
+            if (!output.Hashes.Add(digest)) return;
+            byte[] data = Encoding.UTF8.GetBytes(text + "\n\n");
+            if (output.Bytes + data.Length > output.MaxBytes) return;
+            output.Writer.Write(text);
+            output.Writer.Write("\n\n");
+            output.Bytes += data.Length;
+            output.Files++;
+        }
+
+        private bool LooksRussian(string value)
+        {
+            int letters = 0;
+            int cyrillic = 0;
+            foreach (char ch in value)
+            {
+                if (Char.IsLetter(ch))
+                {
+                    letters++;
+                    if ((ch >= '\u0400' && ch <= '\u04FF') || (ch >= '\u0500' && ch <= '\u052F')) cyrillic++;
+                }
+            }
+            return letters >= 20 && cyrillic >= 20 && cyrillic * 100 >= letters * 8;
+        }
+
+        private void ProcessHuggingFaceSft(string outputPath, string manifestPath, int maxRows)
+        {
+            string apiBase = "https://huggingface.co/api/datasets/" + HfDataset;
+            string revision = "";
+            try
+            {
+                IDictionary<string, object> info = GetJson(apiBase);
+                revision = GetString(info, "sha");
+            }
+            catch { }
+            if (!String.IsNullOrEmpty(revision) && ManifestContains(manifestPath, "hf", HfDataset, revision))
+            {
+                LogSafe("Пропуск Hugging Face: эта ревизия SFT уже загружалась (" + revision.Substring(0, Math.Min(8, revision.Length)) + ").");
+                return;
+            }
+
+            string config = "default";
+            string split = "train";
+            try
+            {
+                string splitUrl = "https://datasets-server.huggingface.co/splits?dataset=" + Uri.EscapeDataString(HfDataset);
+                IDictionary<string, object> splitResponse = GetJson(splitUrl);
+                IList splits = GetList(splitResponse, "splits");
+                if (splits != null && splits.Count > 0)
+                {
+                    bool found = false;
+                    foreach (object item in splits)
+                    {
+                        IDictionary<string, object> entry = item as IDictionary<string, object>;
+                        if (entry == null) continue;
+                        string candidateSplit = GetString(entry, "split");
+                        if (!String.Equals(candidateSplit, "train", StringComparison.OrdinalIgnoreCase)) continue;
+                        config = GetString(entry, "config");
+                        split = candidateSplit;
+                        found = true;
+                        break;
+                    }
+                    if (!found) throw new InvalidDataException("Dataset Viewer не сообщил split=train.");
+                }
+            }
+            catch (Exception ex)
+            {
+                LogSafe("Не удалось определить конфигурацию Hugging Face; пробую default/train: " + ex.Message);
+            }
+
+            int offset = 0;
+            int accepted = 0;
+            using (StreamWriter writer = new StreamWriter(new FileStream(outputPath, FileMode.CreateNew, FileAccess.Write, FileShare.Read), new UTF8Encoding(false)))
+            {
+                while (offset < maxRows && !stopRequested)
+                {
+                    int length = Math.Min(100, maxRows - offset);
+                    string rowsUrl = "https://datasets-server.huggingface.co/rows?dataset=" +
+                        Uri.EscapeDataString(HfDataset) + "&config=" + Uri.EscapeDataString(config) +
+                        "&split=" + Uri.EscapeDataString(split) + "&offset=" + offset.ToString() + "&length=" + length.ToString();
+                    IDictionary<string, object> response = GetJson(rowsUrl);
+                    IList rows = GetList(response, "rows");
+                    if (rows == null || rows.Count == 0) break;
+                    foreach (object rowObj in rows)
+                    {
+                        IDictionary<string, object> rowWrap = rowObj as IDictionary<string, object>;
+                        if (rowWrap == null) continue;
+                        IDictionary<string, object> row = rowWrap.Contains("row") ? rowWrap["row"] as IDictionary<string, object> : rowWrap;
+                        if (row == null) continue;
+                        string json = ConvertConversation(row.Contains("conversation") ? row["conversation"] : null);
+                        if (json == null) continue;
+                        writer.WriteLine(json);
+                        accepted++;
+                    }
+                    offset += rows.Count;
+                    LogSafe("Hugging Face: просмотрено " + offset.ToString("N0") + " / " + maxRows.ToString("N0") +
+                        ", принято диалогов: " + accepted.ToString("N0") + ".");
+                    if (rows.Count < length) break;
+                }
+                writer.Flush();
+            }
+            if (accepted == 0)
+            {
+                try { File.Delete(outputPath); } catch { }
+                throw new InvalidDataException("Не получено ни одного пригодного русскоязычного диалога. Проверь доступность Dataset Viewer.");
+            }
+            if (!String.IsNullOrEmpty(revision))
+                AppendManifest(manifestPath, "hf", HfDataset, revision, "dataset card / MIT; проверьте upstream-состав");
+            LogSafe("SFT: сформировано " + accepted.ToString("N0") + " диалогов.");
+        }
+
+        private string ConvertConversation(object value)
+        {
+            IList conversation = value as IList;
+            if (conversation == null) return null;
+            var messages = new List<KeyValuePair<string, string>>();
+            foreach (object item in conversation)
+            {
+                IDictionary<string, object> message = item as IDictionary<string, object>;
+                if (message == null) continue;
+                string role = GetString(message, "role").ToLowerInvariant();
+                if (role != "user" && role != "assistant") continue;
+                string content = GetString(message, "content");
+                if (String.IsNullOrWhiteSpace(content) || content.Length > 32768) continue;
+                content = content.Replace("\0", "").Trim();
+                if (content.Length < 2) continue;
+                if (messages.Count > 0 && messages[messages.Count - 1].Key == role)
+                {
+                    KeyValuePair<string, string> previous = messages[messages.Count - 1];
+                    messages[messages.Count - 1] = new KeyValuePair<string, string>(role, previous.Value + "\n" + content);
+                }
+                else messages.Add(new KeyValuePair<string, string>(role, content));
+            }
+            if (messages.Count < 2 || messages[0].Key != "user" || messages[messages.Count - 1].Key != "assistant") return null;
+            StringBuilder combined = new StringBuilder();
+            foreach (KeyValuePair<string, string> m in messages) combined.Append(m.Value).Append('\n');
+            if (!LooksRussian(combined.ToString())) return null;
+
+            StringBuilder json = new StringBuilder();
+            json.Append("{\"messages\":[");
+            for (int i = 0; i < messages.Count; i++)
+            {
+                if (i > 0) json.Append(',');
+                json.Append("{\"role\":\"").Append(messages[i].Key).Append("\",\"content\":\"")
+                    .Append(JsonEscape(messages[i].Value)).Append("\"}");
+            }
+            json.Append("]}");
+            return json.ToString();
+        }
+
+        private string JsonEscape(string value)
+        {
+            StringBuilder b = new StringBuilder(value.Length + 16);
+            foreach (char c in value)
+            {
+                switch (c)
+                {
+                    case '"': b.Append("\\\""); break;
+                    case '\\': b.Append("\\\\"); break;
+                    case '\b': b.Append("\\b"); break;
+                    case '\f': b.Append("\\f"); break;
+                    case '\n': b.Append("\\n"); break;
+                    case '\r': b.Append("\\r"); break;
+                    case '\t': b.Append("\\t"); break;
+                    default:
+                        if (c < 32) b.Append("\\u").Append(((int)c).ToString("x4"));
+                        else b.Append(c);
+                        break;
+                }
+            }
+            return b.ToString();
+        }
+
+        private void CommitCorpus(CorpusBuild build)
+        {
+            CloseWriter(build);
+            if (!File.Exists(build.Temp)) return;
+            string backup = null;
+            if (File.Exists(build.Target))
+            {
+                backup = build.Target + ".online-backup-" + DateTime.Now.ToString("yyyyMMdd-HHmmss-fff");
+                File.Move(build.Target, backup);
+            }
+            try
+            {
+                File.Move(build.Temp, build.Target);
+            }
+            catch
+            {
+                if (backup != null && !File.Exists(build.Target))
+                {
+                    try { File.Move(backup, build.Target); } catch { }
+                }
+                throw;
+            }
+            corpusBackups[build.Target] = backup;
+            corpusTargets.Add(build.Target);
+            LogSafe("Подготовлен " + Path.GetFileName(build.Target) + ": " + build.Bytes.ToString("N0") +
+                " байт, файлов/документов: " + build.Files.ToString("N0") +
+                (backup == null ? "" : ". Старый файл сохранён: " + Path.GetFileName(backup)));
+        }
+
+        private void CommitSft(string source)
+        {
+            string target = SftTargetPath;
+            sftBackup = null;
+            if (File.Exists(target))
+            {
+                sftBackup = target + ".online-backup-" + DateTime.Now.ToString("yyyyMMdd-HHmmss-fff");
+                File.Move(target, sftBackup);
+            }
+            try { File.Move(source, target); }
+            catch
+            {
+                if (sftBackup != null && !File.Exists(target))
+                {
+                    try { File.Move(sftBackup, target); } catch { }
+                }
+                throw;
+            }
+            LogSafe("Подготовлен sft_online.jsonl. Старый online-файл сохранён отдельно, если он существовал.");
+        }
+
+        private bool ManifestContains(string path, string type, string id, string revision)
+        {
+            try
+            {
+                if (!File.Exists(path)) return false;
+                foreach (string line in File.ReadAllLines(path, Encoding.UTF8))
+                {
+                    string[] parts = line.Split('|');
+                    if (parts.Length >= 4 && parts[0] == type && parts[1] == id && parts[2] == revision) return true;
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        private void AppendManifest(string path, string type, string id, string revision, string license)
+        {
+            string safeLicense = (license ?? "").Replace('|', '/').Replace('\r', ' ').Replace('\n', ' ');
+            string line = type + "|" + id + "|" + revision + "|" + safeLicense + "|" +
+                DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ", System.Globalization.CultureInfo.InvariantCulture) + Environment.NewLine;
+            File.AppendAllText(path, line, new UTF8Encoding(false));
+        }
+
+        private IDictionary<string, object> GetJson(string url)
+        {
+            string json = HttpGetString(url, 20L * MiB);
+            var serializer = new JavaScriptSerializer();
+            serializer.MaxJsonLength = 24 * 1024 * 1024;
+            object parsed = serializer.DeserializeObject(json);
+            IDictionary<string, object> map = parsed as IDictionary<string, object>;
+            if (map == null) throw new InvalidDataException("Сервер вернул неожиданный JSON: " + url);
+            object error;
+            if (map.TryGetValue("error", out error) && error != null)
+                throw new InvalidDataException("Удалённый источник сообщил: " + Convert.ToString(error));
+            return map;
+        }
+
+        private string HttpGetString(string url, long maxBytes)
+        {
+            HttpWebRequest request = (HttpWebRequest)WebRequest.Create(url);
+            request.Method = "GET";
+            request.UserAgent = "Vertyshka_AI-OnlineData/1.0";
+            request.Accept = "application/json, application/octet-stream, */*";
+            request.Timeout = 60000;
+            request.ReadWriteTimeout = 60000;
+            using (HttpWebResponse response = (HttpWebResponse)request.GetResponse())
+            using (Stream stream = response.GetResponseStream())
+            using (MemoryStream memory = new MemoryStream())
+            {
+                byte[] buffer = new byte[16384];
+                int n;
+                long total = 0;
+                while ((n = stream.Read(buffer, 0, buffer.Length)) > 0)
+                {
+                    total += n;
+                    if (total > maxBytes) throw new InvalidDataException("Ответ источника превысил ограничение по размеру.");
+                    memory.Write(buffer, 0, n);
+                }
+                return Encoding.UTF8.GetString(memory.ToArray());
+            }
+        }
+
+        private void DownloadLimited(string url, string target, long maxBytes)
+        {
+            HttpWebRequest request = (HttpWebRequest)WebRequest.Create(url);
+            request.Method = "GET";
+            request.UserAgent = "Vertyshka_AI-OnlineData/1.0";
+            request.Timeout = 60000;
+            request.ReadWriteTimeout = 60000;
+            using (HttpWebResponse response = (HttpWebResponse)request.GetResponse())
+            using (Stream input = response.GetResponseStream())
+            using (FileStream output = new FileStream(target, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                byte[] buffer = new byte[65536];
+                int n;
+                long total = 0;
+                while ((n = input.Read(buffer, 0, buffer.Length)) > 0)
+                {
+                    if (stopRequested) throw new OperationCanceledException("Загрузка остановлена пользователем.");
+                    total += n;
+                    if (total > maxBytes) throw new InvalidDataException("ZIP-архив больше лимита " + (maxBytes / MiB).ToString() + " МиБ.");
+                    output.Write(buffer, 0, n);
+                }
+                output.Flush();
+            }
+        }
+
+        private string GetString(IDictionary<string, object> map, string key)
+        {
+            object value;
+            return map != null && map.TryGetValue(key, out value) && value != null ? Convert.ToString(value, System.Globalization.CultureInfo.InvariantCulture) : "";
+        }
+
+        private IList GetList(IDictionary<string, object> map, string key)
+        {
+            object value;
+            return map != null && map.TryGetValue(key, out value) ? value as IList : null;
+        }
+
+        private string Sha256Text(string value)
+        {
+            using (SHA256 sha = SHA256.Create())
+            {
+                byte[] hash = sha.ComputeHash(Encoding.UTF8.GetBytes(value));
+                StringBuilder hex = new StringBuilder(hash.Length * 2);
+                foreach (byte b in hash) hex.Append(b.ToString("x2"));
+                return hex.ToString();
+            }
+        }
+
+        private string SafeName(string value)
+        {
+            return Regex.Replace(value, @"[^A-Za-z0-9._-]+", "_");
+        }
+
+        private void LogSafe(string message)
+        {
+            if (IsDisposed || !IsHandleCreated) return;
+            try
+            {
+                if (InvokeRequired) BeginInvoke((MethodInvoker)delegate { AddLog(message); });
+                else AddLog(message);
+            }
+            catch { }
+        }
+
+        private void AddLog(string message)
+        {
+            if (logBox == null || logBox.IsDisposed) return;
+            logBox.AppendText("[" + DateTime.Now.ToString("HH:mm:ss") + "] " + message + Environment.NewLine);
+        }
+    }
+
+    internal static class OnlineLearningControlExtensions
+    {
+        public static T WithLocation<T>(this T control, int x, int y) where T : Control
+        {
+            control.Location = new Point(x, y);
+            return control;
+        }
+    }
+}
