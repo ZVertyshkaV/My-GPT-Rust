@@ -560,6 +560,7 @@ namespace GPTDesktop
                 onlineSftTarget = form.ProducedSft ? form.SftTargetPath : null;
                 onlineSftBackup = form.ProducedSft ? form.SftBackupPath : null;
                 onlineCleanupRequested = form.CleanupAfterTraining;
+                if (form.ProducedSft && sftFile != null) sftFile.Text = form.SftFileName;
                 RefreshFiles();
 
                 bool startRaw = form.AutoStartRaw &&
@@ -1189,7 +1190,10 @@ namespace GPTDesktop
             trainingActive = false;
             trainingProgress.Value = 0;
             trainingInfo.Text = "Подготовка продолжения обучения...";
+            cleanupOnlineRawAfterTrain = onlineCleanupRequested && onlineCorpusTargets.Count > 0;
+            onlineTrainingStartStep = GetCurrentCheckpointStep();
             if (SendEngineCommand("/переучи " + steps.ToString())) trainingActive = true;
+            else cleanupOnlineRawAfterTrain = false;
             else SetTrainingInfo("Команда не отправлена. Проверь запуск движка.", Red);
         }
 
