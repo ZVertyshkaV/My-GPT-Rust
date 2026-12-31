@@ -6328,8 +6328,8 @@ fn main() {
                         model.t, target, steps
                     );
                     STOP_TRAINING.store(false, Ordering::Relaxed);
+                    gui_event("TRAIN_BEGIN");
                     if let Some(data) = load_data(None) {
-                        gui_event("TRAIN_BEGIN");
                         let saved = model.train(&data, steps);
                         if saved && !gpu::execution_failed() {
                             changed = true;
@@ -6337,10 +6337,10 @@ fn main() {
                         } else {
                             eprintln!("AUTO_TRAIN_FAILED: обучение или сохранение завершилось ошибкой; global step {}.", model.t);
                         }
-                        gui_event("TRAIN_END");
                     } else {
                         eprintln!("AUTO_TRAIN_FAILED: не удалось загрузить оба учебных корпуса; обучение не запущено.");
                     }
+                    gui_event("TRAIN_END");
                 } else {
                     println!("AUTO_TRAIN_SKIPPED: global step {} уже достиг цели {}.", model.t, target);
                 }
