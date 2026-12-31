@@ -56,7 +56,16 @@ $engineExe = Join-Path $PSScriptRoot 'gpt_cuda.exe'
 $guiSource = Join-Path $PSScriptRoot 'GPT_Desktop.cs'
 $guiExe = Join-Path $PSScriptRoot 'Vertyshka_AI.exe'
 if (-not (Test-Path $guiSource)) { throw "Не найден $guiSource" }
-& $csc /nologo /target:winexe /platform:x64 /codepage:65001 "/out:$guiExe" "/resource:$engineExe,VertyshkaEngine" "/resource:$kernelDll,VertyshkaCudaKernels" "/resource:$(Join-Path $PSScriptRoot 'vocab_v5.txt'),VertyshkaVocab" "/resource:$(Join-Path $PSScriptRoot 'tokens_v5.txt'),VertyshkaTokens" "/resource:$(Join-Path $PSScriptRoot 'sft.example.jsonl'),VertyshkaSftExample" "/resource:$(Join-Path $PSScriptRoot 'Update_Vertyshka_AI.ps1'),VertyshkaUpdater" /reference:System.dll /reference:System.Core.dll /reference:System.Drawing.dll /reference:System.Windows.Forms.dll $guiSource
+$vocabResource = Join-Path $PSScriptRoot 'vocab_v5.txt'
+$tokensResource = Join-Path $PSScriptRoot 'tokens_v5.txt'
+$sftResource = Join-Path $PSScriptRoot 'sft.example.jsonl'
+$updaterResource = Join-Path $PSScriptRoot 'Update_Vertyshka_AI.ps1'
+foreach ($resourcePath in @($vocabResource, $tokensResource, $sftResource, $updaterResource)) {
+    if (-not (Test-Path -LiteralPath $resourcePath -PathType Leaf)) {
+        throw "Не найден встраиваемый ресурс: $resourcePath"
+    }
+}
+& $csc /nologo /target:winexe /platform:x64 /codepage:65001 "/out:$guiExe" "/resource:$engineExe,VertyshkaEngine" "/resource:$kernelDll,VertyshkaCudaKernels" "/resource:$vocabResource,VertyshkaVocab" "/resource:$tokensResource,VertyshkaTokens" "/resource:$sftResource,VertyshkaSftExample" "/resource:$updaterResource,VertyshkaUpdater" /reference:System.dll /reference:System.Core.dll /reference:System.Drawing.dll /reference:System.Windows.Forms.dll $guiSource
 if ($LASTEXITCODE -ne 0 -or -not (Test-Path $guiExe)) {
     throw 'Не удалось собрать Vertyshka_AI.exe. Проверь сообщение компилятора выше.'
 }
