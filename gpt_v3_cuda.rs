@@ -4528,6 +4528,19 @@ fn t_sft_json_parser() -> bool {
     valid && leading_zero_rejected && non_json_nan_rejected && trailing_garbage_rejected
 }
 
+fn t_workspace_search_query_guard() -> bool {
+    let mut args = HashMap::new();
+    args.insert("query".to_string(), JsonValue::String("CUDA".to_string()));
+    let valid = workspace_search_query(&args).map(|q| q == "CUDA").unwrap_or(false);
+    args.insert("query".to_string(), JsonValue::String("   ".to_string()));
+    let empty = workspace_search_query(&args).is_err();
+    args.insert("query".to_string(), JsonValue::String("bad\\nquery".to_string()));
+    let control = workspace_search_query(&args).is_err();
+    args.insert("query".to_string(), JsonValue::String("x".repeat(257)));
+    let too_long = workspace_search_query(&args).is_err();
+    valid && empty && control && too_long
+}
+
 fn t_workspace_path_guard() -> bool {
     let mut args = HashMap::new();
     args.insert("name".to_string(), JsonValue::String("notes.txt".to_string()));
@@ -4651,7 +4664,7 @@ fn t_model() -> bool {
 }
 
 fn self_test() -> bool {
-    let tests: [(&str, fn() -> bool); 17] = [
+    let tests: [(&str, fn() -> bool); 18] = [
         ("tokenizer", t_tokenizer), ("generation tokens", t_generation_tokens),
         ("parameter count", t_parameter_count), ("50M->100M padding copy", t_padded_matrix_copy), ("morph", t_morph),
         ("rmsnorm", t_rmsnorm), ("rope", t_rope), ("softmax", t_softmax),
@@ -4659,6 +4672,7 @@ fn self_test() -> bool {
         ("SFT role mask loader", t_sft_loader_role_mask),
         ("SFT train/validation split", t_sft_validation_split),
         ("workspace path guard", t_workspace_path_guard),
+        ("workspace search query guard", t_workspace_search_query_guard),
         ("KV cache equivalence", t_kv_cache_equivalence),
         ("attention forward+backward", t_attention),
     ];
@@ -4697,6 +4711,7 @@ mod tests {
     #[test] fn sft_loader_role_mask() { assert!(t_sft_loader_role_mask()); }
     #[test] fn sft_validation_split() { assert!(t_sft_validation_split()); }
     #[test] fn workspace_path_guard() { assert!(t_workspace_path_guard()); }
+    #[test] fn workspace_search_query_guard() { assert!(t_workspace_search_query_guard()); }
     #[test] fn kv_cache_equivalence() { assert!(t_kv_cache_equivalence()); }
     #[test] fn attention() { assert!(t_attention()); }
     #[test] fn api_requires_loopback_host_and_rejects_origin() {
@@ -4862,6 +4877,77 @@ fn workspace_name(args: &HashMap<String, JsonValue>) -> Result<String, String> {
     }
     Ok(name.to_string())
 }
+
+fn workspace_search_query(args: &HashMap<String, JsonValue>) -> Result<String, String> {
+    let query = json_string(args, "query").ok_or_else(|| "required argument: query".to_string())?;
+    let query = query.trim();
+    if query.is_empty() {
+        return Err("query must not be empty".to_string());
+    }
+    if query.chars().any(|c| c.is_control()) {
+        return Err("query must not contain control characters".to_string());
+    }
+    if query.len() > 256 {
+        return Err("query is limited to 256 UTF-8 bytes".to_string());
+    }
+    Ok(query.to_string())
+}
+
+fn search_workspace_files(query: &str) -> Result<String, String> {
+    const MAX_ENTRIES: usize = 500;
+    const MAX_FILE_BYTES: u64 = 1024 * 1024;
+    const MAX_MATCHES: usize = 20;
+    const MAX_OUTPUT_BYTES: usize = 8192;
+
+    let root = workspace_root().map_err(|e| e.to_string())?;
+    let needle = query.to_lowercase();
+    let mut entries = Vec::new();
+    for entry in fs::read_dir(&root).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let file_type = entry.file_type().map_err(|e| e.to_string())?;
+        if !file_type.is_file() { continue; }
+        entries.push(entry);
+        if entries.len() >= MAX_ENTRIES { break; }
+    }
+    entries.sort_by_key(|entry| entry.file_name());
+
+    let mut output = String::new();
+    let mut matches = 0usize;
+    let mut scanned = 0usize;
+    for entry in entries {
+        let path = entry.path();
+        let canonical = match fs::canonicalize(&path) { Ok(p) => p, Err(_) => continue };
+        if !canonical.starts_with(&root) || !workspace_file_has_single_link(&canonical) { continue; }
+        let file = match File::open(&canonical) { Ok(f) => f, Err(_) => continue };
+        let metadata = match file.metadata() { Ok(m) => m, Err(_) => continue };
+        if !metadata.is_file() || metadata.len() > MAX_FILE_BYTES { continue; }
+        let mut bytes = Vec::with_capacity(metadata.len() as usize);
+        if file.take(MAX_FILE_BYTES + 1).read_to_end(&mut bytes).is_err() || bytes.len() as u64 > MAX_FILE_BYTES { continue; }
+        let content = match String::from_utf8(bytes) { Ok(s) => s, Err(_) => continue };
+        scanned += 1;
+        for (line_index, line) in content.lines().enumerate() {
+            if !line.to_lowercase().contains(&needle) { continue; }
+            let snippet = line.trim().replace('\t', " ");
+            let compact: String = snippet.chars().take(180).collect();
+            let record = format!("{}:{}: {}\\n", entry.file_name().to_string_lossy(), line_index + 1, compact);
+            if output.len() + record.len() > MAX_OUTPUT_BYTES {
+                output.push_str("[результат обрезан по лимиту размера]\\n");
+                return Ok(output);
+            }
+            output.push_str(&record);
+            matches += 1;
+            if matches >= MAX_MATCHES {
+                output.push_str("[показаны первые 20 совпадений]\\n");
+                return Ok(output);
+            }
+        }
+    }
+    if matches == 0 {
+        Ok(format!("Совпадений нет. Проверено текстовых файлов: {}.\\nЛимиты: до 500 файлов, до 1 MiB на файл.", scanned))
+    } else {
+        Ok(format!("Совпадений: {}. Проверено текстовых файлов: {}.\\n{}", matches, scanned, output))
+    }
+}
 #[cfg(windows)]
 #[cfg(windows)]
 #[link(name = "kernel32")]
@@ -4952,6 +5038,10 @@ fn execute_local_tool(name: &str, args: &HashMap<String, JsonValue>) -> Result<S
             names.sort();
             Ok(if names.is_empty() { "(workspace is empty)".to_string() } else { names.join("\n") })
         }
+        "search_workspace" => {
+            let query = workspace_search_query(args)?;
+            search_workspace_files(&query)
+        }
         "read_workspace_file" => {
             let name = workspace_name(args)?;
             let root = workspace_root().map_err(|e| e.to_string())?;
@@ -5039,8 +5129,9 @@ fn extract_tool_call(text: &str) -> Option<(String, HashMap<String, JsonValue>, 
 fn local_tools_system_prompt() -> &'static str {
     "### system:\nYou are Vertyshka_AI, a local Russian-language assistant. Be clear and truthful. \
 When local file or Windows desktop access is needed, you may call only these tools: \
-get_system_info{}; list_workspace{}; read_workspace_file{name}; \
+get_system_info{}; list_workspace{}; search_workspace{query}; read_workspace_file{name}; \
 write_workspace_file{name,content}; open_in_notepad{name}. \
+search_workspace ищет только по обычным текстовым файлам верхнего уровня внутри ./workspace, не более 500 файлов и 1 MiB на файл. \
 Call a tool by emitting exactly <tool_call>{\"name\":\"tool_name\",\"arguments\":{...}}</tool_call>. \
 Never claim a tool ran unless a tool result is supplied. The workspace is a dedicated ./workspace folder. \
 No arbitrary shell, PowerShell, CMD, registry, network, or unrestricted filesystem access is available.\n"
