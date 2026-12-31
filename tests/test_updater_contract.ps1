@@ -13,6 +13,8 @@ function Assert-Contains {
 
 Assert-Contains $gui 'MakeButton("Проверить обновления"' 'GUI update button is missing.'
 Assert-Contains $gui 'CheckForApplicationUpdateAsync(true)' 'GUI button does not perform an explicit update check.'
+Assert-Contains $gui 'GetEmbeddedBuildCommit()' 'Local builds without a release number must still be able to check for updates.'
+Assert-Contains $gui 'target_commitish' 'Local builds must compare their embedded commit with the latest release commit.'
 if ($gui.Contains('CheckForApplicationUpdateAsync();')) {
     throw 'Update checks must not run automatically during application startup.'
 }
