@@ -85,11 +85,12 @@ namespace GPTDesktop
         {
             get { return new Dictionary<string, string>(corpusBackups, StringComparer.OrdinalIgnoreCase); }
         }
-        public bool ProducedSft { get { return producedSft; } 
+        public bool ProducedSft { get { return producedSft; } }
 
         public OnlineLearningForm(string applicationDirectory)
         {
             root = Path.GetFullPath(applicationDirectory);
+            try { ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12; } catch { }
             Text = "Vertyshka_AI — интернет и обучение";
             StartPosition = FormStartPosition.CenterParent;
             Size = new Size(920, 740);
@@ -102,11 +103,12 @@ namespace GPTDesktop
             layout.Dock = DockStyle.Fill;
             layout.Padding = new Padding(16);
             layout.ColumnCount = 1;
-            layout.RowCount = 5;
+            layout.RowCount = 6;
             layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 72));
             layout.RowStyles.Add(new RowStyle(SizeType.Percent, 48));
             layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 126));
             layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 58));
+            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 48));
             layout.RowStyles.Add(new RowStyle(SizeType.Percent, 52));
             Controls.Add(layout);
 
@@ -221,7 +223,7 @@ namespace GPTDesktop
             logBox.ForeColor = Color.FromArgb(220, 229, 240);
             logBox.BorderStyle = BorderStyle.FixedSingle;
             logBox.Font = new Font("Consolas", 9F);
-            layout.Controls.Add(logBox, 0, 4);
+            layout.Controls.Add(logBox, 0, 5);
 
             var footer = new Panel();
             footer.Dock = DockStyle.Bottom;
@@ -329,13 +331,17 @@ namespace GPTDesktop
             {
                 Directory.CreateDirectory(tempRoot);
                 int rawMb = Decimal.ToInt32(maxDataMb.Value);
-                int selectedKinds = 0;
+                bool hasRusSource = false;
+                bool hasRustSource = false;
                 foreach (object item in githubSources.CheckedItems)
                 {
                     SourceItem src = item as SourceItem;
-                    if (src != null && (src.Kind == "rus" || src.Kind == "rust")) selectedKinds++;
+                    if (src == null) continue;
+                    if (src.Kind == "rus") hasRusSource = true;
+                    if (src.Kind == "rust") hasRustSource = true;
                 }
-                long perCorpusLimit = Math.Max(5L * MiB, (long)rawMb * MiB / Math.Max(1, selectedKinds > 1 ? 2 : 1));
+                int selectedKinds = (hasRusSource ? 1 : 0) + (hasRustSource ? 1 : 0);
+                long perCorpusLimit = Math.Max(5L * MiB, (long)rawMb * MiB / Math.Max(1, selectedKinds));
                 if (perCorpusLimit > 450L * MiB) perCorpusLimit = 450L * MiB;
 
                 rus = CreateCorpusBuild(Path.Combine(root, "rus_corpus.txt"), tempRoot, perCorpusLimit);
@@ -479,14 +485,18 @@ namespace GPTDesktop
                     {
                         if (!String.Equals(ext, ".rs", StringComparison.OrdinalIgnoreCase) || IsSkippedRustPath(path)) continue;
                         if (entry.Length > 200000) continue;
-                        string text = ReadZipText(entry, 220000);
+                        string text;
+                        try { text = ReadZipText(entry, 220000); }
+                        catch { continue; }
                         AddCorpusText(output, text, 200, false);
                     }
                     else
                     {
                         if (!String.Equals(ext, ".txt", StringComparison.OrdinalIgnoreCase)) continue;
                         if (entry.Length > 4L * MiB) continue;
-                        string text = ReadZipText(entry, 5L * MiB);
+                        string text;
+                        try { text = ReadZipText(entry, 5L * MiB); }
+                        catch { continue; }
                         AddCorpusText(output, text, 400, true);
                     }
                 }
@@ -619,9 +629,9 @@ namespace GPTDesktop
                     {
                         IDictionary<string, object> rowWrap = rowObj as IDictionary<string, object>;
                         if (rowWrap == null) continue;
-                        IDictionary<string, object> row = rowWrap.Contains("row") ? rowWrap["row"] as IDictionary<string, object> : rowWrap;
+                        IDictionary<string, object> row = rowWrap.ContainsKey("row") ? rowWrap["row"] as IDictionary<string, object> : rowWrap;
                         if (row == null) continue;
-                        string json = ConvertConversation(row.Contains("conversation") ? row["conversation"] : null);
+                        string json = ConvertConversation(row.ContainsKey("conversation") ? row["conversation"] : null);
                         if (json == null) continue;
                         writer.WriteLine(json);
                         accepted++;
