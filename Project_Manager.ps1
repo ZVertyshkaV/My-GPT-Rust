@@ -95,6 +95,7 @@ function Export-ProjectAudit {
 
     # Check runtime DLLs separately from nvcc: Toolkit compiler and runtime are different components.
     $cudaCandidates = [System.Collections.Generic.List[string]]::new()
+    $cudaCandidates.Add($root)
     if ($env:CUDA_PATH) {
         $cudaCandidates.Add((Join-Path $env:CUDA_PATH 'bin'))
         $cudaCandidates.Add((Join-Path $env:CUDA_PATH 'bin\x64'))
@@ -139,6 +140,26 @@ function Export-ProjectAudit {
     $nvcc = Get-Command nvcc -ErrorAction SilentlyContinue
     if ($nvcc) { $lines.Add(('nvcc compiler: ' + $nvcc.Source)) } else { $lines.Add('nvcc compiler: NOT FOUND in PATH (required only for local builds)') }
     $lines.Add('')
+    $lines.Add('[Build tools]')
+    $gitCommand = Get-Command git -ErrorAction SilentlyContinue
+    if ($gitCommand) {
+        $gitVersion = & $gitCommand.Source --version 2>&1
+        $lines.Add(('Git for Windows: ' + ($gitVersion | Out-String).Trim()))
+    } else { $lines.Add('Git for Windows: NOT FOUND') }
+    $cscCommand = Get-Command csc.exe -ErrorAction SilentlyContinue
+    if ($cscCommand) { $lines.Add(('C# compiler: ' + $cscCommand.Source)) }
+    else {
+        $cscCandidates = @(
+            (Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'),
+            (Join-Path $env:WINDIR 'Microsoft.NET\Framework\v4.0.30319\csc.exe')
+        )
+        $cscFound = $cscCandidates | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+        $lines.Add(('C# compiler: ' + $(if ($cscFound) { $cscFound } else { 'NOT FOUND (required only for local GUI builds)' })))
+    }
+    $clCommand = Get-Command cl.exe -ErrorAction SilentlyContinue
+    if ($clCommand) { $lines.Add(('MSVC C++ compiler: ' + $clCommand.Source)) }
+    else { $lines.Add('MSVC C++ compiler: NOT FOUND in current PATH (required only for local CUDA builds)') }
+    $lines.Add('')
     $lines.Add('[Source repository]')
     if (Test-Path -LiteralPath (Join-Path $sourceRoot '.git')) {
         $branch = & git -C $sourceRoot branch --show-current 2>&1
@@ -154,6 +175,16 @@ function Export-ProjectAudit {
     $message = 'Отчёт создан:' + [Environment]::NewLine + $report + [Environment]::NewLine + [Environment]::NewLine + 'Он содержит локальные пути и сведения о системе. Проверь его перед отправкой кому-либо.'
     [Windows.Forms.MessageBox]::Show($message,'Диагностика проекта','OK','Information') | Out-Null
     Start-Process notepad.exe -ArgumentList ('"{0}"' -f $report)
+}
+function Open-OfficialDependencyPage([string]$Name) {
+    $pages = @{
+        CUDA = 'https://developer.nvidia.com/cuda-downloads'
+        Git = 'https://git-scm.com/download/win'
+        VisualStudio = 'https://visualstudio.microsoft.com/downloads/#build-tools-for-visual-studio-2022'
+    }
+    if (-not $pages.ContainsKey($Name)) { throw 'Неизвестная страница зависимости.' }
+    Add-Log ("Открываю официальный сайт: " + $Name)
+    Start-Process $pages[$Name]
 }
 function Save-ProjectDownload {
     $raw = $urlBox.Text.Trim()
@@ -228,8 +259,14 @@ $downloadButton=New-Object Windows.Forms.Button; $downloadButton.Text='Скач�
 $actions.Controls.Add($downloadButton)
 $openDownloads=New-Object Windows.Forms.Button; $openDownloads.Text='Открыть ProjectDownloads'; $openDownloads.AutoSize=$true; $openDownloads.Height=34
 $actions.Controls.Add($openDownloads)
-$auditButton = New-Object System.Windows.Forms.Button; $auditButton.Text='Проверить проект / отчёт'; $auditButton.AutoSize=$true; $auditButton.Height=34
+$auditButton = New-Object System.Windows.Forms.Button; $auditButton.Text='Проверить окружение / отчёт'; $auditButton.AutoSize=$true; $auditButton.Height=34
 $actions.Controls.Add($auditButton)
+$cudaButton = New-Object System.Windows.Forms.Button; $cudaButton.Text='CUDA Toolkit'; $cudaButton.AutoSize=$true; $cudaButton.Height=34
+$actions.Controls.Add($cudaButton)
+$gitButton = New-Object System.Windows.Forms.Button; $gitButton.Text='Git for Windows'; $gitButton.AutoSize=$true; $gitButton.Height=34
+$actions.Controls.Add($gitButton)
+$vsButton = New-Object System.Windows.Forms.Button; $vsButton.Text='Visual Studio Build Tools'; $vsButton.AutoSize=$true; $vsButton.Height=34
+$actions.Controls.Add($vsButton)
 $layout.Controls.Add($actions,0,3)
 $log=New-Object Windows.Forms.TextBox; $log.Multiline=$true; $log.ReadOnly=$true; $log.ScrollBars='Vertical'; $log.Dock='Fill'; $log.BackColor=[Drawing.Color]::FromArgb(12,16,22); $log.ForeColor=[Drawing.Color]::Gainsboro
 $layout.Controls.Add($log,0,4)
@@ -238,6 +275,9 @@ $openSource.Add_Click({ if(Test-Path $sourceRoot){Start-Process explorer.exe -Ar
 $downloadButton.Add_Click({ try { $downloadButton.Enabled=$false; Save-ProjectDownload } catch { Add-Log ('ОШИБКА: '+$_.Exception.Message); [Windows.Forms.MessageBox]::Show($_.Exception.Message,'Загрузка файла','OK','Error') } finally { $downloadButton.Enabled=$true } })
 $openDownloads.Add_Click({ New-Item -ItemType Directory -Force -Path $downloadRoot | Out-Null; Start-Process explorer.exe -ArgumentList ('"{0}"' -f $downloadRoot) })
 $auditButton.Add_Click({ try { $auditButton.Enabled=$false; Export-ProjectAudit } catch { Add-Log ('ОШИБКА: '+$_.Exception.Message); [Windows.Forms.MessageBox]::Show($_.Exception.Message,'Диагностика проекта','OK','Error') } finally { $auditButton.Enabled=$true } })
+$cudaButton.Add_Click({ try { Open-OfficialDependencyPage 'CUDA' } catch { Add-Log ('ОШИБКА: '+$_.Exception.Message) } })
+$gitButton.Add_Click({ try { Open-OfficialDependencyPage 'Git' } catch { Add-Log ('ОШИБКА: '+$_.Exception.Message) } })
+$vsButton.Add_Click({ try { Open-OfficialDependencyPage 'VisualStudio' } catch { Add-Log ('ОШИБКА: '+$_.Exception.Message) } })
 Add-Log "Рабочая папка приложения: $root"
 Add-Log 'Исходники скачиваются отдельно в ProjectSource; веса и корпуса не перезаписываются.'
 [void]$form.ShowDialog()
