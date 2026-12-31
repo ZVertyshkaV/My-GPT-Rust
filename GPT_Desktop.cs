@@ -541,6 +541,12 @@ namespace GPTDesktop
 
         private void OpenOnlineLearning()
         {
+            if (onlineCorpusTargets.Count > 0 || !String.IsNullOrEmpty(onlineSftTarget))
+            {
+                MessageBox.Show("Уже есть ожидающие онлайн-данные. Сначала используй их в обучении или вручную разберись с файлами и резервными копиями. Новая загрузка пока заблокирована, чтобы не потерять связь с предыдущими данными.",
+                    "Ожидающие данные", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
             if (trainingActive)
             {
                 MessageBox.Show("Нельзя менять обучающие корпуса во время активной тренировки. Сначала останови обучение и дождись сохранения checkpoint.",
@@ -789,10 +795,23 @@ namespace GPTDesktop
                         string target = DecodeStatePath(parts[1]);
                         string backup = DecodeStatePath(parts[2]);
                         if (String.IsNullOrEmpty(target)) continue;
-                        if (!String.Equals(Path.GetDirectoryName(Path.GetFullPath(target)),
-                            Path.GetFullPath(baseDir).TrimEnd(Path.DirectorySeparatorChar),
-                            StringComparison.OrdinalIgnoreCase))
-                            throw new InvalidDataException("путь онлайн-данных находится вне папки приложения");
+                        string fullTarget = Path.GetFullPath(target);
+                        string appDirectory = Path.GetFullPath(baseDir).TrimEnd(Path.DirectorySeparatorChar);
+                        string targetName = Path.GetFileName(fullTarget);
+                        string targetDirectory = Path.GetDirectoryName(fullTarget);
+                        bool allowedName = String.Equals(targetName, "rus_corpus.txt", StringComparison.OrdinalIgnoreCase) ||
+                            String.Equals(targetName, "rust_corpus.txt", StringComparison.OrdinalIgnoreCase) ||
+                            String.Equals(targetName, "sft_online.jsonl", StringComparison.OrdinalIgnoreCase);
+                        if (!allowedName || !String.Equals(targetDirectory, appDirectory, StringComparison.OrdinalIgnoreCase))
+                            throw new InvalidDataException("путь онлайн-данных находится вне разрешённых файлов папки приложения");
+                        if (!String.IsNullOrEmpty(backup))
+                        {
+                            string fullBackup = Path.GetFullPath(backup);
+                            string backupNamePrefix = targetName + ".online-backup-";
+                            if (!String.Equals(Path.GetDirectoryName(fullBackup), appDirectory, StringComparison.OrdinalIgnoreCase) ||
+                                !Path.GetFileName(fullBackup).StartsWith(backupNamePrefix, StringComparison.OrdinalIgnoreCase))
+                                throw new InvalidDataException("путь резервной копии не соответствует шаблону online-backup");
+                        }
                         if (parts[0] == "RAW")
                         {
                             onlineCorpusTargets.Add(target);
