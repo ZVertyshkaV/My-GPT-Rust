@@ -5305,8 +5305,18 @@ fn t_sampler_small_and_memory() -> bool {
         && weighted_round_robin(&effective).iter().any(|&source| source == 5)
 }
 
+fn t_validation_split_policy() -> bool {
+    let minimum = BLOCK + 2 + 512;
+    let too_small = validation_split_cut(minimum - 1).is_none();
+    let just_large_enough = validation_split_cut(minimum).map_or(false, |cut|
+        cut >= BLOCK + 2 && minimum - cut >= 512);
+    let larger = validation_split_cut(minimum + 10_000).map_or(false, |cut|
+        cut >= BLOCK + 2 && minimum + 10_000 - cut >= 512);
+    too_small && just_large_enough && larger
+}
+
 fn self_test() -> bool {
-    let tests: [(&str, fn() -> bool); 24] = [
+    let tests: [(&str, fn() -> bool); 25] = [
         ("tokenizer", t_tokenizer), ("generation tokens", t_generation_tokens), ("pre-tokenizer bounds", t_pre_tokenizer),
         ("parameter count", t_parameter_count), ("50M->100M padding copy", t_padded_matrix_copy), ("morph", t_morph),
         ("rmsnorm", t_rmsnorm), ("rope", t_rope), ("softmax", t_softmax),
@@ -5320,6 +5330,7 @@ fn self_test() -> bool {
         ("training quality review schedule", t_quality_review_schedule),
         ("weighted sampler weights and resume", t_weighted_sampler),
         ("small corpus weight cap and memory weight", t_sampler_small_and_memory),
+        ("per-domain validation split policy", t_validation_split_policy),
         ("attention forward+backward", t_attention),
     ];
     let mut all = true;
@@ -5365,6 +5376,7 @@ mod tests {
     #[test] fn training_quality_review_schedule() { assert!(t_quality_review_schedule()); }
     #[test] fn weighted_sampler_weights_and_resume() { assert!(t_weighted_sampler()); }
     #[test] fn sampler_small_corpus_and_memory_weight() { assert!(t_sampler_small_and_memory()); }
+    #[test] fn per_domain_validation_split_policy() { assert!(t_validation_split_policy()); }
     #[test] fn attention() { assert!(t_attention()); }
     #[test] fn api_requires_loopback_host_and_rejects_origin() {
         assert!(local_request_headers_allowed("POST /health HTTP/1.1\r\nHost: 127.0.0.1:8000\r\n\r\n"));
@@ -6696,6 +6708,40 @@ fn main() {
                 println!("INITIAL_CHECKPOINT_SAVED: {} (global step 0)", BRAIN);
             }
         }
+    }
+
+    // Validation-only mode for benchmark/checkpoint-merge tooling. It loads the
+    // five raw-pretraining validation splits and never performs an optimizer step.
+    if args.iter().any(|a| a == "--validate-only") {
+        let data = match load_data(None) {
+            Some(data) => data,
+            None => {
+                eprintln!("VALIDATION_FAILED: failed to load all five raw corpora.");
+                std::process::exit(2);
+            }
+        };
+        let mut work = Work::new(true);
+        let metric = model.validate(&mut work, &data.val, &data.val_masks);
+        if gpu::execution_failed() {
+            eprintln!("VALIDATION_FAILED: CUDA error while evaluating checkpoint.");
+            std::process::exit(3);
+        }
+        let domains = data.val.len();
+        if domains != 5 {
+            eprintln!("VALIDATION_FAILED: expected five independent domain splits, got {}.", domains);
+            std::process::exit(4);
+        }
+        match metric {
+            Some(value) if value.is_finite() => {
+                println!("VALIDATION_DOMAINS: {}", domains);
+                println!("VALIDATION_LOSS: {:.8}", value);
+            }
+            _ => {
+                eprintln!("VALIDATION_FAILED: no finite per-domain aggregate loss.");
+                std::process::exit(5);
+            }
+        }
+        return;
     }
 
     // Non-interactive assistant-only SFT entry point for Colab/automation.
