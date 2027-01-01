@@ -1400,7 +1400,7 @@ mod gpu {
         g.host_weights_ptr = p.as_ptr() as usize;
         g.host_weights_len = p.len();
         let grad_bytes = (grad.len() * 4) as u64;
-        let init_bytes = if reset { (m.len() + v.len()) as u64 * 4 } else { 0 };
+        let init_bytes = if reset != 0 { (m.len() + v.len()) as u64 * 4 } else { 0 };
         H2D_BYTES.fetch_add(grad_bytes + init_bytes + (flat_ranges.len() * 4) as u64, Ordering::Relaxed);
         D2H_BYTES.fetch_add((synced_elements * 4 + 4) as u64, Ordering::Relaxed);
         STREAM_SYNCS.fetch_add(1, Ordering::Relaxed);
