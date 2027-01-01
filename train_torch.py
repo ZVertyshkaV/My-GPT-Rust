@@ -126,20 +126,34 @@ def load(path, device):
 
 
 def save(path, head, segs, state, step, loss):
+    import hashlib
     if os.path.exists(path):
         with open(path, "rb") as f:
             old = f.readline().decode().split()
         if int(old[2]) > step:
             raise RuntimeError(f"в {path} более новый шаг {old[2]}, не перезаписываю")
     tmp = f"{path}.tmp.{os.getpid()}"
+    digest = hashlib.sha256()
     with open(tmp, "wb") as f:
-        f.write(f"{head[0]} {head[1]} {step} {loss} {head[4]}\n".encode())
+        def write(data):
+            f.write(data)
+            digest.update(data)
+        write(f"{head[0]} {head[1]} {step} {loss} {head[4]}\n".encode())
         for part in state:
             for name, _, _ in segs:
-                f.write(part[name].detach().cpu().numpy().astype("<f4").tobytes())
+                write(part[name].detach().cpu().numpy().astype("<f4").tobytes())
         f.flush()
         os.fsync(f.fileno())
     os.replace(tmp, path)
+    print("Проверяю сохранённые веса:", path, flush=True)
+    actual = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(8 * 1024 * 1024), b""):
+            actual.update(chunk)
+    if actual.digest() != digest.digest():
+        raise RuntimeError("Контрольная сумма сохранённого checkpoint не совпала")
+    print("CHECKPOINT_VERIFIED " + json.dumps(dict(path=os.path.abspath(path), step=step,
+          bytes=os.path.getsize(path), sha256=actual.hexdigest(), loss=float(loss))), flush=True)
 
 
 def lr_at(t):  # t: число уже сделанных шагов
