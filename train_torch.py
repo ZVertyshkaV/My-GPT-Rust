@@ -264,6 +264,9 @@ def main():
     ap.add_argument("--sft", help="JSONL с messages; loss только на assistant")
     ap.add_argument("--max-minutes", type=float, default=0, help="Лимит времени обучения, 0 без лимита")
     ap.add_argument("--val-windows", type=int, default=1, help="Окон на корпус при проверке")
+    ap.add_argument("--live-dir", help="Каталог тематических статей Wikipedia")
+    ap.add_argument("--live-themes", default="math,physics,biology,history,geography,programming,ai,chemistry")
+    ap.add_argument("--live-every", type=int, default=100, help="Шагов между загрузками")
     args = ap.parse_args()
     if args.save_every < 1 or args.max_minutes < 0 or args.val_windows < 1:
         ap.error("save-every и val-windows должны быть положительными, max-minutes неотрицательным")
@@ -280,6 +283,41 @@ def main():
         train, val, weights, names = [data], [], [1], ["sft"]
     else:
         train, val, weights, names = corpora(args.dir)
+    live = None
+    live_data, live_indices, live_seen = {}, {}, set()
+    if args.live_dir and not args.sft:
+        from pathlib import Path
+        from knowledge_live import LiveKnowledge
+        from train import Tokenizer
+        if args.live_every < 1:
+            raise SystemExit("--live-every должен быть положительным")
+        live = LiveKnowledge(args.live_dir, args.live_themes.split(","))
+        live_tok = Tokenizer(args.dir)
+
+        def add_live(file):
+            try:
+                row = live.read(file)
+                theme, page_id = row["theme"], row["page_id"]
+                if theme not in live.themes or page_id in live_seen:
+                    return
+                ids = np.asarray(live_tok.encode(row["title"] + "\n\n" + row["text"]) + [3], dtype="<u2")
+                live_seen.add(page_id)
+                live_data[theme] = np.concatenate((live_data.get(theme, np.empty(0, dtype="<u2")), ids))
+                if len(live_data[theme]) <= BLOCK:
+                    return
+                if theme in live_indices:
+                    train[live_indices[theme]] = live_data[theme]
+                else:
+                    live_indices[theme] = len(train)
+                    train.append(live_data[theme])
+                    names.append("wiki:" + theme)
+                    weights.append(2)
+                print(f"knowledge: {theme}, статей {len(live_seen)}, токенов {len(live_data[theme])}", flush=True)
+            except (OSError, ValueError, KeyError) as exc:
+                print(f"knowledge: ошибка {file}: {exc}", flush=True)
+
+        for file in sorted(Path(args.live_dir).glob("*/*.json")):
+            add_live(file)
     head, layers, segs, state = load(path, dev)
     if args.sft:
         if int(head[2]) == 0:
@@ -307,6 +345,13 @@ def main():
     print(f"старт: шаг {t}, цель {args.to}, веса корпусов {dict(zip(names, weights))}", flush=True)
     print(f"токены обучения: {dict(zip(names, map(len, train)))}", flush=True)
     while t < args.to and not stop and not os.path.exists("stop.flag") and time.monotonic() < deadline:
+        if live:
+            for file in live.drain():
+                add_live(file)
+                plan = schedule(weights)
+                domain_names = names
+            if (t - int(head[2])) % args.live_every == 0 and not skipped:
+                live.request()
         started = time.time()
         rng = np.random.default_rng(t * 1000 + skipped)
         for p in P.values():
