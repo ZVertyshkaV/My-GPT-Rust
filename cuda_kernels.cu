@@ -421,6 +421,22 @@ __global__ void local_attention_dkv_kernel(const float* q, const float* dout,
 }
 
 
+
+__global__ void embedding_backward_kernel(const int32_t* token_ids,
+    const float* d_embedding, float* embedding_grad,
+    int tokens, int vocab, int dim, float scale) {
+    size_t index = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    size_t total = (size_t)tokens * dim;
+    if (index >= total) return;
+    int row = (int)(index / dim);
+    int column = (int)(index % dim);
+    int token = token_ids[row];
+    if (token >= 0 && token < vocab) {
+        atomicAdd(&embedding_grad[(size_t)token * dim + column],
+            d_embedding[index] * scale);
+    }
+}
+
 __global__ void embedding_lookup_kernel(const float* embeddings,
     const int32_t* token_ids, float* output, int tokens, int vocab, int dim) {
     size_t index = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -549,6 +565,22 @@ extern "C" VERTYSHKA_EXPORT int vk_adam_update_device(
     adam_update_kernel<<<(unsigned)((n + 255) / 256), 256, 0, caller_stream>>>(
         device_params, device_grad, device_m, device_v, norm_stats, finite_flag,
         device_decay_ranges, n, range_count, lr, beta1, beta2, bc1, bc2, eps, decay_factor);
+    return (int)cudaGetLastError();
+}
+
+
+extern "C" VERTYSHKA_EXPORT int vk_embedding_backward_device(
+    const int32_t* device_token_ids, const float* device_d_embedding,
+    float* device_embedding_grad, int tokens, int vocab, int dim,
+    float scale, void* stream_ptr) {
+    if (!device_token_ids || !device_d_embedding || !device_embedding_grad ||
+        tokens <= 0 || vocab <= 0 || dim <= 0 || !stream_ptr)
+        return (int)cudaErrorInvalidValue;
+    cudaStream_t caller_stream = reinterpret_cast<cudaStream_t>(stream_ptr);
+    size_t total = (size_t)tokens * dim;
+    embedding_backward_kernel<<<(unsigned)((total + 255) / 256), 256, 0, caller_stream>>>(
+        device_token_ids, device_d_embedding, device_embedding_grad,
+        tokens, vocab, dim, scale);
     return (int)cudaGetLastError();
 }
 

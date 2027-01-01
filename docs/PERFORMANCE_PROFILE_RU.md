@@ -6,13 +6,13 @@
 
 - Крупные forward GEMM проходят через cuBLAS. Матрицы модели остаются в VRAM; входные активации подаются с host, результаты необходимых операций возвращаются на host.
 - Линейный backward использует пары cuBLAS GEMM. `dY` и `X` передаются на устройство; `dW` накапливается в постоянном GPU gradient buffer, а `dX` скачивается для оставшегося host-backward.
-- Embedding lookup выполняется CUDA-ядром: H2D передаёт token IDs, D2H возвращает только выбранные embedding-векторы.
+- Embedding lookup выполняется CUDA-ядром: H2D передаёт token IDs, D2H возвращает только выбранные embedding-векторы. Embedding backward scatter-add накапливает градиенты напрямую в device optimizer buffer.
 - FFN и attention имеют CUDA-пути с пакетированием операций, но вокруг них остаются CPU-подготовка, разбиение/сборка QKV и residual.
 - Некоторые GPU-вызовы намеренно отказываются от маленьких GEMM, и `linear()` / `linear_back()` продолжают на CPU. Это не означает, что вся итерация перешла на CPU.
 - До GPU Adam: global gradient norm, clipping, Adam, weight decay и gradient accumulation выполнялись в host RAM.
 - GPU Adam использует FP64 reduction для global norm, clipping и fused Adam+decay на устройстве. Параметры и моменты остаются в VRAM между шагами; CPU получает только RMSNorm scale-векторы. Полный набор весов и moments выгружается только для checkpoint/best-checkpoint.
 - Моменты Adam остаются в VRAM между шагами и скачиваются только при создании checkpoint или best-checkpoint. При resume они инициализируются из checkpoint. Если свободной VRAM недостаточно, строгий CUDA-режим завершает шаг с понятной ошибкой вместо скрытого CPU fallback.
-- Градиенты крупных линейных матриц dW накапливаются в постоянном GPU buffer на протяжении четырёх microbatch. На CPU остаются embedding и небольшие RMSNorm gradients; эти диапазоны передаются на GPU перед Adam. Плотный 100M host-gradient не очищается и не суммируется целиком в GPU accumulation mode.
+- Градиенты крупных линейных матриц dW накапливаются в постоянном GPU buffer на протяжении четырёх microbatch. На CPU остаются только небольшие RMSNorm gradients; embedding-gradient scatter-add сразу накапливается в GPU buffer через atomicAdd. Плотный 100M host-gradient не очищается и не суммируется целиком в GPU accumulation mode.
 
 ## Почему CPU заметно загружен
 

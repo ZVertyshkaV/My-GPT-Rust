@@ -766,6 +766,8 @@ mod gpu {
         super::optimizer_axpy(scale, grad, total);
     }
     pub fn begin_gradient_accumulation() -> Result<bool, String> { Ok(false) }
+    pub fn embedding_accumulation_active() -> bool { false }
+    pub fn accumulate_embedding_gradient(_: &[usize], _: &[f32], _: f32) -> bool { false }
     pub fn set_gradient_accumulation_source(_: *const f32) {}
     pub fn cancel_gradient_accumulation() {}
     pub fn embedding_lookup(_: &[f32], _: &[usize], _: &mut [f32]) -> bool { false }
@@ -916,6 +918,8 @@ mod gpu {
     type VkEmbeddingLookupDevice = unsafe extern "C" fn(
         *const f32, *const i32, *mut f32, i32, i32, i32, H) -> i32;
     type VkAddScaledDevice = unsafe extern "C" fn(*mut f32, *const f32, usize, f32, H) -> i32;
+    type VkEmbeddingBackwardDevice = unsafe extern "C" fn(
+        *const i32, *const f32, *mut f32, i32, i32, i32, f32, H) -> i32;
 
     #[derive(Clone, Copy)]
     struct Kernels {
@@ -937,6 +941,7 @@ mod gpu {
         adam_update_device: VkAdamUpdateDevice,
         embedding_lookup_device: VkEmbeddingLookupDevice,
         add_scaled_device: VkAddScaledDevice,
+        embedding_backward_device: VkEmbeddingBackwardDevice,
     }
     impl Kernels {
         unsafe fn load(module: H) -> Result<Self, String> {
@@ -959,6 +964,7 @@ mod gpu {
                 adam_update_device: symbol(module, b"vk_adam_update_device\0")?,
                 embedding_lookup_device: symbol(module, b"vk_embedding_lookup_device\0")?,
                 add_scaled_device: symbol(module, b"vk_add_scaled_device\0")?,
+                embedding_backward_device: symbol(module, b"vk_embedding_backward_device\0")?,
             })
         }
     }
@@ -1642,6 +1648,67 @@ mod gpu {
         }
     }
 
+    fn mark_accumulation_failure(reason: &str) {
+        if !GPU_EXECUTION_FAILED.swap(true, Ordering::Relaxed) {
+            eprintln!("\nCUDA gradient accumulation error: {}. Optimizer step отменён.", reason);
+        }
+    }
+
+    pub fn embedding_accumulation_active() -> bool {
+        gradient_accumulation_active()
+    }
+
+    /// Scatter-add dEmbedding gradients directly into the persistent device gradient buffer.
+    /// This avoids materializing/sending the 25 MB embedding-gradient table from host.
+    pub fn accumulate_embedding_gradient(ids: &[usize], dx: &[f32], scale: f32) -> bool {
+        if !gradient_accumulation_active() { return false; }
+        if ids.is_empty() || dx.len() != ids.len().saturating_mul(super::D)
+            || ids.iter().any(|&id| id >= super::VOCAB) {
+            mark_accumulation_failure("неверные размеры/ID для embedding backward");
+            return false;
+        }
+        let Some(workers) = get() else {
+            mark_accumulation_failure("CUDA backend недоступен для embedding backward");
+            return false;
+        };
+        let Some(lock) = workers.first() else {
+            mark_accumulation_failure("CUDA worker отсутствует для embedding backward");
+            return false;
+        };
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let g = &mut *guard;
+        let Some(kernels) = g.kernels else {
+            mark_accumulation_failure("native CUDA embedding backward kernel не загружен");
+            return false;
+        };
+        if g.adam_grad.is_null() || !g.adam_grad_accum_active {
+            mark_accumulation_failure("GPU gradient buffer не активен для embedding backward");
+            return false;
+        }
+        let token_ids: Vec<i32> = ids.iter().map(|&id| id as i32).collect();
+        let token_bytes = token_ids.len() * std::mem::size_of::<i32>();
+        let dx_bytes = dx.len() * std::mem::size_of::<f32>();
+        let result = unsafe {
+            status((g.cuda_memcpy_async)(g.a, token_ids.as_ptr().cast(), token_bytes,
+                CUDA_MEMCPY_HOST_TO_DEVICE, g.stream), "embedding backward IDs H2D")
+                .and_then(|_| status((g.cuda_memcpy_async)(g.b, dx.as_ptr().cast(), dx_bytes,
+                    CUDA_MEMCPY_HOST_TO_DEVICE, g.stream), "embedding backward dX H2D"))
+                .and_then(|_| status((kernels.embedding_backward_device)(
+                    g.a.cast(), g.b.cast(), (g.adam_grad as *mut f32).add(super::EMB),
+                    ids.len() as i32, super::VOCAB as i32, super::D as i32, scale, g.stream),
+                    "vk_embedding_backward_device"))
+                .and_then(|_| status((g.cuda_stream_synchronize)(g.stream),
+                    "embedding backward synchronize"))
+        };
+        if let Err(error) = result {
+            mark_accumulation_failure(&format!("embedding backward kernel: {}", error));
+            return false;
+        }
+        H2D_BYTES.fetch_add((token_bytes + dx_bytes) as u64, Ordering::Relaxed);
+        STREAM_SYNCS.fetch_add(1, Ordering::Relaxed);
+        true
+    }
+
     fn gradient_accumulation_active() -> bool {
         get().and_then(|workers| workers.first()).map_or(false, |lock| {
             lock.lock().unwrap_or_else(|e| e.into_inner()).adam_grad_accum_active
@@ -1880,7 +1947,7 @@ mod gpu {
     pub fn record_linear_backward_cpu_fallback() {
         LINEAR_BACKWARD_CPU_FALLBACKS.fetch_add(1, Ordering::Relaxed);
         if gradient_accumulation_active() {
-            mark_cuda_failure("linear backward перешёл на CPU во время CUDA training step");
+            mark_accumulation_failure("linear backward перешёл на CPU во время CUDA training step");
         }
     }
     pub fn record_required_cuda_fallback(operation: &str) {
@@ -3423,16 +3490,20 @@ fn backprop(p: &[f32], w: &mut Work) {
             &c.n1[..n], &w.logits[..t * qkv_out], &mut w.dy[..n], D, qkv_out);
         rmsnorm_back(&p[o.norm1..o.norm1 + D], &mut g[o.norm1..o.norm1 + D], &c.hat1[..n], &c.rstd1, &w.dy[..n], &mut w.dx[..n]);
     }
-    for (i, &id) in w.idx.iter().enumerate() {
-        axpy(1.0, &w.dx[i * D..(i + 1) * D], &mut w.grad[EMB + id * D..EMB + (id + 1) * D]);
+    if gpu::embedding_accumulation_active() {
+        let scale = 1.0 / (BATCH * ACCUM_STEPS) as f32;
+        let _ = gpu::accumulate_embedding_gradient(&w.idx, &w.dx[..n], scale);
+    } else {
+        for (i, &id) in w.idx.iter().enumerate() {
+            axpy(1.0, &w.dx[i * D..(i + 1) * D], &mut w.grad[EMB + id * D..EMB + (id + 1) * D]);
+        }
     }
     w.stage_timings.backward += backward_started.elapsed().as_secs_f64();
 }
 
 
 fn host_gradient_ranges() -> Vec<(usize, usize)> {
-    let mut ranges = Vec::with_capacity(2 + N_LAYER * 4);
-    ranges.push((EMB, layout(0).norm1));
+    let mut ranges = Vec::with_capacity(1 + N_LAYER * 4);
     for layer in 0..N_LAYER {
         let o = layout(layer);
         ranges.push((o.norm1, o.norm1 + D));
