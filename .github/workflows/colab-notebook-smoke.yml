@@ -35,6 +35,8 @@ jobs:
               "--train-steps",
               "wiki_live_generated.txt",
               "knowledge_corpus.txt",
+              "ensure_rust_toolchain",
+              "os.path.ismount(drive_mount)",
               "VERTYSHKA_REQUIRE_CUDA_KERNELS",
               "VERTYSHKA_DISABLE_EARLY_STOP",
               "STOP_REQUESTED",
