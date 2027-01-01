@@ -2,6 +2,8 @@ import json
 import math
 import sys
 import unittest
+import tempfile
+from unittest.mock import patch
 from pathlib import Path
 
 import torch
@@ -12,6 +14,22 @@ import train_torch as T
 
 
 class TorchSmokeTests(unittest.TestCase):
+    def test_sft_mask(self):
+        class FakeTokenizer:
+            def __init__(self, *args):
+                pass
+            def encode(self, text):
+                return [10 + ord(c) % 100 for c in text]
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "sft.jsonl"
+            path.write_text(json.dumps({"messages": [
+                {"role": "user", "content": "question"},
+                {"role": "assistant", "content": "answer"}]}) + "\n", encoding="utf-8")
+            with patch("train.Tokenizer", FakeTokenizer):
+                tokens, mask = T.sft_corpus(path)
+            self.assertEqual(len(tokens), T.BLOCK + 1)
+            self.assertEqual(int(mask.sum()), len("answer") + 1)
+
     def test_notebooks_compile(self):
         for name in ("TRAIN_PyTorch.ipynb", "Vertyshka_AI_Colab.ipynb"):
             notebook = json.loads((ROOT / name).read_text(encoding="utf-8"))

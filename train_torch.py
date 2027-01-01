@@ -1,7 +1,7 @@
 """Обучение Vertyshka_AI на PyTorch с чекпоинтом Rust (запуск и чат остаются на Rust).
 python train_torch.py --dir ПАПКА --ckpt brain_v7_100m.bin --to 50000
 Перед этим в той же папке: <rust-бинарник> --tokenize"""
-import argparse, math, os, signal, time
+import argparse, json, math, os, shutil, signal, time
 import numpy as np
 import torch
 import torch.nn.functional as F
@@ -87,8 +87,14 @@ def forward(P, layers, idx):
     return norm(x, P["lnf"])
 
 
-def loss_fn(P, layers, idx, tgt):
+def loss_fn(P, layers, idx, tgt, mask=None):
     h = forward(P, layers, idx)
+    if mask is not None:
+        main_tokens = F.cross_entropy(F.linear(h, P["head"]).float(), tgt, reduction="none")
+        main = (main_tokens * mask).sum() / mask.sum().clamp_min(1)
+        m = F.linear(F.linear(h[:-1], P["mtp"]), P["head"]).float()
+        mtp = F.cross_entropy(m, tgt[1:], reduction="none")
+        return main, main + MTP_W * (mtp * mask[1:]).sum() / mask[1:].sum().clamp_min(1)
     main = F.cross_entropy(F.linear(h, P["head"]).float(), tgt)
     m = F.linear(F.linear(h[:-1], P["mtp"]), P["head"]).float()
     return main, main + MTP_W * F.cross_entropy(m, tgt[1:])
@@ -187,6 +193,16 @@ def corpora(folder):
             data = np.resize(data, BLOCK + 1)
         train.append(data)
         weights.append(weight if os.path.getsize(src) >= 1 << 20 else 1)
+    extra_dir = os.path.join(folder, "auto_data")
+    if os.path.isdir(extra_dir):
+        from train import Tokenizer, load_tokens
+        tok = Tokenizer(folder)
+        for entry in sorted(os.scandir(extra_dir), key=lambda e: e.name):
+            if entry.is_file() and entry.name.endswith(".txt"):
+                data = load_tokens(tok, entry.path)
+                if len(data) > BLOCK:
+                    train.append(data)
+                    weights.append(1)
     return train, val, weights
 
 
@@ -195,19 +211,62 @@ def window(data, start, device):
     return w[:-1], w[1:]
 
 
+def sft_corpus(path, folder="."):
+    from train import Tokenizer
+    tok = Tokenizer(folder)
+    tokens, mask = [], []
+    with open(path, encoding="utf-8-sig") as f:
+        for line_no, line in enumerate(f, 1):
+            if not line.strip():
+                continue
+            row = json.loads(line)
+            if not isinstance(row.get("messages"), list):
+                raise ValueError(f"{path}:{line_no}: требуется messages[]")
+            for msg in row["messages"]:
+                role, content = msg.get("role"), msg.get("content")
+                if role not in ("system", "developer", "user", "assistant", "tool") or not isinstance(content, str):
+                    raise ValueError(f"{path}:{line_no}: неверное сообщение")
+                prefix = tok.encode("### " + role + ":\n")
+                body = tok.encode(content)
+                tokens.extend(prefix + body + ([3] if role == "assistant" else tok.encode("\n")))
+                mask.extend([0] * len(prefix) + [int(role == "assistant")] * len(body)
+                            + [int(role == "assistant")] * (1 if role == "assistant" else len(tok.encode("\n"))))
+    if not any(mask):
+        raise ValueError("SFT: нет ответов assistant")
+    if len(tokens) < BLOCK + 1:
+        tokens.extend([3] * (BLOCK + 1 - len(tokens)))
+        mask.extend([0] * (BLOCK + 1 - len(mask)))
+    return np.asarray(tokens, dtype="<u2"), np.asarray(mask, dtype=np.uint8)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--dir", default=".")
     ap.add_argument("--ckpt", default="brain_v7_100m.bin")
     ap.add_argument("--to", type=int, default=50000)
     ap.add_argument("--save-every", type=int, default=200)
+    ap.add_argument("--sft", help="JSONL с messages; loss только на assistant")
     args = ap.parse_args()
     if not torch.cuda.is_available():
         raise SystemExit("CUDA не найдена: выбери GPU runtime")
     dev = torch.device("cuda")
     path = os.path.join(args.dir, args.ckpt)
-    train, val, weights = corpora(args.dir)
+    mask = None
+    if args.sft:
+        data, mask = sft_corpus(os.path.join(args.dir, args.sft), args.dir)
+        anchors = np.flatnonzero(mask[1:]) + 1
+        if not len(anchors):
+            raise SystemExit("SFT: нет целевых токенов")
+        train, val, weights = [data], [], [1]
+    else:
+        train, val, weights = corpora(args.dir)
     head, layers, segs, state = load(path, dev)
+    if args.sft:
+        if int(head[2]) == 0:
+            raise SystemExit("SFT требует предварительно обученный checkpoint")
+        backup = path + ".before_sft_" + str(time.time_ns())
+        shutil.copy2(path, backup)
+        print("SFT backup:", backup, flush=True)
     P = state[0]
     for p in P.values():
         p.requires_grad_(True)
@@ -220,7 +279,7 @@ def main():
     last_saved = t
     skipped = 0
     print(f"старт: шаг {t}, цель {args.to}, веса корпусов {dict(zip(CORPORA, weights))}", flush=True)
-    while t < args.to and not stop:
+    while t < args.to and not stop and not os.path.exists("stop.flag"):
         started = time.time()
         rng = np.random.default_rng(t * 1000 + skipped)
         for p in P.values():
@@ -228,9 +287,16 @@ def main():
         losses = []
         for micro in range(ACCUM):
             data = train[plan[(t * ACCUM + micro) % len(plan)]]
-            idx, tgt = window(data, rng.integers(len(data) - BLOCK), dev)
+            if mask is None:
+                start = rng.integers(len(data) - BLOCK)
+                target_mask = None
+            else:
+                anchor = int(rng.choice(anchors))
+                start = min(max(0, anchor - BLOCK // 2), len(data) - BLOCK - 1)
+                target_mask = torch.from_numpy(mask[start + 1:start + BLOCK + 1].astype(np.float32)).to(dev)
+            idx, tgt = window(data, start, dev)
             with torch.autocast("cuda", dtype=torch.float16):
-                main_loss, full = loss_fn(P, layers, idx, tgt)
+                main_loss, full = loss_fn(P, layers, idx, tgt, target_mask)
             scaler.scale(full / ACCUM).backward()
             losses.append(main_loss.detach())
         inv = 1.0 / scaler.get_scale()
@@ -243,7 +309,8 @@ def main():
                 raise SystemExit("градиенты постоянно NaN/Inf, останавливаюсь без сохранения")
             continue
         skipped = 0
-        gn = adam(segs, state, grads, t + 1, lr_at(t))
+        lr = lr_at(t) if mask is None else 5e-5 * min((t - int(head[2]) + 1) / 50, 1.0)
+        gn = adam(segs, state, grads, t + 1, lr)
         scaler.update(scaler.get_scale())
         t += 1
         loss_value = torch.stack(losses).mean().item()

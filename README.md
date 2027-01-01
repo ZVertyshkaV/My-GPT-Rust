@@ -1,5 +1,25 @@
 # Vertyshka_AI
 
+## Обучение PyTorch
+
+В этой ветке оба Colab-ноутбука запускают `train_torch.py` на CUDA.
+Rust используется для токенизации и совместимости checkpoint.
+
+```bash
+python train.py train 1000
+python train_torch.py --dir . --ckpt brain_v7_100m.bin --to 50000
+python train_torch.py --dir . --ckpt brain_v7_100m.bin --sft sft.jsonl --to 51000
+```
+
+Для SFT задайте `SFT_FILE` в Colab. SFT использует маску ответов assistant и
+создаёт резервную копию checkpoint. `--to` обозначает целевой глобальный шаг.
+Команда `train.py train N` добавляет N шагов к текущему checkpoint.
+Для остановки создайте `stop.flag` в рабочей папке.
+
+Windows GUI на Rust/CUDA пока сохраняет собственный путь обучения. Для PyTorch
+используйте Python CLI или Colab. Старый профиль 50M остаётся доступен для
+команд `train.py gen` и `train.py export`.
+
 Экспериментальная локальная языковая модель и Rust/CUDA-движок для обучения и генерации текста. Проект ориентирован на русский язык и Rust, поддерживает MorphBPE v5, raw next-token pretraining, диалоговое SFT с assistant-only loss mask, KV-cache при генерации, локальный OpenAI-compatible HTTP API и Windows GUI.
 
 **Основная ветка проекта: `main`.** В ней основной профиль — FULL 100M. Colab с NVIDIA T4 — рекомендуемый сценарий обучения; Windows поддерживает FULL 100M и два совместимых режима 50M.

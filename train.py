@@ -28,13 +28,13 @@ DEV = "cuda" if torch.cuda.is_available() else "cpu"
 WORDS = re.compile(r"'s|'t|'re|'ve|'m|'ll|'d| ?[^\W\d_]+| ?\d+| ?(?:[^\s\w]|_)+|\s+(?!\S)|\s+")
 
 class Tokenizer:
-    def __init__(self):
+    def __init__(self, folder="."):
         for name in ("tokens_v5.txt", "vocab_v5.txt"):
-            if not os.path.exists(name):
+            if not os.path.exists(os.path.join(folder, name)):
                 sys.exit(f"Нет {name}: положи train.py в папку, где лежат таблицы словаря")
         self.pieces = [b""] * VOCAB
         seen = set()
-        with open("tokens_v5.txt", encoding="ascii") as f:
+        with open(os.path.join(folder, "tokens_v5.txt"), encoding="ascii") as f:
             for line in f:
                 parts = line.split()
                 if len(parts) != 2:
@@ -53,7 +53,7 @@ class Tokenizer:
         if missing:
             sys.exit(f"tokens_v5.txt неполный: отсутствует {len(missing)} ID")
         self.ranks, self.new = {}, []
-        with open("vocab_v5.txt", encoding="ascii") as f:
+        with open(os.path.join(folder, "vocab_v5.txt"), encoding="ascii") as f:
             for line in f:
                 try:
                     a, b, c = map(int, line.split())
@@ -575,15 +575,24 @@ def export(path="model50.gguf"):
     print(f"Записан {path}, {os.path.getsize(path) / 1e6:.0f} МБ")
 
 if __name__ == "__main__":
-    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-    cmd = sys.argv[1] if len(sys.argv) > 1 else "train"
-    if cmd == "export":
-        export()
-    elif cmd == "gen":
-        m = load_model().to(DEV)
-        text = open("prompt.txt", encoding="utf-8-sig").read() if sys.argv[2:] == ["--file"] else " ".join(sys.argv[2:])
-        print(text + generate(m, Tokenizer(), text))
+    # Keep the older 50M inference/export tools available explicitly.
+    command = sys.argv[1] if len(sys.argv) > 1 else "train"
+    if command in ("export", "gen"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+        if command == "export":
+            export()
+        else:
+            m = load_model().to(DEV)
+            prompt = open("prompt.txt", encoding="utf-8-sig").read() if sys.argv[2:] == ["--file"] else " ".join(sys.argv[2:])
+            print(prompt + generate(m, Tokenizer(), prompt))
     else:
-        if "stop.flag" in os.listdir(".") and not os.environ.get("AUTO"):
-            os.remove("stop.flag")  # остался от прошлого запуска
-        train(int(sys.argv[2]) if len(sys.argv) > 2 else STEPS)
+        import train_torch
+        args = sys.argv[1:]
+        if args and args[0] == "train":
+            args = args[1:]
+        if len(args) == 1 and args[0].isdigit():
+            with open("brain_v7_100m.bin", "rb") as checkpoint:
+                current = int(checkpoint.readline().split()[2])
+            args = ["--to", str(current + int(args[0]))]
+        sys.argv = [sys.argv[0], *args]
+        train_torch.main()
