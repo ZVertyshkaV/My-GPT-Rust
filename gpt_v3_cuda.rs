@@ -3404,7 +3404,7 @@ impl Model {
                 self.save_report();
                 return false;
             }
-            self.t += 1;
+            let next_t = self.t.saturating_add(1);
             // Pretraining использует глобальный график; SFT — отдельный меньший LR
             // с коротким warmup и cosine decay по длине текущей fine-tuning сессии.
             let lr = if set.sft {
@@ -3412,7 +3412,7 @@ impl Model {
                 let cosine = 0.1 + 0.45 * (1.0 + (std::f32::consts::PI * progress).cos());
                 SFT_LR * (step as f32 / SFT_WARMUP).min(1.0) * cosine
             } else {
-                let progress = (self.t as f32 / PLAN_STEPS).min(1.0);
+                let progress = (next_t as f32 / PLAN_STEPS).min(1.0);
                 let cosine = 0.1 + 0.45 * (1.0 + (std::f32::consts::PI * progress).cos());
                 LR * (self.t as f32 / WARMUP).min(1.0) * cosine
             };
@@ -3420,19 +3420,19 @@ impl Model {
             let decay_factor = 1.0 - lr * WEIGHT_DECAY;
             let ranges = weight_decay_ranges();
             let grad_norm = if let Some(norm) = gpu::adam_step(
-                &mut self.p, &total, &self.m, &self.v, self.t, lr, &ranges, decay_factor
+                &mut self.p, &total, &self.m, &self.v, next_t, lr, &ranges, decay_factor
             ) {
                 norm
             } else if gpu::strict_cuda() {
-                eprintln!("\nCUDA Adam недоступен или завершился ошибкой. CPU optimizer fallback запрещён; сохраняю последний корректный шаг {}.", self.t.saturating_sub(1));
-                self.save_report();
+                eprintln!("\nCUDA Adam завершился ошибкой. CPU fallback запрещён; оставляю последний checkpoint без перезаписи. Последний подтверждённый global step: {}.", self.t);
                 return false;
             } else {
-                let norm = adam(&mut self.p, &total, &mut self.m, &mut self.v, self.t, lr);
+                let norm = adam(&mut self.p, &total, &mut self.m, &mut self.v, next_t, lr);
                 decay(&mut self.p, decay_factor);
                 gpu::invalidate_weights();
                 norm
             };
+            self.t = next_t;
             let optimizer_seconds = optimizer_started.elapsed().as_secs_f32();
             self.loss = loss;
             let step_seconds = clock.elapsed().as_secs_f32().max(1e-6);
@@ -5933,10 +5933,38 @@ fn cuda_kernel_self_test() -> Result<(), String> {
     cuda_check_close("local attention dK", &dk, &ref_dk, 8e-4)?;
     cuda_check_close("local attention dV", &dv, &ref_dv, 8e-4)?;
 
+    // CUDA Adam parity: clipping, moments, parameter update and matrix-only weight decay.
+    let mut adam_state = zeros(TOTAL);
+    let mut adam_grad = zeros(TOTAL);
+    adam_grad[0] = 0.1;
+    adam_grad[1] = -0.2;
+    let adam_before = [model_weights[0], model_weights[1]];
+    let adam_lr = 0.001f32;
+    let adam_decay = 0.999f32;
+    let adam_bc1 = 1.0 - BETA1;
+    let adam_bc2 = 1.0 - BETA2;
+    let adam_expected = [
+        (adam_before[0] - adam_lr * ((1.0 - BETA1) * 0.1 / adam_bc1)
+            / ((((1.0 - BETA2) * 0.01 / adam_bc2).sqrt()) + EPS)) * adam_decay,
+        (adam_before[1] - adam_lr * ((1.0 - BETA1) * -0.2 / adam_bc1)
+            / ((((1.0 - BETA2) * 0.04 / adam_bc2).sqrt()) + EPS)) * adam_decay,
+    ];
+    gpu::reset_optimizer_state();
+    let adam_norm = gpu::adam_step(
+        &mut model_weights, &adam_grad, &adam_state, &adam_state,
+        1, adam_lr, &[(0, 2)], adam_decay
+    ).ok_or_else(|| "CUDA Adam step не запустился".to_string())?;
+    if (adam_norm - 0.05f64.sqrt()).abs() > 2e-6 {
+        return Err(format!("CUDA Adam grad norm: {:.8} != {:.8}", adam_norm, 0.05f64.sqrt()));
+    }
+    cuda_check_close("CUDA Adam parameter update", &model_weights[..2],
+        &adam_expected, 2e-6)?;
+    gpu::reset_optimizer_state();
+
     if gpu::execution_failed() {
         return Err("одна из CUDA операций отметила runtime failure".to_string());
     }
-    println!("CUDA self-test: causal softmax (masked future slots), global/local GQA attention forward+backward, RMSNorm/backward, RoPE, masked loss, SwiGLU/backward — OK");
+    println!("CUDA self-test: causal softmax, global/local GQA forward+backward, RMSNorm, RoPE, masked loss, SwiGLU, fused GPU Adam — OK");
     Ok(())
 }
 
