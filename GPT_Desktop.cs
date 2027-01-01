@@ -93,8 +93,6 @@ namespace GPTDesktop
         private bool trainingActive;
         private int requestedSteps;
         private long lastGlobalStep;
-        private string cachedTokenizerFingerprint;
-        private bool tokenizerFingerprintLoaded;
         private bool updateCheckRunning;
 
         public MainForm(bool full, bool use100m)
@@ -618,8 +616,8 @@ namespace GPTDesktop
             AddFileRow(card, "Checkpoint", brain, 88);
             AddFileRow(card, "Русский корпус", "rus_corpus.txt", 132);
             AddFileRow(card, "Rust-корпус", "rust_corpus.txt", 176);
-            AddFileRow(card, "Токены", "tokens_v5.txt", 220);
-            AddFileRow(card, "Словарь", "vocab_v5.txt", 264);
+            AddFileRow(card, "Токены V6", "tokens_v6.txt", 220);
+            AddFileRow(card, "Словарь V6", "vocab_v6.txt", 264);
             AddFileRow(card, "SFT-датасет", "sft.jsonl", 308);
             AddFileRow(card, "Память", "memory.txt", 352);
             checkpointInfo = MakeLabel("Checkpoint будет показан здесь.", 9F, FontStyle.Bold, Green);
@@ -674,19 +672,19 @@ namespace GPTDesktop
 
         private string GetTokenizerFingerprint()
         {
-            if (tokenizerFingerprintLoaded) return cachedTokenizerFingerprint;
-            tokenizerFingerprintLoaded = true;
+            string vocabV6 = Path.Combine(baseDir, "vocab_v6.txt");
+            string tokensV6 = Path.Combine(baseDir, "tokens_v6.txt");
+            bool hasV6 = File.Exists(vocabV6) && File.Exists(tokensV6);
+            string mergesPath = hasV6 ? vocabV6 : Path.Combine(baseDir, "vocab_v5.txt");
+            string tokensPath = hasV6 ? tokensV6 : Path.Combine(baseDir, "tokens_v5.txt");
             ulong merges;
             ulong tokens;
-            if (!TryHashFileFNV1a(Path.Combine(baseDir, "vocab_v5.txt"), out merges) ||
-                !TryHashFileFNV1a(Path.Combine(baseDir, "tokens_v5.txt"), out tokens))
-            {
-                cachedTokenizerFingerprint = null;
+            if (!TryHashFileFNV1a(mergesPath, out merges) ||
+                !TryHashFileFNV1a(tokensPath, out tokens))
                 return null;
-            }
-            cachedTokenizerFingerprint = "morphbpe-v2:" + merges.ToString("x16", CultureInfo.InvariantCulture) +
+
+            return "morphbpe-v6-pretokenizer1:" + merges.ToString("x16", CultureInfo.InvariantCulture) +
                 "-" + tokens.ToString("x16", CultureInfo.InvariantCulture);
-            return cachedTokenizerFingerprint;
         }
 
         private string InspectCheckpoint(string path, out bool compatible)
@@ -1748,8 +1746,8 @@ namespace GPTDesktop
             }
             string[] paths = {
                 CheckpointName,
-                "rus_corpus.txt", "rust_corpus.txt", "tokens_v5.txt",
-                "vocab_v5.txt", "sft.jsonl", "memory.txt"
+                "rus_corpus.txt", "rust_corpus.txt", "tokens_v6.txt",
+                "vocab_v6.txt", "sft.jsonl", "memory.txt"
             };
             for (int i = 0; i < fileRows.Count && i < paths.Length; i++)
             {

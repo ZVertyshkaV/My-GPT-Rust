@@ -45,3 +45,6 @@ links.txt
 
 # Local model evaluation outputs
 eval-results/
+
+tokens_v6.txt
+vocab_v6.txt

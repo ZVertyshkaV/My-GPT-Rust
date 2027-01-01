@@ -1,6 +1,6 @@
 # Vertyshka_AI
 
-Экспериментальная локальная языковая модель и Rust/CUDA-движок для обучения и генерации текста. Проект ориентирован на русский язык и Rust, поддерживает MorphBPE v5, raw next-token pretraining, диалоговое SFT с assistant-only loss mask, KV-cache при генерации, локальный OpenAI-compatible HTTP API и Windows GUI.
+Экспериментальная локальная языковая модель и Rust/CUDA-движок для обучения и генерации текста. Проект ориентирован на русский язык и Rust, поддерживает MorphBPE v6, raw next-token pretraining, диалоговое SFT с assistant-only loss mask, KV-cache при генерации, локальный OpenAI-compatible HTTP API и Windows GUI.
 
 **Основная ветка проекта: `main`.** В ней основной профиль — FULL 100M. Colab с NVIDIA T4 — рекомендуемый сценарий обучения; Windows поддерживает FULL 100M и два совместимых режима 50M.
 
@@ -27,7 +27,7 @@
 ## Возможности
 
 - Rust decoder-only языковая модель с собственным обучающим и inference-путём.
-- MorphBPE v5: словарь из 8 192 токенов.
+- MorphBPE v6: словарь из 8 192 токенов; pre-tokenizer ограничивает длинные whitespace и произвольные фрагменты.
 - POCKET 50M, FULL 50M и FULL 100M — отдельные конфигурации с собственными форматами checkpoint.
 - GQA, RoPE, RMSNorm, QK-Norm, SwiGLU и Multi-Token Prediction (MTP).
 - GGUF export для POCKET и точный custom GGUF v3 export для FULL 50M/100M.
@@ -356,7 +356,7 @@ Rust-движок через полную проверку весов и fingerp
 .\build_desktop.ps1 -Model100M -NoLaunch
 ```
 
-`build_desktop.ps1` собирает Rust/CUDA engine, native CUDA kernels и WinForms GUI `Vertyshka_AI.exe`. Engine, kernels, словарь, токенизатор, пример SFT и скрипт обновления встраиваются как ресурсы EXE; при запуске приложение извлекает требуемые файлы с проверкой SHA-256. Рядом не нужны `gpt_cuda.exe`, `vert_cuda_kernels.dll`, `vocab_v5.txt`, `tokens_v5.txt` и `Update_Vertyshka_AI.ps1`. Пользовательские checkpoint/корпуса и CUDA Runtime/cuBLAS остаются внешними.
+`build_desktop.ps1` собирает Rust/CUDA engine, native CUDA kernels и WinForms GUI `Vertyshka_AI.exe`. Engine, kernels, V5 bootstrap-словарь, пример SFT и скрипт обновления встраиваются как ресурсы EXE; при запуске приложение извлекает bootstrap-файлы с проверкой SHA-256. При наличии обоих корпусов движок строит MorphBPE V6 и сохраняет `vocab_v6.txt` и `tokens_v6.txt` рядом с приложением. Рядом не нужны `gpt_cuda.exe`, `vert_cuda_kernels.dll` и `Update_Vertyshka_AI.ps1`. Пользовательские checkpoint/корпуса и CUDA Runtime/cuBLAS остаются внешними.
 
 ### Данные Windows
 
@@ -388,13 +388,15 @@ GTX 1650 с 4 GB VRAM может использовать CUDA/cuBLAS для FP3
 
 `prepare_data.py` формирует умеренный стартовый набор из открытых Rust-репозиториев и источника RusLit. Это не полный web-scale корпус, не тысячи книг и не гарантия прав на каждую запись. Перед дальнейшим использованием проверь источник и лицензию каждого набора.
 
-### MorphBPE v5
+### MorphBPE v6
 
-- Размер словаря: 8 192 токена.
-- 6 служебных токенов.
-- 256 byte tokens.
-- 7 930 BPE merges.
-- Словарь и таблица токенов: `vocab_v5.txt` и `tokens_v5.txt`.
+- Размер словаря: 8 192 ID — 6 служебных токенов, 256 byte tokens и 7 930 BPE merges.
+- Активные файлы: `vocab_v6.txt` и `tokens_v6.txt`. Они создаются движком на первом запуске, когда доступны оба корпуса размером не менее 1 MiB каждый.
+- BPE-словарь строится на равных квотах: до 8 MiB из `rus_corpus.txt` и до 8 MiB из `rust_corpus.txt`. Окна распределяются по всему файлу и по возможности выравниваются по границам строк.
+- Pre-tokenizer сохраняет UTF-8 без нормализации, оставляет одну ASCII-пробельную позицию перед следующим словом, ограничивает отдельные whitespace-фрагменты четырьмя Unicode-символами и остальные pre-token-фрагменты — 128 байтами.
+- После построения движок выводит оценку токенов на байт по выборке. Это диагностическая метрика, а не доказательство лучшего качества модели.
+
+Файлы `vocab_v5.txt` и `tokens_v5.txt` остаются встроенным bootstrap fallback только для запуска без корпусов. Они не являются активным V6-словарём. При наличии корпусов движок обучает и сохраняет V6. Версия fingerprint и token cache повышена; старые checkpoint и token cache не считаются совместимыми с новым разбиением.
 
 Python legacy-модель имеет отдельный pre-tokenizer и собственный token cache. Не используй её `.py.u16` кэш как Rust token cache и не считай две реализации токенизатора полностью взаимозаменяемыми.
 
