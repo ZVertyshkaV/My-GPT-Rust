@@ -1976,7 +1976,7 @@ mod gpu {
             eprintln!("CUDA FFN pipeline: {}", e);
             return false;
         }
-        record_pipeline_io(n * 4, (3 * nf + 4 * n + rows) * 4, started.elapsed());
+        record_pipeline_io(n * 4, (3 * nf + 3 * n + rows) * 4, started.elapsed());
         GEMM_COUNT.fetch_add(2, Ordering::Relaxed);
         true
     }
