@@ -631,6 +631,10 @@ mod gpu {
     pub fn weight_upload_count() -> u64 { 0 }
     pub fn linear_cpu_fallback_count() -> u64 { 0 }
     pub fn record_linear_cpu_fallback() {}
+    pub fn adam_step(_: &mut [f32], _: &[f32], _: &[f32], _: &[f32], _: u64, _: f32,
+        _: &[(usize, usize)], _: f32) -> Option<f64> { None }
+    pub fn optimizer_moments_to_host(_: &mut [f32], _: &mut [f32]) -> Result<bool, String> { Ok(false) }
+    pub fn reset_optimizer_state() {}
     pub fn kernels_available() -> bool { false }
     pub fn strict_cuda() -> bool { false }
     pub fn clear_execution_failed() {}
@@ -749,6 +753,10 @@ mod gpu {
     type VkSwiGluForward = unsafe extern "C" fn(*const f32, *const f32, *mut f32, usize, f32) -> i32;
     type VkSwiGluForwardDevice = unsafe extern "C" fn(*const f32, *const f32, *mut f32, usize, f32, H) -> i32;
     type VkSwiGluBackward = unsafe extern "C" fn(*const f32, *const f32, *const f32, *mut f32, *mut f32, usize, f32) -> i32;
+    type VkAdamStep = unsafe extern "C" fn(*mut f32, *mut f32, *const f32, *const f32, *const f32,
+        *const i32, i32, usize, f32, f32, f32, f32, f32, f32, f32, i32, H, *mut f32) -> i32;
+    type VkAdamSnapshot = unsafe extern "C" fn(*mut f32, *mut f32, usize, H) -> i32;
+    type VkAdamReset = unsafe extern "C" fn() -> i32;
     type VkLocalAttentionForward = unsafe extern "C" fn(*const f32, *const f32, *const f32, *mut f32, *mut f32, i32, i32, i32, i32, i32, i32, f32) -> i32;
     type VkLocalAttentionBackward = unsafe extern "C" fn(*const f32, *const f32, *const f32, *const f32, *const f32, *mut f32, *mut f32, *mut f32, i32, i32, i32, i32, i32, i32, f32) -> i32;
 
@@ -767,6 +775,9 @@ mod gpu {
         swiglu_forward: VkSwiGluForward,
         swiglu_forward_device: VkSwiGluForwardDevice,
         swiglu_backward: VkSwiGluBackward,
+        adam_step: VkAdamStep,
+        adam_snapshot: VkAdamSnapshot,
+        adam_reset: VkAdamReset,
         local_attention_forward: VkLocalAttentionForward,
         local_attention_backward: VkLocalAttentionBackward,
     }
@@ -786,6 +797,9 @@ mod gpu {
                 swiglu_forward: symbol(module, b"vk_swiglu_forward\0")?,
                 swiglu_forward_device: symbol(module, b"vk_swiglu_forward_device\0")?,
                 swiglu_backward: symbol(module, b"vk_swiglu_backward\0")?,
+                adam_step: symbol(module, b"vk_adam_step\0")?,
+                adam_snapshot: symbol(module, b"vk_adam_snapshot\0")?,
+                adam_reset: symbol(module, b"vk_adam_reset\0")?,
                 local_attention_forward: symbol(module, b"vk_local_attention_forward\0")?,
                 local_attention_backward: symbol(module, b"vk_local_attention_backward\0")?,
             })
@@ -818,6 +832,7 @@ mod gpu {
         host_weights_ptr: usize,
         host_weights_len: usize,
         weights_valid: bool,
+        adam_state_valid: bool,
         out: Vec<f32>,
         out2: Vec<f32>,
         name: String,
@@ -1048,6 +1063,7 @@ mod gpu {
                 cublas_gemm_ex, tensor_cores_enabled,
                 handle, stream, a, b, c, attn_probs, attn_scores, norm_rstd, weights,
                 host_weights_ptr: 0, host_weights_len: 0, weights_valid: false,
+                adam_state_valid: false,
                 out: vec![0.0; MAX],
                 out2: vec![0.0; MAX],
                 name: format!("NVIDIA CUDA/cuBLAS {} ({} устройств; {}; native CUDA kernels {})",
@@ -1298,6 +1314,113 @@ mod gpu {
     pub fn weight_upload_count() -> u64 { WEIGHT_UPLOADS.load(Ordering::Relaxed) }
     pub fn linear_cpu_fallback_count() -> u64 { LINEAR_CPU_FALLBACKS.load(Ordering::Relaxed) }
     pub fn record_linear_cpu_fallback() { LINEAR_CPU_FALLBACKS.fetch_add(1, Ordering::Relaxed); }
+
+
+    /// Fused GPU clipping + Adam + decoupled weight decay.
+    /// Parameters are updated in the persistent VRAM copy; only the new parameter vector
+    /// is copied back because the current non-matrix training operations still read it on CPU.
+    pub fn adam_step(p: &mut [f32], grad: &[f32], m: &[f32], v: &[f32], t: u64,
+        lr: f32, decay_ranges: &[(usize, usize)], decay_factor: f32) -> Option<f64> {
+        if p.is_empty() || grad.len() != p.len() || m.len() != p.len() || v.len() != p.len()
+            || p.len() > i32::MAX as usize || decay_ranges.is_empty() {
+            return None;
+        }
+        // sync_weights takes the same worker mutex, so do it before acquiring the lock here.
+        if !sync_weights(p) { return None; }
+        let workers = get()?;
+        let lock = workers.first()?;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let g = &mut *guard;
+        let Some(kernels) = g.kernels else {
+            mark_cuda_failure("GPU Adam не получил native CUDA kernels");
+            return None;
+        };
+
+        let mut flat_ranges = Vec::with_capacity(decay_ranges.len() * 2);
+        let mut previous_end = 0usize;
+        for &(start, end) in decay_ranges {
+            if start >= end || end > p.len() || start < previous_end
+                || start > i32::MAX as usize || end > i32::MAX as usize {
+                mark_cuda_failure("GPU Adam получил некорректные weight-decay ranges");
+                return None;
+            }
+            flat_ranges.push(start as i32);
+            flat_ranges.push(end as i32);
+            previous_end = end;
+        }
+
+        let step = t.max(1) as f64;
+        let bc1 = (-(step * (super::BETA1 as f64).ln()).exp_m1()) as f32;
+        let bc2 = (-(step * (super::BETA2 as f64).ln()).exp_m1()) as f32;
+        let reset = if g.adam_state_valid { 0 } else { 1 };
+        let mut norm = 0.0f32;
+        let result = unsafe {
+            status((kernels.adam_step)(
+                g.weights.cast(), p.as_mut_ptr(), grad.as_ptr(), m.as_ptr(), v.as_ptr(),
+                flat_ranges.as_ptr(), decay_ranges.len() as i32, p.len(),
+                lr, bc1, bc2, super::BETA1, super::BETA2, super::EPS, decay_factor,
+                reset, g.stream, &mut norm
+            ), "CUDA fused Adam step")
+        };
+        if let Err(e) = result {
+            mark_cuda_failure(&format!("GPU Adam: {}", e));
+            eprintln!("CUDA Adam завершился ошибкой: {}", e);
+            g.adam_state_valid = false;
+            g.weights_valid = false;
+            return None;
+        }
+        g.adam_state_valid = true;
+        g.weights_valid = true;
+        g.host_weights_ptr = p.as_ptr() as usize;
+        g.host_weights_len = p.len();
+        let grad_bytes = (grad.len() * 4) as u64;
+        let init_bytes = if reset { (m.len() + v.len()) as u64 * 4 } else { 0 };
+        H2D_BYTES.fetch_add(grad_bytes + init_bytes + (flat_ranges.len() * 4) as u64, Ordering::Relaxed);
+        D2H_BYTES.fetch_add((p.len() * 4 + 4) as u64, Ordering::Relaxed);
+        STREAM_SYNCS.fetch_add(1, Ordering::Relaxed);
+        Some(norm as f64)
+    }
+
+    /// Checkpoint snapshot: optimizer moments are downloaded only when a checkpoint is written.
+    pub fn optimizer_moments_to_host(m: &mut [f32], v: &mut [f32]) -> Result<bool, String> {
+        if m.len() != super::TOTAL || v.len() != super::TOTAL {
+            return Err("неверный размер CPU Adam moments для checkpoint".to_string());
+        }
+        let Some(workers) = get() else { return Ok(false); };
+        let Some(lock) = workers.first() else { return Ok(false); };
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let g = &mut *guard;
+        if !g.adam_state_valid { return Ok(false); }
+        let Some(kernels) = g.kernels else { return Ok(false); };
+        let result = unsafe {
+            status((kernels.adam_snapshot)(m.as_mut_ptr(), v.as_mut_ptr(), m.len(), g.stream),
+                "CUDA Adam moments checkpoint snapshot")
+        };
+        if let Err(e) = result {
+            mark_cuda_failure(&format!("snapshot Adam moments: {}", e));
+            return Err(e);
+        }
+        D2H_BYTES.fetch_add(((m.len() + v.len()) * 4) as u64, Ordering::Relaxed);
+        STREAM_SYNCS.fetch_add(1, Ordering::Relaxed);
+        Ok(true)
+    }
+
+    /// Force the next GPU Adam call to reinitialize device moments from the checkpoint in RAM.
+    pub fn reset_optimizer_state() {
+        if let Some(workers) = get() {
+            if let Some(lock) = workers.first() {
+                let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                let g = &mut *guard;
+                if let Some(kernels) = g.kernels {
+                    let result = unsafe { status((kernels.adam_reset)(), "CUDA Adam reset") };
+                    if let Err(e) = result {
+                        mark_cuda_failure(&format!("reset GPU Adam: {}", e));
+                    }
+                }
+                g.adam_state_valid = false;
+            }
+        }
+    }
 
     /// Копирует весь checkpoint на устройство один раз после обновления Adam.
     /// Далее матричные слои читают веса напрямую из VRAM, не пересылая их при каждом GEMM.
@@ -2782,8 +2905,8 @@ fn adam(p: &mut [f32], g: &[f32], m: &mut [f32], v: &mut [f32], t: u64, lr: f32)
     norm
 }
 
-/// Weight decay только для матриц: векторы норм не трогаются
-fn decay(p: &mut [f32], k: f32) {
+/// Матрицы, к которым применяется decoupled weight decay; векторы норм исключены.
+fn weight_decay_ranges() -> Vec<(usize, usize)> {
     let mut ranges = Vec::with_capacity(2 + N_LAYER * 2);
     ranges.push((EMB, layout(0).norm1));
     for l in 0..N_LAYER {
@@ -2792,7 +2915,12 @@ fn decay(p: &mut [f32], k: f32) {
         ranges.push((o.gate, o.end));
     }
     ranges.push((HEAD, TOTAL));
+    ranges
+}
 
+/// CPU fallback for non-CUDA builds; CUDA builds use vk_adam_step.
+fn decay(p: &mut [f32], k: f32) {
+    let ranges = weight_decay_ranges();
     let workers = optimizer_threads(p.len());
     if workers <= 1 {
         for (a, b) in ranges { p[a..b].iter_mut().for_each(|x| *x *= k); }
@@ -3158,6 +3286,7 @@ impl Model {
 
     fn train(&mut self, set: &Data, steps: usize) -> bool {
         gpu::clear_execution_failed();
+        gpu::reset_optimizer_state();
         let data = &set.train;
         if data.is_empty() {
             println!("нет данных для обучения");
@@ -3288,10 +3417,23 @@ impl Model {
                 LR * (self.t as f32 / WARMUP).min(1.0) * cosine
             };
             let optimizer_started = Instant::now();
-            let grad_norm = adam(&mut self.p, &total, &mut self.m, &mut self.v, self.t, lr);
-            decay(&mut self.p, 1.0 - lr * WEIGHT_DECAY);
+            let decay_factor = 1.0 - lr * WEIGHT_DECAY;
+            let ranges = weight_decay_ranges();
+            let grad_norm = if let Some(norm) = gpu::adam_step(
+                &mut self.p, &total, &self.m, &self.v, self.t, lr, &ranges, decay_factor
+            ) {
+                norm
+            } else if gpu::strict_cuda() {
+                eprintln!("\nCUDA Adam недоступен или завершился ошибкой. CPU optimizer fallback запрещён; сохраняю последний корректный шаг {}.", self.t.saturating_sub(1));
+                self.save_report();
+                return false;
+            } else {
+                let norm = adam(&mut self.p, &total, &mut self.m, &mut self.v, self.t, lr);
+                decay(&mut self.p, decay_factor);
+                gpu::invalidate_weights();
+                norm
+            };
             let optimizer_seconds = optimizer_started.elapsed().as_secs_f32();
-            gpu::invalidate_weights();
             self.loss = loss;
             let step_seconds = clock.elapsed().as_secs_f32().max(1e-6);
             let tokens_per_second = (BATCH * ACCUM_STEPS * BLOCK) as f32 / step_seconds;
@@ -3433,16 +3575,20 @@ impl Model {
 
     // === IO (save/load) ===
     /// Заголовок, затем строки p, m, v; запись через tmp + rename
-    fn save(&self, path: &str) -> io::Result<()> {
+    fn save(&mut self, path: &str) -> io::Result<()> {
         self.save_impl(path, false, false)
     }
 
     /// Intentional rollback: back up the active checkpoint before replacing it with older weights.
-    fn save_restored(&self, path: &str) -> io::Result<()> {
+    fn save_restored(&mut self, path: &str) -> io::Result<()> {
         self.save_impl(path, true, true)
     }
 
-    fn save_impl(&self, path: &str, allow_older: bool, backup_existing: bool) -> io::Result<()> {
+    fn save_impl(&mut self, path: &str, allow_older: bool, backup_existing: bool) -> io::Result<()> {
+        // Optimizer moments live in VRAM during training. Synchronize only for checkpoint I/O.
+        gpu::optimizer_moments_to_host(&mut self.m, &mut self.v)
+            .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("CUDA Adam checkpoint sync: {}", e)))?;
+
         // Serialize writers across independent Colab processes. flock is released
         // automatically by the OS if a process exits or crashes.
         #[cfg(target_os = "linux")]
@@ -3514,7 +3660,7 @@ impl Model {
         if value.is_finite() { Some(value) } else { None }
     }
 
-    fn save_best_checkpoint(&self, path: &str, metric_path: &str, metric: f32) -> io::Result<bool> {
+    fn save_best_checkpoint(&mut self, path: &str, metric_path: &str, metric: f32) -> io::Result<bool> {
         if !metric.is_finite() {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "best validation metric is not finite"));
         }
@@ -3539,7 +3685,7 @@ impl Model {
         Ok(true)
     }
 
-    fn save_report(&self) -> bool {
+    fn save_report(&mut self) -> bool {
         match self.save(BRAIN) {
             Ok(()) => true,
             Err(e) => {
@@ -3589,6 +3735,7 @@ impl Model {
         // load() may replace RAM weights after early stopping. Force the next GEMM
         // to upload this exact checkpoint instead of reusing the previous VRAM copy.
         gpu::invalidate_weights();
+        gpu::reset_optimizer_state();
         true
     }
 }
