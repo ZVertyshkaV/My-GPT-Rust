@@ -1,0 +1,28 @@
+name: PyTorch and Rust smoke tests
+on:
+  push:
+    branches: [colab-gpu-diagnostics]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install CPU PyTorch
+        run: |
+          python -m pip install numpy
+          python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+      - name: Python and CPU Adam smoke tests
+        run: python -m unittest discover -s tests -p test_torch_smoke.py -v
+      - name: Compile Rust CUDA configuration
+        run: rustc --edition 2021 --cfg cuda --cfg full --cfg model_100m gpt_v3_cuda.rs -o /tmp/vert_cuda_check
+      - name: Rust Adam tests
+        run: |
+          rustc --edition 2021 --test -O --cfg full --cfg model_100m gpt_v3_cuda.rs -o /tmp/vert_tests
+          /tmp/vert_tests adam --test-threads=2
