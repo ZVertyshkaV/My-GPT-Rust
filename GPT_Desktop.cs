@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
 using System.IO;
+using System.Net;
 using System.Reflection;
 using System.Security.Cryptography;
 using System.Text;
@@ -15,8 +16,8 @@ using System.Windows.Forms;
 [assembly: AssemblyProduct("Vertyshka_AI")]
 [assembly: AssemblyCompany("Vertyshka_AI")]
 [assembly: AssemblyDescription("Локальная языковая модель на Rust и CUDA/cuBLAS")]
-[assembly: AssemblyVersion("1.0.2.0")]
-[assembly: AssemblyFileVersion("1.0.2.0")]
+[assembly: AssemblyVersion("1.0.3.0")]
+[assembly: AssemblyFileVersion("1.0.3.0")]
 
 namespace GPTDesktop
 {
@@ -59,6 +60,14 @@ namespace GPTDesktop
         private Panel trainingPage;
         private Panel diagnosticsPage;
         private Panel filesPage;
+        private Panel corporaPage;
+        private Panel workspacePage;
+        private Panel settingsPage;
+        private ComboBox corpusTarget;
+        private ListBox corpusStatus;
+        private ListBox workspaceFiles;
+        private TextBox workspacePreview;
+        private Label workspaceInfo;
         private RichTextBox chatHistory;
         private RichTextBox consoleLog;
         private TextBox chatInput;
@@ -101,7 +110,7 @@ namespace GPTDesktop
         {
             model100m = use100m;
             fullMode = full || use100m;
-            Text = "Vertyshka AI 1.0.2" + (model100m ? " · 100M" : (fullMode ? " · 50M" : " · POCKET"));
+            Text = "Vertyshka AI 1.0.3" + (model100m ? " · 100M" : (fullMode ? " · 50M" : " · POCKET"));
             StartPosition = FormStartPosition.CenterScreen;
             MinimumSize = new Size(1000, 680);
             Size = new Size(1380, 880);
@@ -170,10 +179,16 @@ namespace GPTDesktop
             trainingPage = BuildTrainingPage();
             diagnosticsPage = BuildDiagnosticsPage();
             filesPage = BuildFilesPage();
+            corporaPage = BuildCorporaPage();
+            workspacePage = BuildWorkspacePage();
+            settingsPage = BuildSettingsPage();
             pageHost.Controls.Add(chatPage);
             pageHost.Controls.Add(trainingPage);
             pageHost.Controls.Add(diagnosticsPage);
             pageHost.Controls.Add(filesPage);
+            pageHost.Controls.Add(corporaPage);
+            pageHost.Controls.Add(workspacePage);
+            pageHost.Controls.Add(settingsPage);
             ShowPage("Чат");
         }
 
@@ -200,7 +215,7 @@ namespace GPTDesktop
             logo.Location = new Point(2, 0);
             logo.AutoSize = true;
             brand.Controls.Add(logo);
-            var version = MakeLabel("AI 1.0.2  ·  RUST / CUDA", 8F, FontStyle.Bold, TextMuted);
+            var version = MakeLabel("AI 1.0.3  ·  RUST / CUDA", 8F, FontStyle.Bold, TextMuted);
             version.Location = new Point(5, 43);
             version.AutoSize = true;
             brand.Controls.Add(version);
@@ -234,9 +249,12 @@ namespace GPTDesktop
             nav.Padding = new Padding(0, 6, 0, 0);
             layout.Controls.Add(nav, 0, 2);
             AddNav(nav, "Чат", "Диалог с моделью");
-            AddNav(nav, "Обучение", "Raw training и SFT");
-            AddNav(nav, "Диагностика", "GPU, тесты и журнал");
-            AddNav(nav, "Файлы модели", "Checkpoint и данные");
+            AddNav(nav, "Обучение", "Pretraining и SFT");
+            AddNav(nav, "Данные", "Пять корпусов и импорт");
+            AddNav(nav, "Рабочая область", "Файлы и контекст для чата");
+            AddNav(nav, "Модели", "Checkpoint и экспорт GGUF");
+            AddNav(nav, "Диагностика", "GPU, CUDA и журнал");
+            AddNav(nav, "Настройки", "Локальный API и пути");
 
             var footer = MakeLabel("Локальная модель  ·  " + (model100m ? "100M FULL" : (fullMode ? "FULL" : "POCKET")), 8F, FontStyle.Regular, TextMuted);
             footer.Dock = DockStyle.Fill;
@@ -597,7 +615,7 @@ namespace GPTDesktop
             toolbar.Controls.Add(MakeButton("Создать пример sft.jsonl", CardAlt, delegate { CreateSftTemplate(); }));
             toolbar.Controls.Add(MakeButton("Менеджер checkpoint", CardAlt, delegate { ShowCheckpointManager(); }));
             toolbar.Controls.Add(MakeButton("Экспорт GGUF", CardAlt, delegate { ExportGguf(); }));
-            toolbar.Controls.Add(MakeButton("Инструменты проекта", CardAlt, delegate { StartProjectManager(); }));
+            toolbar.Controls.Add(MakeButton("Рабочая область", CardAlt, delegate { ShowPage("Рабочая область"); }));
             page.Controls.Add(toolbar);
 
             var card = MakeCard();
@@ -617,12 +635,15 @@ namespace GPTDesktop
             AddFileRow(card, "Checkpoint", brain, 88);
             AddFileRow(card, "Русский корпус", "rus_corpus.txt", 132);
             AddFileRow(card, "Rust-корпус", "rust_corpus.txt", 176);
-            AddFileRow(card, "Токены", "tokens_v6.txt", 220);
-            AddFileRow(card, "Словарь", "vocab_v6.txt", 264);
-            AddFileRow(card, "SFT-датасет", "sft.jsonl", 308);
-            AddFileRow(card, "Память", "memory.txt", 352);
+            AddFileRow(card, "Agent-корпус", "agent_corpus.txt", 220);
+            AddFileRow(card, "Math-корпус", "math_corpus.txt", 264);
+            AddFileRow(card, "English-корпус", "eng_corpus.txt", 308);
+            AddFileRow(card, "Токены", "tokens_v6.txt", 352);
+            AddFileRow(card, "Словарь", "vocab_v6.txt", 396);
+            AddFileRow(card, "SFT-датасет", "sft.jsonl", 440);
+            AddFileRow(card, "Память", "memory.txt", 484);
             checkpointInfo = MakeLabel("Checkpoint будет показан здесь.", 9F, FontStyle.Bold, Green);
-            checkpointInfo.Location = new Point(18, 410);
+            checkpointInfo.Location = new Point(18, 540);
             checkpointInfo.AutoSize = true;
             card.Controls.Add(checkpointInfo);
             page.Controls.Add(card);
@@ -960,6 +981,453 @@ namespace GPTDesktop
             }
         }
 
+        private Panel BuildCorporaPage()
+        {
+            var page = new Panel();
+            page.Dock = DockStyle.Fill;
+            page.BackColor = Bg;
+            var stack = NewStack();
+            page.Controls.Add(stack);
+
+            var intro = MakeCard();
+            intro.Height = 92;
+            intro.Controls.Add(MakeLabel("Учебные данные", 13F, FontStyle.Bold, TextMain));
+            var note = MakeLabel("Импорт заменяет только выбранный файл. Перед заменой создаётся резервная копия. Во время обучения корпуса заблокированы.", 9F, FontStyle.Regular, TextMuted);
+            note.Location = new Point(16, 42);
+            note.AutoSize = true;
+            note.MaximumSize = new Size(850, 0);
+            intro.Controls.Add(note);
+            stack.Controls.Add(intro);
+
+            var actions = MakeCard();
+            actions.Height = 132;
+            actions.Controls.Add(MakeLabel("Добавить или заменить корпус", 12F, FontStyle.Bold, TextMain));
+            corpusTarget = new ComboBox();
+            corpusTarget.DropDownStyle = ComboBoxStyle.DropDownList;
+            corpusTarget.Items.AddRange(new object[] {
+                "Русский — rus_corpus.txt",
+                "Rust — rust_corpus.txt",
+                "Agent — agent_corpus.txt",
+                "Математика — math_corpus.txt",
+                "English — eng_corpus.txt"
+            });
+            corpusTarget.SelectedIndex = 0;
+            corpusTarget.Location = new Point(16, 54);
+            corpusTarget.Size = new Size(310, 30);
+            corpusTarget.BackColor = CardAlt;
+            corpusTarget.ForeColor = TextMain;
+            actions.Controls.Add(corpusTarget);
+            var import = MakeButton("Импортировать файл…", Accent, delegate { ImportCorpus(); });
+            import.Location = new Point(344, 49);
+            import.Size = new Size(200, 40);
+            actions.Controls.Add(import);
+            var refresh = MakeButton("Обновить список", CardAlt, delegate { RefreshCorpusList(); });
+            refresh.Location = new Point(558, 49);
+            refresh.Size = new Size(170, 40);
+            actions.Controls.Add(refresh);
+            stack.Controls.Add(actions);
+
+            var listCard = MakeCard();
+            listCard.Height = 350;
+            listCard.Controls.Add(MakeLabel("Состояние корпусов", 12F, FontStyle.Bold, TextMain));
+            corpusStatus = new ListBox();
+            corpusStatus.Location = new Point(16, 48);
+            corpusStatus.Size = new Size(820, 270);
+            corpusStatus.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right | AnchorStyles.Bottom;
+            corpusStatus.BackColor = CardAlt;
+            corpusStatus.ForeColor = TextMain;
+            corpusStatus.BorderStyle = BorderStyle.FixedSingle;
+            corpusStatus.Font = new Font("Consolas", 9F);
+            listCard.Controls.Add(corpusStatus);
+            stack.Controls.Add(listCard);
+            page.Resize += delegate { ResizeStackCards(stack); };
+            ResizeStackCards(stack);
+            RefreshCorpusList();
+            return page;
+        }
+
+        private void RefreshCorpusList()
+        {
+            if (corpusStatus == null || corpusStatus.IsDisposed) return;
+            corpusStatus.Items.Clear();
+            string[] names = { "rus_corpus.txt", "rust_corpus.txt", "agent_corpus.txt", "math_corpus.txt", "eng_corpus.txt" };
+            string[] labels = { "Русский", "Rust", "Agent", "Математика", "English" };
+            for (int i = 0; i < names.Length; i++)
+            {
+                string path = Path.Combine(baseDir, names[i]);
+                if (!File.Exists(path))
+                    corpusStatus.Items.Add(labels[i] + " | НЕ НАЙДЕН | " + names[i]);
+                else
+                {
+                    FileInfo info = new FileInfo(path);
+                    corpusStatus.Items.Add(labels[i] + " | " + FormatBytes(info.Length) + " | " +
+                        info.LastWriteTime.ToString("yyyy-MM-dd HH:mm") + " | " + names[i]);
+                }
+            }
+            string memory = Path.Combine(baseDir, "memory.txt");
+            corpusStatus.Items.Add(File.Exists(memory)
+                ? "Память | " + FormatBytes(new FileInfo(memory).Length) + " | memory.txt"
+                : "Память | не создана | memory.txt");
+            string sft = Path.Combine(baseDir, "sft.jsonl");
+            corpusStatus.Items.Add(File.Exists(sft)
+                ? "SFT | " + FormatBytes(new FileInfo(sft).Length) + " | sft.jsonl"
+                : "SFT | не создан | sft.jsonl");
+        }
+
+        private void ImportCorpus()
+        {
+            if (trainingActive)
+            {
+                MessageBox.Show("Нельзя менять корпус во время обучения. Сначала останови обучение с сохранением.",
+                    "Импорт корпуса", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+            if (corpusTarget == null || corpusTarget.SelectedIndex < 0) return;
+            string[] names = { "rus_corpus.txt", "rust_corpus.txt", "agent_corpus.txt", "math_corpus.txt", "eng_corpus.txt" };
+            string targetName = names[corpusTarget.SelectedIndex];
+            using (var dialog = new OpenFileDialog())
+            {
+                dialog.Title = "Выбери UTF-8 текстовый корпус для " + targetName;
+                dialog.Filter = "Текстовые файлы (*.txt;*.text;*.md)|*.txt;*.text;*.md|Все файлы (*.*)|*.*";
+                dialog.CheckFileExists = true;
+                dialog.Multiselect = false;
+                if (dialog.ShowDialog(this) != DialogResult.OK) return;
+                string temporary = Path.Combine(baseDir, targetName + ".importing");
+                try
+                {
+                    var sourceInfo = new FileInfo(dialog.FileName);
+                    if (sourceInfo.Length <= 0) throw new InvalidDataException("Выбран пустой файл.");
+                    using (var reader = new StreamReader(dialog.FileName, new UTF8Encoding(false, true), true))
+                    {
+                        char[] sample = new char[4096];
+                        int read = reader.Read(sample, 0, sample.Length);
+                        if (read == 0) throw new InvalidDataException("Файл не содержит текста.");
+                        for (int i = 0; i < read; i++)
+                            if (sample[i] == '\0') throw new InvalidDataException("Файл похож на бинарный, а не текстовый корпус.");
+                    }
+                    string destination = Path.Combine(baseDir, targetName);
+                    if (File.Exists(destination))
+                    {
+                        if (MessageBox.Show("Заменить " + targetName + "? Старый файл будет сохранён рядом как резервная копия.",
+                            "Подтверждение замены", MessageBoxButtons.YesNo, MessageBoxIcon.Warning) != DialogResult.Yes) return;
+                        string backup = destination + ".backup_" + DateTime.Now.ToString("yyyyMMdd_HHmmss", CultureInfo.InvariantCulture);
+                        File.Copy(destination, backup, false);
+                        AppendConsole("Резервная копия корпуса: " + Path.GetFileName(backup), TextMuted);
+                    }
+                    File.Copy(dialog.FileName, temporary, true);
+                    if (File.Exists(destination)) File.Delete(destination);
+                    File.Move(temporary, destination);
+                    AppendConsole("Импортирован корпус " + targetName + " (" + FormatBytes(new FileInfo(destination).Length) + ").", Green);
+                    RefreshCorpusList();
+                    RefreshFiles();
+                }
+                catch (Exception ex)
+                {
+                    try { if (File.Exists(temporary)) File.Delete(temporary); } catch { }
+                    MessageBox.Show("Не удалось импортировать корпус: " + ex.Message,
+                        "Импорт корпуса", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                }
+            }
+        }
+
+        private string WorkspaceRoot
+        {
+            get { return Path.Combine(baseDir, "workspace"); }
+        }
+
+        private Panel BuildWorkspacePage()
+        {
+            var page = new Panel();
+            page.Dock = DockStyle.Fill;
+            page.BackColor = Bg;
+            var toolbar = new FlowLayoutPanel();
+            toolbar.Dock = DockStyle.Top;
+            toolbar.Height = 54;
+            toolbar.WrapContents = false;
+            toolbar.AutoScroll = true;
+            toolbar.BackColor = Bg;
+            toolbar.Controls.Add(MakeButton("Обновить", Accent, delegate { RefreshWorkspaceFiles(); }));
+            toolbar.Controls.Add(MakeButton("Новый файл", CardAlt, delegate { CreateWorkspaceFile(); }));
+            toolbar.Controls.Add(MakeButton("Сохранить", CardAlt, delegate { SaveWorkspaceFile(); }));
+            toolbar.Controls.Add(MakeButton("Открыть папку", CardAlt, delegate { OpenWorkspaceFolder(); }));
+            toolbar.Controls.Add(MakeButton("Передать в чат", Green, delegate { SendWorkspaceToChat(); }));
+            page.Controls.Add(toolbar);
+
+            var layout = new TableLayoutPanel();
+            layout.Dock = DockStyle.Fill;
+            layout.ColumnCount = 2;
+            layout.RowCount = 1;
+            layout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 250));
+            layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            layout.Padding = new Padding(0, 8, 0, 0);
+            page.Controls.Add(layout);
+            var left = MakeCard();
+            left.Dock = DockStyle.Fill;
+            left.Margin = new Padding(0, 0, 8, 0);
+            left.Controls.Add(MakeLabel("Файлы workspace", 11F, FontStyle.Bold, TextMain));
+            workspaceFiles = new ListBox();
+            workspaceFiles.Location = new Point(12, 42);
+            workspaceFiles.Size = new Size(210, 500);
+            workspaceFiles.Anchor = AnchorStyles.Top | AnchorStyles.Bottom | AnchorStyles.Left | AnchorStyles.Right;
+            workspaceFiles.BackColor = CardAlt;
+            workspaceFiles.ForeColor = TextMain;
+            workspaceFiles.BorderStyle = BorderStyle.FixedSingle;
+            workspaceFiles.SelectedIndexChanged += delegate { LoadWorkspaceFile(); };
+            left.Controls.Add(workspaceFiles);
+            layout.Controls.Add(left, 0, 0);
+
+            var right = MakeCard();
+            right.Dock = DockStyle.Fill;
+            right.Margin = new Padding(0);
+            workspaceInfo = MakeLabel("Выбери текстовый файл в workspace.", 9F, FontStyle.Regular, TextMuted);
+            workspaceInfo.Dock = DockStyle.Top;
+            workspaceInfo.Height = 28;
+            right.Controls.Add(workspaceInfo);
+            workspacePreview = new TextBox();
+            workspacePreview.Multiline = true;
+            workspacePreview.AcceptsReturn = true;
+            workspacePreview.AcceptsTab = true;
+            workspacePreview.ScrollBars = ScrollBars.Both;
+            workspacePreview.WordWrap = false;
+            workspacePreview.Dock = DockStyle.Fill;
+            workspacePreview.Font = new Font("Consolas", 9F);
+            workspacePreview.BackColor = CardAlt;
+            workspacePreview.ForeColor = TextMain;
+            workspacePreview.BorderStyle = BorderStyle.FixedSingle;
+            right.Controls.Add(workspacePreview);
+            layout.Controls.Add(right, 1, 0);
+            toolbar.BringToFront();
+            RefreshWorkspaceFiles();
+            return page;
+        }
+
+        private void RefreshWorkspaceFiles()
+        {
+            if (workspaceFiles == null || workspaceFiles.IsDisposed) return;
+            try
+            {
+                Directory.CreateDirectory(WorkspaceRoot);
+                workspaceFiles.Items.Clear();
+                foreach (string file in Directory.GetFiles(WorkspaceRoot, "*", SearchOption.TopDirectoryOnly))
+                {
+                    FileInfo info = new FileInfo(file);
+                    if ((info.Attributes & FileAttributes.ReparsePoint) != 0) continue;
+                    workspaceFiles.Items.Add(info.Name);
+                }
+                if (workspaceFiles.Items.Count == 0)
+                    workspaceInfo.Text = "Папка workspace пуста. Создай текстовый файл.";
+            }
+            catch (Exception ex)
+            {
+                workspaceInfo.Text = "Ошибка workspace: " + ex.Message;
+            }
+        }
+
+        private string SelectedWorkspacePath()
+        {
+            if (workspaceFiles == null || workspaceFiles.SelectedItem == null) return null;
+            string name = Convert.ToString(workspaceFiles.SelectedItem, CultureInfo.InvariantCulture);
+            if (String.IsNullOrWhiteSpace(name) || name != Path.GetFileName(name)) return null;
+            string path = Path.GetFullPath(Path.Combine(WorkspaceRoot, name));
+            string root = Path.GetFullPath(WorkspaceRoot) + Path.DirectorySeparatorChar;
+            if (!path.StartsWith(root, StringComparison.OrdinalIgnoreCase)) return null;
+            return path;
+        }
+
+        private void LoadWorkspaceFile()
+        {
+            string path = SelectedWorkspacePath();
+            if (path == null || workspacePreview == null) return;
+            try
+            {
+                FileInfo info = new FileInfo(path);
+                if (info.Length > 262144)
+                {
+                    workspacePreview.Text = "";
+                    workspaceInfo.Text = "Файл больше 256 КБ. Просмотр и передача в чат отключены для защиты памяти.";
+                    return;
+                }
+                workspacePreview.Text = File.ReadAllText(path, new UTF8Encoding(false, true));
+                workspaceInfo.Text = Path.GetFileName(path) + " | " + FormatBytes(info.Length) + " | только файлы внутри workspace";
+            }
+            catch (Exception ex)
+            {
+                workspacePreview.Text = "";
+                workspaceInfo.Text = "Не удалось открыть файл как UTF-8 текст: " + ex.Message;
+            }
+        }
+
+        private void CreateWorkspaceFile()
+        {
+            Directory.CreateDirectory(WorkspaceRoot);
+            using (var dialog = new SaveFileDialog())
+            {
+                dialog.Title = "Создать файл внутри workspace";
+                dialog.InitialDirectory = WorkspaceRoot;
+                dialog.FileName = "notes.txt";
+                dialog.Filter = "Текстовые файлы (*.txt)|*.txt";
+                dialog.OverwritePrompt = false;
+                if (dialog.ShowDialog(this) != DialogResult.OK) return;
+                try
+                {
+                    string selected = Path.GetFullPath(dialog.FileName);
+                    string root = Path.GetFullPath(WorkspaceRoot) + Path.DirectorySeparatorChar;
+                    if (!selected.StartsWith(root, StringComparison.OrdinalIgnoreCase))
+                        throw new InvalidOperationException("Файл можно создавать только внутри workspace.");
+                    if (File.Exists(selected))
+                        throw new IOException("Файл уже существует. Выбери другое имя.");
+                    File.WriteAllText(selected, "", new UTF8Encoding(false));
+                    RefreshWorkspaceFiles();
+                    string name = Path.GetFileName(selected);
+                    workspaceFiles.SelectedItem = name;
+                    workspacePreview.Focus();
+                }
+                catch (Exception ex)
+                {
+                    MessageBox.Show("Не удалось создать файл: " + ex.Message, "Workspace", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                }
+            }
+        }
+
+        private void SaveWorkspaceFile()
+        {
+            string path = SelectedWorkspacePath();
+            if (path == null || workspacePreview == null)
+            {
+                MessageBox.Show("Сначала выбери файл в workspace.", "Workspace", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+            try
+            {
+                File.WriteAllText(path, workspacePreview.Text, new UTF8Encoding(false));
+                workspaceInfo.Text = Path.GetFileName(path) + " | сохранено | UTF-8";
+                AppendConsole("Сохранён файл workspace: " + Path.GetFileName(path), Green);
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show("Не удалось сохранить файл: " + ex.Message, "Workspace", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+        }
+
+        private void OpenWorkspaceFolder()
+        {
+            try
+            {
+                Directory.CreateDirectory(WorkspaceRoot);
+                Process.Start("explorer.exe", "\"" + WorkspaceRoot + "\"");
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show("Не удалось открыть workspace: " + ex.Message, "Workspace", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+        }
+
+        private void SendWorkspaceToChat()
+        {
+            string path = SelectedWorkspacePath();
+            if (path == null || workspacePreview == null) return;
+            if (workspacePreview.Text.Length > 12000)
+            {
+                MessageBox.Show("Для передачи в чат сократи текст до 12 000 символов.",
+                    "Workspace", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+            chatInput.Text = "Проанализируй файл " + Path.GetFileName(path) + ":\r\n" + workspacePreview.Text;
+            ShowPage("Чат");
+            chatInput.Focus();
+        }
+
+        private Panel BuildSettingsPage()
+        {
+            var page = new Panel();
+            page.Dock = DockStyle.Fill;
+            page.BackColor = Bg;
+            var stack = NewStack();
+            page.Controls.Add(stack);
+
+            var profile = MakeCard();
+            profile.Height = 124;
+            profile.Controls.Add(MakeLabel("Активный профиль модели", 12F, FontStyle.Bold, TextMain));
+            string profileName = model100m ? "FULL 100M | 99,6 млн параметров" : (fullMode ? "FULL 50M" : "POCKET");
+            var profileText = MakeLabel(profileName + " | context 2048 | MorphBPE v6",
+                10F, FontStyle.Bold, Green);
+            profileText.Location = new Point(16, 48);
+            profileText.AutoSize = true;
+            profile.Controls.Add(profileText);
+            var profileNote = MakeLabel("Профиль фиксируется при сборке приложения. Для смены размера модели нужна отдельная сборка; текущий checkpoint не переключается автоматически.",
+                9F, FontStyle.Regular, TextMuted);
+            profileNote.Location = new Point(16, 78);
+            profileNote.AutoSize = true;
+            profileNote.MaximumSize = new Size(850, 0);
+            profile.Controls.Add(profileNote);
+            stack.Controls.Add(profile);
+
+            var api = MakeCard();
+            api.Height = 154;
+            api.Controls.Add(MakeLabel("Локальный OpenAI-compatible API", 12F, FontStyle.Bold, TextMain));
+            var apiNote = MakeLabel("Адрес: http://127.0.0.1:8000/v1/chat/completions | доступ только с этого компьютера.",
+                9F, FontStyle.Regular, TextMuted);
+            apiNote.Location = new Point(16, 43);
+            apiNote.AutoSize = true;
+            api.Controls.Add(apiNote);
+            var startApi = MakeButton("Запустить API :8000", Accent, delegate
+            {
+                if (SendEngineCommand("api 8000"))
+                    AppendConsole("Запрошен запуск локального API на 127.0.0.1:8000.", Green);
+            });
+            startApi.Location = new Point(16, 78);
+            startApi.Size = new Size(205, 40);
+            api.Controls.Add(startApi);
+            var stopApi = MakeButton("Остановить API", Red, delegate { StopLocalApi(); });
+            stopApi.Location = new Point(236, 78);
+            stopApi.Size = new Size(170, 40);
+            api.Controls.Add(stopApi);
+            stack.Controls.Add(api);
+
+            var folders = MakeCard();
+            folders.Height = 108;
+            folders.Controls.Add(MakeLabel("Папки приложения", 12F, FontStyle.Bold, TextMain));
+            folders.Controls.Add(MakeButton("Открыть папку приложения", CardAlt, delegate { OpenProjectFolder(); }).WithLocation(16, 48));
+            folders.Controls.Add(MakeButton("Открыть workspace", CardAlt, delegate { OpenWorkspaceFolder(); }).WithLocation(236, 48));
+            folders.Controls.Add(MakeButton("Проверить GPU", CardAlt, delegate { RefreshGpuAsync(); }).WithLocation(426, 48));
+            stack.Controls.Add(folders);
+
+            var safety = MakeCard();
+            safety.Height = 92;
+            safety.Controls.Add(MakeLabel("Безопасность", 12F, FontStyle.Bold, TextMain));
+            var safetyText = MakeLabel("Workspace ограничен отдельной папкой. Приложение не выполняет произвольные PowerShell-команды и не меняет BIOS или настройки разгона GPU.",
+                9F, FontStyle.Regular, TextMuted);
+            safetyText.Location = new Point(16, 42);
+            safetyText.AutoSize = true;
+            safetyText.MaximumSize = new Size(850, 0);
+            safety.Controls.Add(safetyText);
+            stack.Controls.Add(safety);
+
+            page.Resize += delegate { ResizeStackCards(stack); };
+            ResizeStackCards(stack);
+            return page;
+        }
+
+        private void StopLocalApi()
+        {
+            var thread = new Thread(delegate()
+            {
+                string message;
+                try
+                {
+                    var request = (HttpWebRequest)WebRequest.Create("http://127.0.0.1:8000/admin/shutdown");
+                    request.Method = "POST";
+                    request.Timeout = 3000;
+                    using (var response = request.GetResponse())
+                        message = "Запрос остановки API отправлен. HTTP " + ((HttpWebResponse)response).StatusCode.ToString();
+                }
+                catch (Exception ex) { message = "API не ответил или уже остановлен: " + ex.Message; }
+                AppendConsole(message, TextMuted);
+            });
+            thread.IsBackground = true;
+            thread.Start();
+        }
+
         private void AddFileRow(Control parent, string title, string file, int top)
         {
             var label = MakeLabel(title + ": проверка...", 9F, FontStyle.Regular, TextMuted);
@@ -996,25 +1464,36 @@ namespace GPTDesktop
             chatPage.Visible = title == "Чат";
             trainingPage.Visible = title == "Обучение";
             diagnosticsPage.Visible = title == "Диагностика";
-            filesPage.Visible = title == "Файлы модели";
-            chatPage.BringToFront();
+            filesPage.Visible = title == "Модели";
+            corporaPage.Visible = title == "Данные";
+            workspacePage.Visible = title == "Рабочая область";
+            settingsPage.Visible = title == "Настройки";
+            if (title == "Чат") chatPage.BringToFront();
             if (title == "Обучение") trainingPage.BringToFront();
             if (title == "Диагностика") diagnosticsPage.BringToFront();
-            if (title == "Файлы модели") filesPage.BringToFront();
+            if (title == "Модели") filesPage.BringToFront();
+            if (title == "Данные") corporaPage.BringToFront();
+            if (title == "Рабочая область") workspacePage.BringToFront();
+            if (title == "Настройки") settingsPage.BringToFront();
             pageTitle.Text = title;
             pageSubtitle.Text =
-                title == "Чат" ? "Общайся с локальной моделью Vertyshka_AI." :
+                title == "Чат" ? "Диалог с локальной моделью Vertyshka_AI." :
                 title == "Обучение" ? "Raw pretraining, продолжение и диалоговое SFT." :
-                title == "Диагностика" ? "Проверка GPU, тесты Rust-движка и технический журнал." :
-                "Состояние checkpoint, словарей и учебных корпусов.";
+                title == "Данные" ? "Импортируй и контролируй все пять учебных корпусов." :
+                title == "Рабочая область" ? "Локальные файлы проекта; содержимое можно передать модели в чат." :
+                title == "Модели" ? "Checkpoint, резервные копии, словари и экспорт GGUF." :
+                title == "Настройки" ? "Профиль модели, локальный API и каталоги приложения." :
+                "Состояние GPU/CUDA, тесты Rust-движка и технический журнал.";
             foreach (Button button in navigation)
             {
                 bool selected = button.Text.StartsWith(title, StringComparison.Ordinal);
                 button.BackColor = selected ? Color.FromArgb(36, 57, 82) : CardBg;
                 button.FlatAppearance.BorderColor = selected ? Accent : Border;
             }
-            if (title == "Файлы модели") RefreshFiles();
-            if (title == "Диагностика") RefreshGpuAsync();
+            if (title == "Модели") RefreshFiles();
+            if (title == "Диагностика" || title == "Настройки") RefreshGpuAsync();
+            if (title == "Данные") RefreshCorpusList();
+            if (title == "Рабочая область") RefreshWorkspaceFiles();
         }
 
         private FlowLayoutPanel NewStack()
@@ -1802,7 +2281,8 @@ namespace GPTDesktop
             }
             string[] paths = {
                 CheckpointName,
-                "rus_corpus.txt", "rust_corpus.txt", "tokens_v6.txt",
+                "rus_corpus.txt", "rust_corpus.txt", "agent_corpus.txt",
+                "math_corpus.txt", "eng_corpus.txt", "tokens_v6.txt",
                 "vocab_v6.txt", "sft.jsonl", "memory.txt"
             };
             for (int i = 0; i < fileRows.Count && i < paths.Length; i++)
