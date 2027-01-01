@@ -3197,6 +3197,8 @@ impl Model {
         self.v.fill(0.0);
         self.t = 0;
         self.loss = source_loss;
+        gpu::invalidate_weights();
+        gpu::reset_optimizer_state();
         Ok((source_step, source_loss))
     }
 
@@ -3433,6 +3435,9 @@ impl Model {
                 norm
             };
             self.t = next_t;
+            if step == 1 {
+                eprintln!("GPU_ADAM: параметры обновлены в VRAM; моменты m/v остаются в VRAM до checkpoint; на шаг передаются градиенты.");
+            }
             let optimizer_seconds = optimizer_started.elapsed().as_secs_f32();
             self.loss = loss;
             let step_seconds = clock.elapsed().as_secs_f32().max(1e-6);
