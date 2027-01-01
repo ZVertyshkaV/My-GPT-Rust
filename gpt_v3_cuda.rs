@@ -4152,6 +4152,12 @@ impl Model {
         } else { None };
         let mut best_val = saved_best;
         let mut stale_checks = 0usize;
+        let disable_early_stopping = std::env::var("VERTYSHKA_DISABLE_EARLY_STOP")
+            .map(|value| value.trim() == "1")
+            .unwrap_or(false);
+        if disable_early_stopping {
+            eprintln!("early stopping: отключён переменной VERTYSHKA_DISABLE_EARLY_STOP=1; validation продолжает считаться, выбранное число шагов сохраняется.");
+        }
         if let Some(current) = initial_val {
             if best_val.map_or(true, |best| current < best - EARLY_STOP_MIN_DELTA) {
                 match self.save_best_checkpoint(&best_path, &best_metric_path, current) {
@@ -4370,7 +4376,7 @@ impl Model {
                     }
                 }
                 self.save_report();
-                if val_loss.is_some() && stale_checks >= EARLY_STOP_PATIENCE {
+                if !disable_early_stopping && val_loss.is_some() && stale_checks >= EARLY_STOP_PATIENCE {
                     eprintln!("early stopping: восстанавливаю лучший checkpoint {}", best_path);
                     if !std::path::Path::new(&best_path).is_file() || !self.load(&best_path) {
                         eprintln!("не удалось восстановить best-checkpoint; оставляю последний checkpoint");
