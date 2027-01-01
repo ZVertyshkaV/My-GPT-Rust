@@ -815,6 +815,26 @@ extern "C" VERTYSHKA_EXPORT int vk_cuda_kernels_version() { return 1; }
 
 
 
+extern "C" VERTYSHKA_EXPORT int vk_cross_entropy_device(
+    const float* device_logits, const int32_t* device_targets,
+    const float* device_mask, float* device_dlogits, float* device_row_loss,
+    double* device_total_loss, int rows, int vocab, float active, float weight,
+    void* stream_ptr) {
+    if (!device_logits || !device_targets || !device_mask || !device_dlogits ||
+        !device_row_loss || !device_total_loss || rows <= 0 || vocab <= 0 ||
+        active < 0.0f || !stream_ptr)
+        return (int)cudaErrorInvalidValue;
+    cudaStream_t caller_stream = reinterpret_cast<cudaStream_t>(stream_ptr);
+    cross_entropy_kernel<<<rows,THREADS,0,caller_stream>>>(
+        device_logits, device_targets, device_mask, device_dlogits,
+        device_row_loss, rows, vocab, active, weight);
+    cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) return (int)e;
+    cross_entropy_reduce_loss_kernel<<<1,1,0,caller_stream>>>(
+        device_row_loss, device_total_loss, rows, active);
+    return (int)cudaGetLastError();
+}
+
 extern "C" VERTYSHKA_EXPORT int vk_optimizer_ops_self_test() {
     cudaStream_t test_stream = nullptr;
     int result = (int)cudaStreamCreateWithFlags(&test_stream, cudaStreamNonBlocking);
@@ -825,7 +845,7 @@ extern "C" VERTYSHKA_EXPORT int vk_optimizer_ops_self_test() {
     int *d_finite = nullptr;
     uint64_t *d_ranges = nullptr;
     int32_t *d_ids = nullptr;
-    float *d_dx = nullptr, *d_embedding_grad = nullptr;
+    float *d_dx = nullptr, *d_embedding_grad = nullptr, *d_ce_logits = nullptr, *d_ce_mask = nullptr;
     auto cleanup = [&]() {
         if (d_params) cudaFree(d_params);
         if (d_grad) cudaFree(d_grad);
@@ -838,6 +858,8 @@ extern "C" VERTYSHKA_EXPORT int vk_optimizer_ops_self_test() {
         if (d_ids) cudaFree(d_ids);
         if (d_dx) cudaFree(d_dx);
         if (d_embedding_grad) cudaFree(d_embedding_grad);
+        if (d_ce_logits) cudaFree(d_ce_logits);
+        if (d_ce_mask) cudaFree(d_ce_mask);
         cudaStreamDestroy(test_stream);
     };
     auto alloc = [&](void** ptr, size_t bytes) -> int {
@@ -918,6 +940,54 @@ extern "C" VERTYSHKA_EXPORT int vk_optimizer_ops_self_test() {
             return fail((int)cudaErrorUnknown);
     }
 
+
+    // Verify device-side masked cross entropy, weighted gradient and scalar loss.
+    const float h_ce_logits[8] = {0.2f,0.4f,-0.1f,0.3f, 0.1f,0.5f,-0.2f,0.8f};
+    const int32_t h_ce_targets[2] = {1,3};
+    const float h_ce_mask[2] = {0.5f,1.0f};
+    float out_ce_grad[8] = {};
+    double out_ce_loss = 0.0;
+    if ((result=alloc((void**)&d_ce_logits,sizeof(h_ce_logits))) ||
+        (result=alloc((void**)&d_ce_mask,sizeof(h_ce_mask)))) return fail(result);
+    if ((result=(int)cudaMemcpyAsync(d_ce_logits,h_ce_logits,sizeof(h_ce_logits),cudaMemcpyHostToDevice,test_stream)) ||
+        (result=(int)cudaMemcpyAsync(d_ids,h_ce_targets,sizeof(h_ce_targets),cudaMemcpyHostToDevice,test_stream)) ||
+        (result=(int)cudaMemcpyAsync(d_ce_mask,h_ce_mask,sizeof(h_ce_mask),cudaMemcpyHostToDevice,test_stream)) ||
+        (result=(int)cudaMemsetAsync(d_embedding_grad,0,sizeof(out_ce_grad),test_stream)) ||
+        (result=(int)cudaMemsetAsync(d_dx,0,2*sizeof(float),test_stream))) return fail(result);
+    result = vk_cross_entropy_device(d_ce_logits,d_ids,d_ce_mask,d_embedding_grad,d_dx,
+        d_stats,2,4,1.5f,0.7f,test_stream);
+    if (result != 0) return fail(result);
+    if ((result=(int)cudaMemcpyAsync(out_ce_grad,d_embedding_grad,sizeof(out_ce_grad),cudaMemcpyDeviceToHost,test_stream)) ||
+        (result=(int)cudaMemcpyAsync(&out_ce_loss,d_stats,sizeof(double),cudaMemcpyDeviceToHost,test_stream)) ||
+        (result=(int)cudaStreamSynchronize(test_stream))) return fail(result);
+
+    const float ce_weight = 0.7f;
+    const float active = 1.5f;
+    const int ce_targets[2] = {1,3};
+    const float ce_masks[2] = {0.5f,1.0f};
+    double expected_ce_loss = 0.0;
+    float expected_ce_grad[8] = {};
+    for (int row=0; row<2; ++row) {
+        const float* logits = h_ce_logits + row*4;
+        float maximum = logits[0];
+        for (int j=1;j<4;++j) maximum = fmaxf(maximum,logits[j]);
+        float sum = 0.0f;
+        for (int j=0;j<4;++j) sum += expf(logits[j]-maximum);
+        float row_loss = maximum + logf(sum) - logits[ce_targets[row]];
+        expected_ce_loss += (double)ce_masks[row] * row_loss;
+        for (int j=0;j<4;++j) {
+            float probability = expf(logits[j]-maximum)/sum;
+            expected_ce_grad[row*4+j] = ce_weight*ce_masks[row]/active *
+                (probability - (j==ce_targets[row] ? 1.0f : 0.0f));
+        }
+    }
+    expected_ce_loss /= active;
+    if (fabs(out_ce_loss-expected_ce_loss)>2e-6) return fail((int)cudaErrorUnknown);
+    for (int i=0;i<8;++i) {
+        if (fabsf(out_ce_grad[i]-expected_ce_grad[i])>2e-6f)
+            return fail((int)cudaErrorUnknown);
+    }
+
     cleanup();
     return 0;
 }
@@ -925,23 +995,5 @@ extern "C" VERTYSHKA_EXPORT int vk_optimizer_ops_self_test() {
 
 
 
-extern "C" VERTYSHKA_EXPORT int vk_cross_entropy_device(
-    const float* device_logits, const int32_t* device_targets,
-    const float* device_mask, float* device_dlogits, float* device_row_loss,
-    double* device_total_loss, int rows, int vocab, float active, float weight,
-    void* stream_ptr) {
-    if (!device_logits || !device_targets || !device_mask || !device_dlogits ||
-        !device_row_loss || !device_total_loss || rows <= 0 || vocab <= 0 ||
-        active < 0.0f || !stream_ptr)
-        return (int)cudaErrorInvalidValue;
-    cudaStream_t caller_stream = reinterpret_cast<cudaStream_t>(stream_ptr);
-    cross_entropy_kernel<<<rows,THREADS,0,caller_stream>>>(
-        device_logits, device_targets, device_mask, device_dlogits,
-        device_row_loss, rows, vocab, active, weight);
-    cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) return (int)e;
-    cross_entropy_reduce_loss_kernel<<<1,1,0,caller_stream>>>(
-        device_row_loss, device_total_loss, rows, active);
-    return (int)cudaGetLastError();
-}
+
 
