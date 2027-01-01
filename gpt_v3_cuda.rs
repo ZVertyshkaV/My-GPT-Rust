@@ -4067,6 +4067,13 @@ impl Model {
             let global_window_base = self.t.saturating_mul((BATCH * ACCUM_STEPS) as u64);
             let mut sampled_windows = vec![0usize; data.len()];
             let mut sampled_tokens = vec![0usize; data.len()];
+            let gpu_gradient_accumulation = match gpu::begin_gradient_accumulation() {
+                Ok(enabled) => enabled,
+                Err(error) => {
+                    eprintln!("\nНе удалось начать GPU gradient accumulation: {}. Обучение остановлено до изменения весов.", error);
+                    return false;
+                }
+            };
             gpu::clear_host_grad(&mut total);
             let mut loss = 0.0;
             let mut backprop_seconds = 0.0f32;
@@ -4082,16 +4089,9 @@ impl Model {
             let uploads_before = gpu::weight_upload_count();
             let linear_fallback_before = gpu::linear_cpu_fallback_count();
             let linear_backward_fallback_before = gpu::linear_backward_cpu_fallback_count();
-            // Matrix weight gradients are accumulated in VRAM; norm/attention/residual
-            // gradients remain on host and are merged into the device buffer before Adam.
+            // Matrix weight gradients are accumulated in VRAM; only RMSNorm host gradients
+            // are merged into the device buffer before Adam.
             for w in workers.iter_mut() { w.stage_timings.reset(); }
-            let gpu_gradient_accumulation = match gpu::begin_gradient_accumulation() {
-                Ok(enabled) => enabled,
-                Err(error) => {
-                    eprintln!("\nНе удалось начать GPU gradient accumulation: {}. Обучение остановлено до изменения весов.", error);
-                    return false;
-                }
-            };
             for _micro in 0..ACCUM_STEPS {
                 for w in workers.iter_mut() {
                     let window_ordinal = sampled_windows.iter().sum::<usize>() as u64;
