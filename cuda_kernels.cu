@@ -501,6 +501,10 @@ __global__ void adam_update_kernel(float* params, const float* grad,
         params[idx] *= decay_factor;
 }
 
+
+
+} // namespace
+
 extern "C" VERTYSHKA_EXPORT int vk_adam_update_device(
     float* device_params, const float* device_grad,
     float* device_m, float* device_v, double* norm_partials,
@@ -526,8 +530,6 @@ extern "C" VERTYSHKA_EXPORT int vk_adam_update_device(
         device_decay_ranges, n, range_count, lr, beta1, beta2, bc1, bc2, eps, decay_factor);
     return (int)cudaGetLastError();
 }
-
-} // namespace
 
 extern "C" VERTYSHKA_EXPORT int vk_rmsnorm(const float* x,const float* gamma,float* hat,
     float* rstd,float* y,int rows,int dim,float eps) {
