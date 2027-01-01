@@ -8,8 +8,10 @@
 - Крупные линейные backward-блоки используют пары cuBLAS GEMM. Они передают `dY` и `X` на устройство и скачивают `dW` и `dX`.
 - FFN и attention имеют CUDA-пути с пакетированием операций, но вокруг них остаются CPU-подготовка, разбиение/сборка QKV, residual и host-side градиенты.
 - Некоторые GPU-вызовы намеренно отказываются от маленьких GEMM, и `linear()` / `linear_back()` продолжают на CPU. Это не означает, что вся итерация перешла на CPU.
-- Global gradient norm, clipping, Adam, weight decay и gradient accumulation выполняются в host RAM.
-- Adam и decoupled weight decay теперь объединены в один проход параметров. Математический порядок для каждого параметра сохранён: Adam update, затем weight decay для тех же матричных диапазонов. В CI добавлен тест бит-в-бит эквивалентности p/m/v на контрольном примере.
+- До GPU Adam: global gradient norm, clipping, Adam, weight decay и gradient accumulation выполнялись в host RAM.
+- В CUDA backend добавлен GPU Adam: градиент загружается один раз за optimizer step, global norm вычисляется с FP64 reduction на устройстве, clipping и Adam+decay обновляют веса и моменты в VRAM. Параметры скачиваются обратно в RAM, потому что embedding, RMSNorm, residual и часть backward-графа пока используют host-массивы.
+- Моменты Adam остаются в VRAM между шагами и скачиваются только при создании checkpoint или best-checkpoint. При resume они инициализируются из checkpoint. Если свободной VRAM недостаточно, строгий CUDA-режим завершает шаг с понятной ошибкой вместо скрытого CPU fallback.
+- Gradient accumulation пока остаётся CPU: backward ещё выдаёт значительную часть градиентов в host RAM. Полная GPU-resident accumulation требует дальнейшего перевода backward kernels и градиентных буферов на общие device pointers.
 
 ## Почему CPU заметно загружен
 
@@ -115,8 +117,9 @@ Checkpoint текущего формата не содержит hash/parent ID.
 
 ## Что пока не заявляется как оптимизированное
 
-- Adam не перенесён на GPU: без замеров свободной VRAM, host-device traffic и numerical parity это может ухудшить производительность и память. На GTX 1650 дополнительное хранение двух FP32 moment arrays потребует примерно 0.8 GB VRAM сверх текущих CUDA-буферов.
-- Не сделана полная резидентность промежуточных тензоров и не удалены все stream synchronization. Это следующий этап после профиля на реальной GTX 1650/Colab.
+- GPU Adam перенесён в CUDA backend, но реальный прирост скорости пока не подтверждён на GTX 1650/T4. Для 100M FULL два FP32 moment arrays требуют около 0.8 GB VRAM; вместе с градиентным буфером и текущими CUDA-буферами важна проверка свободной памяти.
+- Параметры скачиваются в host RAM после каждого шага для CPU embedding/RMSNorm/residual; backward и accumulation также ещё частично используют host RAM. Это промежуточный этап, а не полная GPU-resident модель.
+- Не удалены все stream synchronizations и host-device transfers. Следующий этап — перенос embeddings, normalization/residual, QKV split/merge и backward accumulation на постоянные device pointers.
 - Fused multi-op kernels и mixed precision не включались в основную архитектуру без численного сравнения.
 - Эксперименты window 32/128/256, Loop on/off и tied embeddings не переносились в production. Их следует проверять только на отдельной уменьшенной модели, по одному фактору, с фиксированными seeds и validation.
 - CUDA self-test, старое расхождение RoPE, численная эквивалентность KV-cache и benchmark на GTX 1650 считаются проверенными только после фактического запуска на соответствующем железе.

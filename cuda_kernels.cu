@@ -419,6 +419,114 @@ __global__ void local_attention_dkv_kernel(const float* q, const float* dout,
     dk[idx]=sumk;
     dv[idx]=sumv;
 }
+
+__global__ void adam_norm_partial_kernel(const float* grad, double* partials,
+    size_t n, int* finite_flag) {
+    int tid = threadIdx.x;
+    __shared__ double sums[THREADS];
+    double sum = 0.0;
+    size_t idx = (size_t)blockIdx.x * blockDim.x + tid;
+    size_t stride = (size_t)gridDim.x * blockDim.x;
+    for (; idx < n; idx += stride) {
+        float value = grad[idx];
+        if (!isfinite(value)) {
+            atomicExch(finite_flag, 1);
+            continue;
+        }
+        double x = (double)value;
+        sum += x * x;
+    }
+    sums[tid] = sum;
+    __syncthreads();
+    for (int step = blockDim.x / 2; step > 0; step >>= 1) {
+        if (tid < step) sums[tid] += sums[tid + step];
+        __syncthreads();
+    }
+    if (tid == 0) partials[blockIdx.x] = sums[0];
+}
+
+__global__ void adam_norm_finalize_kernel(const double* partials, size_t count,
+    double* stats, int* finite_flag) {
+    int tid = threadIdx.x;
+    __shared__ double sums[THREADS];
+    double sum = 0.0;
+    for (size_t i = tid; i < count; i += blockDim.x) sum += partials[i];
+    sums[tid] = sum;
+    __syncthreads();
+    for (int step = blockDim.x / 2; step > 0; step >>= 1) {
+        if (tid < step) sums[tid] += sums[tid + step];
+        __syncthreads();
+    }
+    if (tid == 0) {
+        double norm = sqrt(sums[0]);
+        if (!isfinite(norm)) {
+            atomicExch(finite_flag, 1);
+            stats[0] = 0.0;
+            stats[1] = 1.0;
+        } else {
+            stats[0] = norm;
+            stats[1] = norm > 1.0 ? 1.0 / norm : 1.0;
+        }
+    }
+}
+
+__device__ __forceinline__ bool adam_decay_contains(size_t index,
+    const uint64_t* ranges, int range_count) {
+    int lo = 0, hi = range_count;
+    while (lo < hi) {
+        int mid = lo + ((hi - lo) >> 1);
+        size_t begin = (size_t)ranges[(size_t)mid * 2];
+        size_t end = (size_t)ranges[(size_t)mid * 2 + 1];
+        if (index < begin) hi = mid;
+        else if (index >= end) lo = mid + 1;
+        else return true;
+    }
+    return false;
+}
+
+__global__ void adam_update_kernel(float* params, const float* grad,
+    float* moment1, float* moment2, const double* stats, const int* finite_flag,
+    const uint64_t* decay_ranges, size_t n, int range_count,
+    float lr, float beta1, float beta2, float bc1, float bc2,
+    float eps, float decay_factor) {
+    size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= n || *finite_flag != 0) return;
+    float g = (float)((double)grad[idx] * stats[1]);
+    float m = beta1 * moment1[idx] + (1.0f - beta1) * g;
+    float v = beta2 * moment2[idx] + (1.0f - beta2) * g * g;
+    moment1[idx] = m;
+    moment2[idx] = v;
+    params[idx] -= lr * (m / bc1) / (sqrtf(v / bc2) + eps);
+    if (decay_factor != 1.0f && adam_decay_contains(idx, decay_ranges, range_count))
+        params[idx] *= decay_factor;
+}
+
+extern "C" VERTYSHKA_EXPORT int vk_adam_update_device(
+    float* device_params, const float* device_grad,
+    float* device_m, float* device_v, double* norm_partials,
+    double* norm_stats, int* finite_flag, const uint64_t* device_decay_ranges,
+    size_t n, size_t partial_count, int range_count,
+    float lr, float beta1, float beta2, float bc1, float bc2,
+    float eps, float decay_factor, void* stream_ptr) {
+    if (!device_params || !device_grad || !device_m || !device_v ||
+        !norm_partials || !norm_stats || !finite_flag || !device_decay_ranges ||
+        n == 0 || partial_count == 0 || range_count < 0 || !stream_ptr)
+        return (int)cudaErrorInvalidValue;
+    cudaStream_t caller_stream = reinterpret_cast<cudaStream_t>(stream_ptr);
+    adam_norm_partial_kernel<<<(unsigned)partial_count, THREADS, 0, caller_stream>>>(
+        device_grad, norm_partials, n, finite_flag);
+    cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) return (int)e;
+    adam_norm_finalize_kernel<<<1, THREADS, 0, caller_stream>>>(
+        norm_partials, partial_count, norm_stats, finite_flag);
+    e = cudaGetLastError();
+    if (e != cudaSuccess) return (int)e;
+    adam_update_kernel<<<(unsigned)((n + 255) / 256), 256, 0, caller_stream>>>(
+        device_params, device_grad, device_m, device_v, norm_stats, finite_flag,
+        device_decay_ranges, n, range_count, lr, beta1, beta2, bc1, bc2, eps, decay_factor);
+    return (int)cudaGetLastError();
+}
+
 } // namespace
 
 extern "C" VERTYSHKA_EXPORT int vk_rmsnorm(const float* x,const float* gamma,float* hat,

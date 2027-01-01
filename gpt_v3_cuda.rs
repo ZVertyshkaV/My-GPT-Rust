@@ -760,6 +760,11 @@ mod gpu {
     pub fn set_worker(_: usize) {}
     pub fn sync_weights(_: &[f32]) -> bool { false }
     pub fn invalidate_weights() {}
+    pub fn invalidate_optimizer_state() {}
+    pub fn sync_optimizer_state(_: &mut [f32], _: &mut [f32]) -> Result<(), String> { Ok(()) }
+    pub fn adam_with_decay(_: &mut [f32], _: &[f32], _: &mut [f32], _: &mut [f32],
+        _: u64, _: f32, _: f32) -> Result<Option<f64>, String> { Ok(None) }
+    pub fn optimizer_available() -> bool { false }
     pub fn gemm_count() -> u64 { 0 }
     pub fn gemm_seconds() -> f32 { 0.0 }
     pub fn kernel_seconds() -> f32 { 0.0 }
@@ -807,6 +812,8 @@ mod gpu {
     type CudaMalloc = unsafe extern "C" fn(*mut H, usize) -> i32;
     type CudaFree = unsafe extern "C" fn(H) -> i32;
     type CudaMemcpyAsync = unsafe extern "C" fn(H, *const c_void, usize, i32, H) -> i32;
+    type CudaMemsetAsync = unsafe extern "C" fn(H, i32, usize, H) -> i32;
+    type CudaMemGetInfo = unsafe extern "C" fn(*mut usize, *mut usize) -> i32;
     type CudaGetDeviceCount = unsafe extern "C" fn(*mut i32) -> i32;
     type CudaSetDevice = unsafe extern "C" fn(i32) -> i32;
     type CudaStreamCreate = unsafe extern "C" fn(*mut H, u32) -> i32;
@@ -893,6 +900,9 @@ mod gpu {
     type VkSwiGluBackward = unsafe extern "C" fn(*const f32, *const f32, *const f32, *mut f32, *mut f32, usize, f32) -> i32;
     type VkLocalAttentionForward = unsafe extern "C" fn(*const f32, *const f32, *const f32, *mut f32, *mut f32, i32, i32, i32, i32, i32, i32, f32) -> i32;
     type VkLocalAttentionBackward = unsafe extern "C" fn(*const f32, *const f32, *const f32, *const f32, *const f32, *mut f32, *mut f32, *mut f32, i32, i32, i32, i32, i32, i32, f32) -> i32;
+    type VkAdamUpdateDevice = unsafe extern "C" fn(
+        *mut f32, *const f32, *mut f32, *mut f32, *mut f64, *mut f64, *mut i32,
+        *const u64, usize, usize, i32, f32, f32, f32, f32, f32, f32, f32, H) -> i32;
 
     #[derive(Clone, Copy)]
     struct Kernels {
@@ -911,6 +921,7 @@ mod gpu {
         swiglu_backward: VkSwiGluBackward,
         local_attention_forward: VkLocalAttentionForward,
         local_attention_backward: VkLocalAttentionBackward,
+        adam_update_device: VkAdamUpdateDevice,
     }
     impl Kernels {
         unsafe fn load(module: H) -> Result<Self, String> {
@@ -930,6 +941,7 @@ mod gpu {
                 swiglu_backward: symbol(module, b"vk_swiglu_backward\0")?,
                 local_attention_forward: symbol(module, b"vk_local_attention_forward\0")?,
                 local_attention_backward: symbol(module, b"vk_local_attention_backward\0")?,
+                adam_update_device: symbol(module, b"vk_adam_update_device\0")?,
             })
         }
     }
@@ -940,7 +952,10 @@ mod gpu {
         _kernel_module: H,
         kernels: Option<Kernels>,
         cuda_free: CudaFree,
+        cuda_malloc: CudaMalloc,
         cuda_memcpy_async: CudaMemcpyAsync,
+        cuda_memset_async: CudaMemsetAsync,
+        cuda_mem_get_info: CudaMemGetInfo,
         cuda_set_device: CudaSetDevice,
         cuda_stream_synchronize: CudaStreamSynchronize,
         cuda_stream_destroy: CudaStreamDestroy,
@@ -960,6 +975,15 @@ mod gpu {
         host_weights_ptr: usize,
         host_weights_len: usize,
         weights_valid: bool,
+        adam_m: H,
+        adam_v: H,
+        adam_grad: H,
+        adam_partials: H,
+        adam_stats: H,
+        adam_finite: H,
+        adam_decay_ranges: H,
+        adam_partial_count: usize,
+        adam_state_valid: bool,
         out: Vec<f32>,
         out2: Vec<f32>,
         name: String,
@@ -1019,11 +1043,16 @@ mod gpu {
         Ok(std::mem::transmute_copy(&p))
     }
 
-    unsafe fn alloc(f: CudaMalloc, len: usize, label: &str) -> Result<H, String> {
+    unsafe fn alloc_bytes(f: CudaMalloc, bytes: usize, label: &str) -> Result<H, String> {
         let mut p = null_mut();
-        status(f(&mut p, len.checked_mul(4).ok_or("переполнение размера CUDA-буфера")?), "cudaMalloc")?;
+        status(f(&mut p, bytes), "cudaMalloc")?;
         if p.is_null() { return Err(format!("cudaMalloc вернул пустой буфер {}", label)); }
         Ok(p)
+    }
+
+    unsafe fn alloc(f: CudaMalloc, len: usize, label: &str) -> Result<H, String> {
+        let bytes = len.checked_mul(4).ok_or("переполнение размера CUDA-буфера")?;
+        alloc_bytes(f, bytes, label)
     }
 
     unsafe fn init() -> Result<Vec<Mutex<Gpu>>, String> {
@@ -1059,6 +1088,8 @@ mod gpu {
         let cuda_malloc = symbol::<CudaMalloc>(runtime_module, b"cudaMalloc\0")?;
         let cuda_free = symbol::<CudaFree>(runtime_module, b"cudaFree\0")?;
         let cuda_memcpy_async = symbol::<CudaMemcpyAsync>(runtime_module, b"cudaMemcpyAsync\0")?;
+        let cuda_memset_async = symbol::<CudaMemsetAsync>(runtime_module, b"cudaMemsetAsync\0")?;
+        let cuda_mem_get_info = symbol::<CudaMemGetInfo>(runtime_module, b"cudaMemGetInfo\0")?;
         let cuda_get_device_count = symbol::<CudaGetDeviceCount>(runtime_module, b"cudaGetDeviceCount\0")?;
         let cuda_set_device = symbol::<CudaSetDevice>(runtime_module, b"cudaSetDevice\0")?;
         let cuda_stream_create = symbol::<CudaStreamCreate>(runtime_module, b"cudaStreamCreateWithFlags\0")?;
@@ -1188,11 +1219,14 @@ mod gpu {
             workers.push(Mutex::new(Gpu {
                 _runtime_module: runtime_module, _cublas_module: cublas_module,
                 _kernel_module: kernel_module, kernels,
-                cuda_free, cuda_memcpy_async, cuda_set_device,
+                cuda_free, cuda_malloc, cuda_memcpy_async, cuda_memset_async, cuda_mem_get_info, cuda_set_device,
                 cuda_stream_synchronize, cuda_stream_destroy, cublas_destroy, cublas_sgemm,
                 cublas_gemm_ex, tensor_cores_enabled,
                 handle, stream, a, b, c, attn_probs, attn_scores, norm_rstd, weights,
                 host_weights_ptr: 0, host_weights_len: 0, weights_valid: false,
+                adam_m: null_mut(), adam_v: null_mut(), adam_grad: null_mut(),
+                adam_partials: null_mut(), adam_stats: null_mut(), adam_finite: null_mut(),
+                adam_decay_ranges: null_mut(), adam_partial_count: 0, adam_state_valid: false,
                 out: vec![0.0; MAX],
                 out2: vec![0.0; MAX],
                 name: format!("NVIDIA CUDA/cuBLAS {} ({} устройств; {}; native CUDA kernels {})",
@@ -1472,6 +1506,183 @@ mod gpu {
 
     pub fn name() -> Option<String> {
         get().and_then(|workers| workers.first().map(|g| g.lock().unwrap_or_else(|e| e.into_inner()).name.clone()))
+    }
+
+
+    fn ensure_adam_buffers(g: &mut Gpu) -> Result<(), String> {
+        if !g.adam_m.is_null() {
+            if !g.adam_v.is_null() && !g.adam_grad.is_null() && !g.adam_partials.is_null()
+                && !g.adam_stats.is_null() && !g.adam_finite.is_null() && !g.adam_decay_ranges.is_null() {
+                return Ok(());
+            }
+            return Err("CUDA Adam buffers находятся в неполном состоянии".to_string());
+        }
+        let n = super::TOTAL;
+        let partial_count = (n + 1023) / 1024;
+        let ranges_count = super::decay_ranges().len();
+        let range_slots = (2 + super::N_LAYER * 2).max(ranges_count);
+        let required = n.checked_mul(12)
+            .and_then(|v| v.checked_add(partial_count.checked_mul(8)?))
+            .and_then(|v| v.checked_add(2 * 8 + 4 + range_slots * 2 * 8))
+            .and_then(|v| v.checked_add(256 * 1024 * 1024))
+            .ok_or("переполнение расчёта памяти CUDA Adam")?;
+        let mut free_bytes = 0usize;
+        let mut total_bytes = 0usize;
+        unsafe {
+            status((g.cuda_mem_get_info)(&mut free_bytes, &mut total_bytes), "cudaMemGetInfo")?;
+        }
+        if free_bytes < required {
+            return Err(format!(
+                "Недостаточно VRAM для GPU Adam: требуется примерно {:.2} GiB с резервом 256 MiB, свободно {:.2} GiB из {:.2} GiB. CPU fallback не выполняется.",
+                required as f64 / 1073741824.0,
+                free_bytes as f64 / 1073741824.0,
+                total_bytes as f64 / 1073741824.0
+            ));
+        }
+        let mut made: Vec<H> = Vec::with_capacity(7);
+        macro_rules! track_alloc {
+            ($expr:expr) => {{
+                match $expr {
+                    Ok(ptr) => { made.push(ptr); ptr }
+                    Err(error) => {
+                        for allocated in made.drain(..) {
+                            unsafe { let _ = (g.cuda_free)(allocated); }
+                        }
+                        return Err(error);
+                    }
+                }
+            }};
+        }
+        let m = track_alloc!(unsafe { alloc(g.cuda_malloc, n, "Adam m") });
+        let v = track_alloc!(unsafe { alloc(g.cuda_malloc, n, "Adam v") });
+        let grad = track_alloc!(unsafe { alloc(g.cuda_malloc, n, "Adam gradient") });
+        let partials = track_alloc!(unsafe { alloc_bytes(g.cuda_malloc, partial_count * 8, "Adam norm partials") });
+        let stats = track_alloc!(unsafe { alloc_bytes(g.cuda_malloc, 2 * 8, "Adam norm statistics") });
+        let finite = track_alloc!(unsafe { alloc_bytes(g.cuda_malloc, 4, "Adam finite flag") });
+        let ranges = track_alloc!(unsafe { alloc_bytes(g.cuda_malloc, range_slots * 2 * 8, "Adam decay ranges") });
+        g.adam_m = m; g.adam_v = v; g.adam_grad = grad; g.adam_partials = partials;
+        g.adam_stats = stats; g.adam_finite = finite; g.adam_decay_ranges = ranges;
+        g.adam_partial_count = partial_count;
+        g.adam_state_valid = false;
+        Ok(())
+    }
+
+    pub fn optimizer_available() -> bool {
+        get().and_then(|workers| workers.first()).map_or(false, |lock| {
+            let g = lock.lock().unwrap_or_else(|e| e.into_inner());
+            g.kernels.is_some()
+        })
+    }
+
+    /// Keep model parameters and Adam moments on the same CUDA device between steps.
+    /// The accumulated host gradient is uploaded once per optimizer step; updated parameters
+    /// return to host because embedding, norm, residual and parts of backward still use slices.
+    pub fn adam_with_decay(p: &mut [f32], grad: &[f32], m: &mut [f32], v: &mut [f32],
+        t: u64, lr: f32, decay_factor: f32) -> Result<Option<f64>, String> {
+        if p.len() != super::TOTAL || grad.len() < super::TOTAL
+            || m.len() != super::TOTAL || v.len() != super::TOTAL {
+            return Err("CUDA Adam получил несовместимые размеры массивов".to_string());
+        }
+        if !sync_weights(p) {
+            if strict_cuda() { return Err("не удалось синхронизировать параметры модели с CUDA перед Adam".to_string()); }
+            return Ok(None);
+        }
+        let Some(workers) = get() else {
+            if strict_cuda() { return Err("CUDA backend недоступен для GPU Adam".to_string()); }
+            return Ok(None);
+        };
+        let Some(lock) = workers.first() else {
+            if strict_cuda() { return Err("CUDA worker отсутствует для GPU Adam".to_string()); }
+            return Ok(None);
+        };
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let g = &mut *guard;
+        let Some(kernels) = g.kernels else {
+            if strict_cuda() { return Err("native CUDA kernels не загружены: GPU Adam недоступен".to_string()); }
+            return Ok(None);
+        };
+        if !g.weights_valid || g.host_weights_ptr != p.as_ptr() as usize {
+            return Err("GPU weights buffer не соответствует текущему checkpoint".to_string());
+        }
+        ensure_adam_buffers(g)?;
+        let ranges = super::decay_ranges();
+        let mut packed_ranges = Vec::<u64>::with_capacity(ranges.len() * 2);
+        for (start, end) in &ranges {
+            packed_ranges.push(*start as u64);
+            packed_ranges.push(*end as u64);
+        }
+        let step = (t.max(1)) as f64;
+        let bc1 = (-(step * (super::BETA1 as f64).ln()).exp_m1()) as f32;
+        let bc2 = (-(step * (super::BETA2 as f64).ln()).exp_m1()) as f32;
+        let mut stats = [0.0f64; 2];
+        let mut finite_flag = 0i32;
+        let mut h2d = super::TOTAL * 4 + packed_ranges.len() * 8;
+        unsafe {
+            if !g.adam_state_valid {
+                status((g.cuda_memcpy_async)(g.adam_m, m.as_ptr().cast(), super::TOTAL * 4,
+                    CUDA_MEMCPY_HOST_TO_DEVICE, g.stream), "CUDA Adam m initialization")?;
+                status((g.cuda_memcpy_async)(g.adam_v, v.as_ptr().cast(), super::TOTAL * 4,
+                    CUDA_MEMCPY_HOST_TO_DEVICE, g.stream), "CUDA Adam v initialization")?;
+                h2d += super::TOTAL * 8;
+            }
+            status((g.cuda_memcpy_async)(g.adam_grad, grad.as_ptr().cast(), super::TOTAL * 4,
+                CUDA_MEMCPY_HOST_TO_DEVICE, g.stream), "CUDA Adam gradient upload")?;
+            status((g.cuda_memcpy_async)(g.adam_decay_ranges, packed_ranges.as_ptr().cast(),
+                packed_ranges.len() * 8, CUDA_MEMCPY_HOST_TO_DEVICE, g.stream), "CUDA Adam decay ranges upload")?;
+            status((g.cuda_memset_async)(g.adam_finite, 0, 4, g.stream), "CUDA Adam finite flag reset")?;
+            status((kernels.adam_update_device)(
+                g.weights.cast(), g.adam_grad.cast(), g.adam_m.cast(), g.adam_v.cast(),
+                g.adam_partials.cast(), g.adam_stats.cast(), g.adam_finite.cast(),
+                g.adam_decay_ranges.cast(), super::TOTAL, g.adam_partial_count,
+                ranges.len() as i32, lr, super::BETA1, super::BETA2, bc1, bc2,
+                super::EPS, decay_factor, g.stream), "vk_adam_update_device")?;
+            status((g.cuda_memcpy_async)(p.as_mut_ptr().cast(), g.weights, super::TOTAL * 4,
+                CUDA_MEMCPY_DEVICE_TO_HOST, g.stream), "CUDA Adam updated weights download")?;
+            status((g.cuda_memcpy_async)(stats.as_mut_ptr().cast(), g.adam_stats,
+                2 * 8, CUDA_MEMCPY_DEVICE_TO_HOST, g.stream), "CUDA Adam norm download")?;
+            status((g.cuda_memcpy_async)((&mut finite_flag as *mut i32).cast(), g.adam_finite,
+                4, CUDA_MEMCPY_DEVICE_TO_HOST, g.stream), "CUDA Adam finite status download")?;
+            status((g.cuda_stream_synchronize)(g.stream), "CUDA Adam update synchronize")?;
+        }
+        g.adam_state_valid = true;
+        H2D_BYTES.fetch_add(h2d as u64, Ordering::Relaxed);
+        D2H_BYTES.fetch_add((super::TOTAL * 4 + 20) as u64, Ordering::Relaxed);
+        STREAM_SYNCS.fetch_add(1, Ordering::Relaxed);
+        if finite_flag != 0 || !stats[0].is_finite() {
+            return Err("CUDA Adam обнаружил NaN/Inf в градиентах или глобальной норме; обновление пропущено".to_string());
+        }
+        Ok(Some(stats[0]))
+    }
+
+    /// Moments are copied to host only when a checkpoint is serialized.
+    pub fn sync_optimizer_state(m: &mut [f32], v: &mut [f32]) -> Result<(), String> {
+        if m.len() != super::TOTAL || v.len() != super::TOTAL {
+            return Err("неверный размер host Adam moments для checkpoint".to_string());
+        }
+        let Some(workers) = get() else { return Ok(()); };
+        let Some(lock) = workers.first() else { return Ok(()); };
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let g = &mut *guard;
+        if !g.adam_state_valid { return Ok(()); }
+        unsafe {
+            status((g.cuda_memcpy_async)(m.as_mut_ptr().cast(), g.adam_m, super::TOTAL * 4,
+                CUDA_MEMCPY_DEVICE_TO_HOST, g.stream), "CUDA Adam m checkpoint download")?;
+            status((g.cuda_memcpy_async)(v.as_mut_ptr().cast(), g.adam_v, super::TOTAL * 4,
+                CUDA_MEMCPY_DEVICE_TO_HOST, g.stream), "CUDA Adam v checkpoint download")?;
+            status((g.cuda_stream_synchronize)(g.stream), "CUDA Adam checkpoint synchronize")?;
+        }
+        D2H_BYTES.fetch_add((super::TOTAL * 8) as u64, Ordering::Relaxed);
+        STREAM_SYNCS.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
+    pub fn invalidate_optimizer_state() {
+        if let Some(workers) = get() {
+            if let Some(lock) = workers.first() {
+                let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+                g.adam_state_valid = false;
+            }
+        }
     }
 
     pub fn gemm_count() -> u64 {
@@ -3518,14 +3729,15 @@ impl Model {
                 }
             }
             let finite_check_started = Instant::now();
-            let finite_ok = loss.is_finite() && optimizer_all_finite(&total);
+            let finite_ok = loss.is_finite()
+                && (gpu::optimizer_available() || optimizer_all_finite(&total));
             let finite_check_seconds = finite_check_started.elapsed().as_secs_f32();
             if !finite_ok {
                 eprintln!("\nloss взорвался, уменьши LR (веса после этого шага не менялись)");
                 self.save_report();
                 return false;
             }
-            self.t += 1;
+            let next_t = self.t.saturating_add(1);
             // Pretraining использует глобальный график; SFT — отдельный меньший LR
             // с коротким warmup и cosine decay по длине текущей fine-tuning сессии.
             let lr = if set.sft {
@@ -3533,15 +3745,28 @@ impl Model {
                 let cosine = 0.1 + 0.45 * (1.0 + (std::f32::consts::PI * progress).cos());
                 SFT_LR * (step as f32 / SFT_WARMUP).min(1.0) * cosine
             } else {
-                let progress = (self.t as f32 / PLAN_STEPS).min(1.0);
+                let progress = (next_t as f32 / PLAN_STEPS).min(1.0);
                 let cosine = 0.1 + 0.45 * (1.0 + (std::f32::consts::PI * progress).cos());
                 LR * (self.t as f32 / WARMUP).min(1.0) * cosine
             };
             let optimizer_started = Instant::now();
-            let grad_norm = adam_with_decay(&mut self.p, &total, &mut self.m, &mut self.v,
-                self.t, lr, 1.0 - lr * WEIGHT_DECAY);
+            let (grad_norm, gpu_adam) = match gpu::adam_with_decay(
+                &mut self.p, &total, &mut self.m, &mut self.v,
+                next_t, lr, 1.0 - lr * WEIGHT_DECAY) {
+                Ok(Some(norm)) => (norm, true),
+                Ok(None) => (adam_with_decay(&mut self.p, &total, &mut self.m, &mut self.v,
+                    next_t, lr, 1.0 - lr * WEIGHT_DECAY), false),
+                Err(e) => {
+                    eprintln!("\nGPU Adam завершился ошибкой: {}. Обучение остановлено; global step {} не засчитан.", e, self.t);
+                    let _ = self.save_report();
+                    return false;
+                }
+            };
             let optimizer_seconds = optimizer_started.elapsed().as_secs_f32();
-            gpu::invalidate_weights();
+            if !gpu_adam {
+                gpu::invalidate_weights();
+            }
+            self.t = next_t;
             self.loss = loss;
             let step_seconds = clock.elapsed().as_secs_f32().max(1e-6);
             let tokens_per_second = (BATCH * ACCUM_STEPS * BLOCK) as f32 / step_seconds;
@@ -3806,7 +4031,7 @@ impl Model {
         if value.is_finite() { Some(value) } else { None }
     }
 
-    fn save_best_checkpoint(&self, path: &str, metric_path: &str, metric: f32) -> io::Result<bool> {
+    fn save_best_checkpoint(&mut self, path: &str, metric_path: &str, metric: f32) -> io::Result<bool> {
         if !metric.is_finite() {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "best validation metric is not finite"));
         }
@@ -3816,6 +4041,9 @@ impl Model {
             }
         }
 
+        gpu::sync_optimizer_state(&mut self.m, &mut self.v).map_err(|e| {
+            io::Error::new(io::ErrorKind::Other, format!("не удалось синхронизировать GPU Adam state перед best-checkpoint: {}", e))
+        })?;
         // Keep one known-good previous-best copy; never overwrite that backup.
         if std::path::Path::new(path).is_file() {
             let backup = format!("{}.previous.bin", path);
@@ -3831,7 +4059,11 @@ impl Model {
         Ok(true)
     }
 
-    fn save_report(&self) -> bool {
+    fn save_report(&mut self) -> bool {
+        if let Err(e) = gpu::sync_optimizer_state(&mut self.m, &mut self.v) {
+            eprintln!("\nне удалось синхронизировать GPU Adam state перед checkpoint: {}", e);
+            return false;
+        }
         match self.save(BRAIN) {
             Ok(()) => true,
             Err(e) => {
@@ -3881,6 +4113,7 @@ impl Model {
         // load() may replace RAM weights after early stopping. Force the next GEMM
         // to upload this exact checkpoint instead of reusing the previous VRAM copy.
         gpu::invalidate_weights();
+        gpu::invalidate_optimizer_state();
         true
     }
 }
