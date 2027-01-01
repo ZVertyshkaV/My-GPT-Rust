@@ -1622,6 +1622,7 @@ mod gpu {
         let bc2 = (-(step * (super::BETA2 as f64).ln()).exp_m1()) as f32;
         let mut stats = [0.0f64; 2];
         let mut finite_flag = 0i32;
+        let mut active_d2h_bytes = 0usize;
         let mut h2d = super::TOTAL * 4 + packed_ranges.len() * 8;
         unsafe {
             if !g.adam_state_valid {
@@ -1642,7 +1643,6 @@ mod gpu {
                 g.adam_decay_ranges.cast(), super::TOTAL, g.adam_partial_count,
                 ranges.len() as i32, lr, super::BETA1, super::BETA2, bc1, bc2,
                 super::EPS, decay_factor, g.stream), "vk_adam_update_device")?;
-            let mut active_d2h_bytes = 0usize;
             for (start, end) in host_consumed_weight_ranges() {
                 let bytes = (end - start) * 4;
                 let source = (g.weights as *mut f32).add(start);
@@ -3813,8 +3813,7 @@ impl Model {
                 Ok(None) => (adam_with_decay(&mut self.p, &total, &mut self.m, &mut self.v,
                     next_t, lr, 1.0 - lr * WEIGHT_DECAY), false),
                 Err(e) => {
-                    eprintln!("\nGPU Adam завершился ошибкой: {}. Обучение остановлено; global step {} не засчитан.", e, self.t);
-                    let _ = self.save_report();
+                    eprintln!("\nGPU Adam завершился ошибкой: {}. Обучение остановлено; global step {} не засчитан. Последний checkpoint не перезаписываю.", e, self.t);
                     return false;
                 }
             };
