@@ -1,0 +1,66 @@
+name: Colab notebook smoke test
+
+on:
+  push:
+    branches:
+      - colab-gpu-diagnostics
+  pull_request:
+    branches:
+      - colab-redesign
+    paths:
+      - Vertyshka_AI_Colab.ipynb
+      - .github/workflows/colab-notebook-smoke.yml
+
+permissions:
+  contents: read
+
+jobs:
+  notebook-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Validate notebook JSON and Python syntax
+        shell: bash
+        run: |
+          python - <<'PY'
+          import ast
+          import json
+          from pathlib import Path
+
+          path = Path("Vertyshka_AI_Colab.ipynb")
+          notebook = json.loads(path.read_text(encoding="utf-8"))
+          assert notebook.get("nbformat") == 4, "Expected nbformat 4"
+          cells = notebook.get("cells")
+          assert isinstance(cells, list) and len(cells) >= 3, "Notebook cells missing"
+
+          code_cells = [cell for cell in cells if cell.get("cell_type") == "code"]
+          assert len(code_cells) >= 2, "Settings/controller code cells missing"
+          source = []
+          for index, cell in enumerate(code_cells):
+              text = "".join(cell.get("source", []))
+              ast.parse(text, filename=f"notebook-code-cell-{index}.py")
+              source.append(text)
+          code = "\\n".join(source)
+
+          required = {
+              "Linux source branch": 'SOURCE_BRANCH = "linux"',
+              "actual repository path": '/content/Vertyshka_AI_linux',
+              "100M binary path": '/content/Vertyshka_AI_Full_CUDA_100M',
+              "15-second subprocess heartbeat": 'HEARTBEAT: phase=',
+              "migration checkpoint persistence": 'CHECKPOINT_MIGRATION_PERSISTED:',
+              "invalid optional checkpoint quarantine": 'CHECKPOINT_ARTIFACT_SKIPPED:',
+              "required CUDA kernels": 'VERTYSHKA_REQUIRE_CUDA_KERNELS',
+              "mandatory CUDA self-test": '--cuda-self-test',
+          }
+          missing = [label for label, token in required.items() if token not in code]
+          assert not missing, "Missing notebook safeguards: " + ", ".join(missing)
+
+          print(f"PASS: valid nbformat {notebook['nbformat']}.{notebook.get('nbformat_minor', 0)}")
+          print(f"PASS: {len(code_cells)} Python cells parse successfully")
+          print(f"PASS: {len(required)} runtime safeguards present")
+          PY
