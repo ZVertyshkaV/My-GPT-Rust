@@ -27,9 +27,7 @@ $rules = switch ($Mode) {
     '100M' {
         @(
             [pscustomobject]@{ FileName = 'brain_v7_100m.bin'; DestinationName = 'brain_v7_100m.bin' },
-            [pscustomobject]@{ FileName = 'brain_v7_100m.bin.best.bin'; DestinationName = 'brain_v7_100m.bin' },
-            [pscustomobject]@{ FileName = 'brain_v6_full.bin'; DestinationName = 'brain_v6_full.bin' },
-            [pscustomobject]@{ FileName = 'brain_v6_full.bin.best.bin'; DestinationName = 'brain_v6_full.bin' }
+            [pscustomobject]@{ FileName = 'brain_v7_100m.bin.best.bin'; DestinationName = 'brain_v7_100m.bin' }
         )
     }
     'FULL' {
@@ -46,19 +44,14 @@ $rules = switch ($Mode) {
     }
 }
 
-# Prefer the exact checkpoint for the selected profile. In 100M mode,
-# still search for a native 100M file before accepting an existing 50M warm-start.
+# Prefer only a checkpoint matching the selected model profile.
+# A 50M checkpoint is never imported as a 100M warm-start by this launcher.
 $preferredTargetName = $rules[0].DestinationName
 $preferredTargetPath = Join-Path $targetDirectory $preferredTargetName
 if (Test-Path -LiteralPath $preferredTargetPath -PathType Leaf) {
     Write-Host "Веса уже находятся в папке приложения: $preferredTargetPath" -ForegroundColor Green
     return
 }
-$fallbackCheckpointPath = $null
-if ($Mode -eq '100M') {
-    $fallbackCheckpointPath = Join-Path $targetDirectory 'brain_v6_full.bin'
-}
-
 $roots = [System.Collections.Generic.List[string]]::new()
 function Add-SearchRoot {
     param([string]$Path)
@@ -177,12 +170,8 @@ foreach ($rule in $rules) {
 }
 
 if (-not $selected) {
-    if ($fallbackCheckpointPath -and (Test-Path -LiteralPath $fallbackCheckpointPath -PathType Leaf)) {
-        Write-Host "Для 100M уже имеется совместимый brain_v6_full.bin; GUI выполнит warm-start: $fallbackCheckpointPath" -ForegroundColor Green
-        return
-    }
     $expected = if ($Mode -eq '100M') {
-        'brain_v7_100m.bin или совместимый brain_v6_full.bin'
+        'brain_v7_100m.bin'
     } elseif ($Mode -eq 'FULL') {
         'brain_v6_full.bin'
     } else {
