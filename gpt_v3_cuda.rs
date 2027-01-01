@@ -770,6 +770,8 @@ mod gpu {
     pub fn weight_upload_count() -> u64 { 0 }
     pub fn linear_cpu_fallback_count() -> u64 { 0 }
     pub fn record_linear_cpu_fallback() {}
+    pub fn linear_backward_cpu_fallback_count() -> u64 { 0 }
+    pub fn record_linear_backward_cpu_fallback() {}
     pub fn kernels_available() -> bool { false }
     pub fn strict_cuda() -> bool { false }
     pub fn clear_execution_failed() {}
@@ -982,6 +984,7 @@ mod gpu {
     static STREAM_SYNCS: AtomicU64 = AtomicU64::new(0);
     static WEIGHT_UPLOADS: AtomicU64 = AtomicU64::new(0);
     static LINEAR_CPU_FALLBACKS: AtomicU64 = AtomicU64::new(0);
+    static LINEAR_BACKWARD_CPU_FALLBACKS: AtomicU64 = AtomicU64::new(0);
     static GPU_EXECUTION_FAILED: AtomicBool = AtomicBool::new(false);
 
     pub fn strict_cuda() -> bool {
@@ -1437,6 +1440,8 @@ mod gpu {
     pub fn weight_upload_count() -> u64 { WEIGHT_UPLOADS.load(Ordering::Relaxed) }
     pub fn linear_cpu_fallback_count() -> u64 { LINEAR_CPU_FALLBACKS.load(Ordering::Relaxed) }
     pub fn record_linear_cpu_fallback() { LINEAR_CPU_FALLBACKS.fetch_add(1, Ordering::Relaxed); }
+    pub fn linear_backward_cpu_fallback_count() -> u64 { LINEAR_BACKWARD_CPU_FALLBACKS.load(Ordering::Relaxed) }
+    pub fn record_linear_backward_cpu_fallback() { LINEAR_BACKWARD_CPU_FALLBACKS.fetch_add(1, Ordering::Relaxed); }
 
     /// Копирует весь checkpoint на устройство один раз после обновления Adam.
     /// Далее матричные слои читают веса напрямую из VRAM, не пересылая их при каждом GEMM.
@@ -1987,6 +1992,7 @@ fn linear_back(w: &[f32], gw: &mut [f32], x: &[f32], dy: &[f32], dx: &mut [f32],
     if inp == 0 || out == 0 || x.len() % inp != 0 { return; }
     let t = x.len() / inp;
     if gpu::linear_back(w, gw, x, dy, dx, inp, out) { return; }
+    gpu::record_linear_backward_cpu_fallback();
     if t == 0 || x.len() < t * inp || dy.len() < t * out
         || gw.len() < out * inp || dx.len() < t * inp || w.len() < out * inp {
         return;
