@@ -2373,6 +2373,7 @@ namespace GPTDesktop
 
         private void OnFormClosing(object sender, FormClosingEventArgs e)
         {
+            if (qualityReviewPending) CompleteQualityReview("skipped");
             if (closeAllowed) return;
             if (engine == null || SafeHasExited(engine))
             {
