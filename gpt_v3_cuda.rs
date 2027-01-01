@@ -2857,10 +2857,10 @@ fn prefill_kv(p: &[f32], tokens: &[usize], cache: &mut [KvLayer]) -> Vec<f32> {
         let first = if is_local(layer) { t.saturating_sub(WINDOW) } else { 0 };
         let start = first * KV;
         let end = t * KV;
-        dst.k.clear();
-        dst.v.clear();
-        dst.k.extend_from_slice(&src.k[start..end]);
-        dst.v.extend_from_slice(&src.v[start..end]);
+        // Allocate only the retained suffix: Vec::drain alone would keep the
+        // original full-prompt capacity allocated.
+        dst.k = src.k[start..end].to_vec();
+        dst.v = src.v[start..end].to_vec();
     }
     w.logits[(t - 1) * VOCAB..t * VOCAB].to_vec()
 }
