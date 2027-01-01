@@ -3416,6 +3416,7 @@ impl Model {
             total.fill(0.0);
             let mut loss = 0.0;
             let mut backprop_seconds = 0.0f32;
+            let mut accumulation_seconds = 0.0f32;
             let gemm_seconds_before = gpu::gemm_seconds();
             let gemm_count_before = gpu::gemm_count();
             let kernel_seconds_before = gpu::kernel_seconds();
@@ -3461,11 +3462,16 @@ impl Model {
                         self.save_report();
                         return false;
                     }
+                    let accumulation_started = Instant::now();
                     optimizer_axpy(1.0 / (BATCH * ACCUM_STEPS) as f32, &w.grad, &mut total);
                     loss += w.loss / (BATCH * ACCUM_STEPS) as f32;
+                    accumulation_seconds += accumulation_started.elapsed().as_secs_f32();
                 }
             }
-            if !loss.is_finite() || !optimizer_all_finite(&total) {
+            let finite_check_started = Instant::now();
+            let finite_ok = loss.is_finite() && optimizer_all_finite(&total);
+            let finite_check_seconds = finite_check_started.elapsed().as_secs_f32();
+            if !finite_ok {
                 eprintln!("\nloss взорвался, уменьши LR (веса после этого шага не менялись)");
                 self.save_report();
                 return false;
@@ -3501,11 +3507,12 @@ impl Model {
             let linear_backward_fallbacks = gpu::linear_backward_cpu_fallback_count().saturating_sub(linear_backward_fallback_before);
             let backprop_cpu_estimate = (backprop_seconds - gemm_seconds - kernel_seconds).max(0.0);
             let stages = &workers[0].stage_timings;
-            eprintln!("step {}/{} (global {}) loss {:.4} grad_norm {:.3e}  {:.1} с/шаг  {:.0} токенов/с  backprop {:.2} с (forward {:.2}; attention fwd {:.2}; FFN {:.2}; backward {:.2}; attention bwd {:.2}; CE {:.2}; GEMM+sync {:.2}; CUDA kernels {:.2}; CPU/прочее ~{:.2}; {} GEMM)  Adam+decay {:.2} с  CPU threads={}",
+            eprintln!("step {}/{} (global {}) loss {:.4} grad_norm {:.3e}  {:.1} с/шаг  {:.0} токенов/с  backprop {:.2} с (forward {:.2}; attention fwd {:.2}; FFN {:.2}; backward {:.2}; attention bwd {:.2}; CE {:.2}; GEMM+sync {:.2}; CUDA kernels {:.2}; CPU/прочее ~{:.2}; {} GEMM)  Adam+decay(fused) {:.2} с [accum {:.2}; finite {:.2}] CPU threads={}",
                 step, steps, self.t, loss, grad_norm, step_seconds, tokens_per_second,
                 backprop_seconds, stages.forward, stages.attention_forward, stages.ffn_forward, stages.backward,
                 stages.attention_backward, stages.cross_entropy, gemm_seconds, kernel_seconds,
-                backprop_cpu_estimate, gemm_calls, optimizer_seconds, optimizer_threads(TOTAL));
+                backprop_cpu_estimate, gemm_calls, optimizer_seconds, accumulation_seconds,
+                finite_check_seconds, optimizer_threads(TOTAL));
             if step == 1 || step % diagnostic_interval == 0 || step == steps {
                 eprintln!("GPU_IO: H2D {:.1} MiB | D2H {:.1} MiB | stream_sync {} | weight_uploads {} | linear_CPU_fallbacks fwd={} bwd={}",
                     h2d_mib, d2h_mib, stream_syncs, weight_uploads, linear_fallbacks, linear_backward_fallbacks);
