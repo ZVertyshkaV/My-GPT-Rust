@@ -115,8 +115,6 @@ namespace GPTDesktop
                 AppendChat("Система", "Запускаю локальный Rust-движок. Первый старт может занять несколько секунд.", TextMuted);
                 try
                 {
-                    EnsureEmbeddedFile("VertyshkaVocab", "vocab_v5.txt");
-                    EnsureEmbeddedFile("VertyshkaTokens", "tokens_v5.txt");
                     EnsureEmbeddedFile("VertyshkaSftExample", "sft.example.jsonl");
                 }
                 catch (Exception ex)
@@ -618,8 +616,8 @@ namespace GPTDesktop
             AddFileRow(card, "Checkpoint", brain, 88);
             AddFileRow(card, "Русский корпус", "rus_corpus.txt", 132);
             AddFileRow(card, "Rust-корпус", "rust_corpus.txt", 176);
-            AddFileRow(card, "Токены", "tokens_v5.txt", 220);
-            AddFileRow(card, "Словарь", "vocab_v5.txt", 264);
+            AddFileRow(card, "Токены", "tokens_v6.txt", 220);
+            AddFileRow(card, "Словарь", "vocab_v6.txt", 264);
             AddFileRow(card, "SFT-датасет", "sft.jsonl", 308);
             AddFileRow(card, "Память", "memory.txt", 352);
             checkpointInfo = MakeLabel("Checkpoint будет показан здесь.", 9F, FontStyle.Bold, Green);
@@ -678,13 +676,13 @@ namespace GPTDesktop
             tokenizerFingerprintLoaded = true;
             ulong merges;
             ulong tokens;
-            if (!TryHashFileFNV1a(Path.Combine(baseDir, "vocab_v5.txt"), out merges) ||
-                !TryHashFileFNV1a(Path.Combine(baseDir, "tokens_v5.txt"), out tokens))
+            if (!TryHashFileFNV1a(Path.Combine(baseDir, "vocab_v6.txt"), out merges) ||
+                !TryHashFileFNV1a(Path.Combine(baseDir, "tokens_v6.txt"), out tokens))
             {
                 cachedTokenizerFingerprint = null;
                 return null;
             }
-            cachedTokenizerFingerprint = "morphbpe-v2:" + merges.ToString("x16", CultureInfo.InvariantCulture) +
+            cachedTokenizerFingerprint = "morphbpe-v6:pt64-ws8:" + merges.ToString("x16", CultureInfo.InvariantCulture) +
                 "-" + tokens.ToString("x16", CultureInfo.InvariantCulture);
             return cachedTokenizerFingerprint;
         }
@@ -1748,8 +1746,8 @@ namespace GPTDesktop
             }
             string[] paths = {
                 CheckpointName,
-                "rus_corpus.txt", "rust_corpus.txt", "tokens_v5.txt",
-                "vocab_v5.txt", "sft.jsonl", "memory.txt"
+                "rus_corpus.txt", "rust_corpus.txt", "tokens_v6.txt",
+                "vocab_v6.txt", "sft.jsonl", "memory.txt"
             };
             for (int i = 0; i < fileRows.Count && i < paths.Length; i++)
             {
