@@ -1,4 +1,4 @@
-#define AppVersion "1.0.2"
+#define AppVersion "1.0.3"
 #ifndef BuildNumber
   #define BuildNumber "0"
 #endif
