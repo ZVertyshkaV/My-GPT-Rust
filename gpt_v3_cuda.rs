@@ -1783,7 +1783,6 @@ mod gpu {
                 let kernel_started = std::time::Instant::now();
                 status((kernels.causal_softmax_device)(g.c.cast(), rows as i32, t as i32, scale, g.stream),
                     "device causal softmax")?;
-                KERNEL_NANOS.fetch_add(kernel_started.elapsed().as_nanos().min(u64::MAX as u128) as u64, Ordering::Relaxed);
 
                 // Q has been consumed by QK. Reuse its allocation for PV output.
                 status((g.cuda_memcpy_async)(b_device, v.as_ptr().cast(), kn * 4,
