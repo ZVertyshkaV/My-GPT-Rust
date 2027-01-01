@@ -1,7 +1,7 @@
 //! GPT на чистом Rust (std-only).
 //! 50M FULL — базовая конфигурация; 100M FULL включается флагом --cfg model_100m.
 //! Обе конфигурации: 8 Q / 4 KV, shared Loop Transformer (2 прохода),
-//! p-RoPE, QK-Norm, Clamped SwiGLU, Gated Attention, Attention Residual, MTP.
+//! standard RoPE (base=10000), QK-Norm, Clamped SwiGLU, Gated Attention, Attention Residual, MTP.
 //! Токенизатор: byte-level MorphBPE, 8192 токена
 //! Телефон (GGUF для llama.cpp/PocketPal): добавить --cfg pocket
 //! Сборка CPU: rustc -O --edition 2021 gpt.rs -o gpt && ./gpt
@@ -90,7 +90,8 @@ fn supports_tensor_cores(gpu_name: &str) -> bool {
 const MAX_SOURCE_BYTES: u64 = 500 * 1024 * 1024;
 const MAX_TRAIN_TOKENS: usize = 150_000_000; // по 2 байта на токен, до 300 МБ ОЗУ на корпус
 
-// Типы слоёв: 2 локальных + 1 глобальный; последний слой глобальный с K=V
+// FULL: два локальных слоя, затем один глобальный. При 13 слоях индекс 12 локальный;
+// последний слой использует общую K=V проекцию, но не является глобальным.
 const fn is_local(l: usize) -> bool {
     !POCKET && l % 3 != 2
 }
@@ -2830,17 +2831,36 @@ struct Model {
 
 struct KvLayer { k: Vec<f32>, v: Vec<f32> }
 
-/// Prefill вычисляет prompt обычным batched forward и переносит все K/V в cache.
+/// Keeps only the last local-attention window in an incremental-decode cache.
+/// Keys already contain their absolute RoPE positions, so truncating old entries
+/// does not change the remaining attention scores. Global layers must not call this.
+fn retain_last_local_kv_window(cache: &mut KvLayer) {
+    let keep = WINDOW * KV;
+    if cache.k.len() > keep {
+        let remove = cache.k.len() - keep;
+        cache.k.drain(..remove);
+    }
+    if cache.v.len() > keep {
+        let remove = cache.v.len() - keep;
+        cache.v.drain(..remove);
+    }
+}
+
+/// Prefill computes the prompt once and keeps only the visible window for local layers.
 fn prefill_kv(p: &[f32], tokens: &[usize], cache: &mut [KvLayer]) -> Vec<f32> {
     let mut w = Work::new(false);
     w.idx.extend_from_slice(tokens);
     forward(p, &mut w);
     let t = tokens.len();
-    for (dst, src) in cache.iter_mut().zip(w.layers.iter()) {
+    for (pass, (dst, src)) in cache.iter_mut().zip(w.layers.iter()).enumerate() {
+        let layer = pass % N_LAYER;
+        let first = if is_local(layer) { t.saturating_sub(WINDOW) } else { 0 };
+        let start = first * KV;
+        let end = t * KV;
         dst.k.clear();
         dst.v.clear();
-        dst.k.extend_from_slice(&src.k[..t * KV]);
-        dst.v.extend_from_slice(&src.v[..t * KV]);
+        dst.k.extend_from_slice(&src.k[start..end]);
+        dst.v.extend_from_slice(&src.v[start..end]);
     }
     w.logits[(t - 1) * VOCAB..t * VOCAB].to_vec()
 }
@@ -2905,6 +2925,11 @@ fn forward_token(p: &[f32], token: usize, position: usize,
                 let base = j * KV + kv_head * HD;
                 axpy(prob, &layer_cache.v[base..base + HD], &mut ao[h * HD..(h + 1) * HD]);
             }
+        }
+        // The current token has already attended to the correct last WINDOW entries.
+        // Keep that bounded history for the next decode step.
+        if is_local(l) {
+            retain_last_local_kv_window(layer_cache);
         }
 
         let mut proj = vec![0.0f32; D];
