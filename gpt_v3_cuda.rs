@@ -3929,12 +3929,21 @@ struct Data {
 }
 
 fn load_data(rust_file: Option<&str>) -> Option<Data> {
+    // Five independent domains. Each corpus is sampled as its own stream so a large
+    // language file cannot silently erase the smaller math/English/agent domains.
     let rust_path = rust_file.unwrap_or("rust_corpus.txt");
-    for (label, path) in [("Rust", rust_path), ("русский", "rus_corpus.txt")] {
+    let sources = [
+        ("Rust", rust_path),
+        ("русский", "rus_corpus.txt"),
+        ("агент", "agent_corpus.txt"),
+        ("математика", "math_corpus.txt"),
+        ("английский", "eng_corpus.txt"),
+    ];
+    for (label, path) in sources {
         match fs::metadata(path) {
             Ok(meta) if meta.is_file() && meta.len() > 0 => {
                 if meta.len() < MIN_CORPUS {
-                    println!("предупреждение: корпус {} меньше 1 МБ ({} байт)", label, meta.len());
+                    println!("предупреждение: корпус {} меньше 1 МБ ({} байт); это допустимый seed-корпус, его нужно расширять проверенными данными", label, meta.len());
                 }
             }
             Ok(_) => {
@@ -3942,28 +3951,30 @@ fn load_data(rust_file: Option<&str>) -> Option<Data> {
                 return None;
             }
             Err(e) => {
-                println!("корпус {} недоступен ({}): {}. Обучение отменено, короткий запасной текст не используется.", label, path, e);
+                println!("корпус {} недоступен ({}): {}. Обучение отменено.", label, path, e);
                 return None;
             }
         }
     }
-    let mut train = vec![read_tokens(rust_path), read_tokens("rus_corpus.txt")];
-    println!("Корпус: Rust {} токенов, русский {} токенов", train[0].len(), train[1].len());
-    if train.iter().any(|d| d.is_empty()) {
-        println!("один из корпусов пуст");
-        return None;
-    }
-    let mut val = Vec::new();
-    for (name, index) in [("код", 0usize), ("русский", 1usize)] {
-        let d = &mut train[index];
-        let cut = d.len() / 50;
-        if cut > BLOCK * 4 {
-            val.push((name.to_string(), d.split_off(d.len() - cut)));
-        } else {
-            println!("validation для {} отключена: отложенный фрагмент меньше минимального окна", name);
+    let mut train: Vec<Vec<u16>> = Vec::with_capacity(sources.len() + 1);
+    let mut val: Vec<(String, Vec<u16>)> = Vec::new();
+    for (label, path) in sources {
+        let mut tokens = read_tokens(path);
+        if tokens.is_empty() {
+            println!("корпус {} не дал токенов: {}", label, path);
+            return None;
         }
+        let count = tokens.len();
+        let cut = count / 50;
+        if cut > BLOCK * 4 {
+            let held_out = tokens.split_off(count - cut);
+            val.push((label.to_string(), held_out));
+        } else {
+            println!("validation для {} отключена: корпус пока слишком мал для независимого окна", label);
+        }
+        println!("Корпус {}: {} train-токенов", label, tokens.len());
+        train.push(repeat_to_window(tokens));
     }
-    let mut train: Vec<Vec<u16>> = train.into_iter().map(repeat_to_window).collect();
     if let Ok(mem) = fs::read_to_string(MEMORY) {
         if !mem.trim().is_empty() {
             let memory_tokens: Vec<u16> = encode(&mem).iter().map(|&i| i as u16).collect();
@@ -3976,6 +3987,7 @@ fn load_data(rust_file: Option<&str>) -> Option<Data> {
     }
     let train_masks = vec![None; train.len()];
     let val_masks = vec![None; val.len()];
+    println!("Активны 5 доменов: Rust, русский, агент, математика, английский.");
     Some(Data { train, train_masks, sft_positions: Vec::new(), val, val_masks, sft: false })
 }
 
