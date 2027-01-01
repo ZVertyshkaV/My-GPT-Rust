@@ -803,3 +803,113 @@ extern "C" VERTYSHKA_EXPORT int vk_swiglu_forward_device(
 }
 
 extern "C" VERTYSHKA_EXPORT int vk_cuda_kernels_version() { return 1; }
+
+
+
+extern "C" VERTYSHKA_EXPORT int vk_optimizer_ops_self_test() {
+    cudaStream_t test_stream = nullptr;
+    int result = (int)cudaStreamCreateWithFlags(&test_stream, cudaStreamNonBlocking);
+    if (result != (int)cudaSuccess) return result;
+
+    float *d_params = nullptr, *d_grad = nullptr, *d_m = nullptr, *d_v = nullptr;
+    double *d_partials = nullptr, *d_stats = nullptr;
+    int *d_finite = nullptr;
+    uint64_t *d_ranges = nullptr;
+    int32_t *d_ids = nullptr;
+    float *d_dx = nullptr, *d_embedding_grad = nullptr;
+    auto cleanup = [&]() {
+        if (d_params) cudaFree(d_params);
+        if (d_grad) cudaFree(d_grad);
+        if (d_m) cudaFree(d_m);
+        if (d_v) cudaFree(d_v);
+        if (d_partials) cudaFree(d_partials);
+        if (d_stats) cudaFree(d_stats);
+        if (d_finite) cudaFree(d_finite);
+        if (d_ranges) cudaFree(d_ranges);
+        if (d_ids) cudaFree(d_ids);
+        if (d_dx) cudaFree(d_dx);
+        if (d_embedding_grad) cudaFree(d_embedding_grad);
+        cudaStreamDestroy(test_stream);
+    };
+    auto alloc = [&](void** ptr, size_t bytes) -> int {
+        return (int)cudaMalloc(ptr, bytes);
+    };
+    auto fail = [&](int code) {
+        cleanup();
+        return code == 0 ? (int)cudaErrorUnknown : code;
+    };
+
+    const float h_params[4] = {1.0f, -0.5f, 0.25f, 2.0f};
+    const float h_grad[4] = {0.1f, -0.2f, 0.3f, -0.4f};
+    const float h_zero[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    const uint64_t h_ranges[2] = {1, 3};
+    float out_params[4] = {}, out_m[4] = {}, out_v[4] = {};
+    double out_stats[2] = {};
+    int out_finite = -1;
+
+    if ((result=alloc((void**)&d_params,sizeof(h_params))) ||
+        (result=alloc((void**)&d_grad,sizeof(h_grad))) ||
+        (result=alloc((void**)&d_m,sizeof(h_zero))) ||
+        (result=alloc((void**)&d_v,sizeof(h_zero))) ||
+        (result=alloc((void**)&d_partials,sizeof(double))) ||
+        (result=alloc((void**)&d_stats,2*sizeof(double))) ||
+        (result=alloc((void**)&d_finite,sizeof(int))) ||
+        (result=alloc((void**)&d_ranges,sizeof(h_ranges)))) return fail(result);
+
+    if ((result=(int)cudaMemcpyAsync(d_params,h_params,sizeof(h_params),cudaMemcpyHostToDevice,test_stream)) ||
+        (result=(int)cudaMemcpyAsync(d_grad,h_grad,sizeof(h_grad),cudaMemcpyHostToDevice,test_stream)) ||
+        (result=(int)cudaMemcpyAsync(d_m,h_zero,sizeof(h_zero),cudaMemcpyHostToDevice,test_stream)) ||
+        (result=(int)cudaMemcpyAsync(d_v,h_zero,sizeof(h_zero),cudaMemcpyHostToDevice,test_stream)) ||
+        (result=(int)cudaMemcpyAsync(d_ranges,h_ranges,sizeof(h_ranges),cudaMemcpyHostToDevice,test_stream)) ||
+        (result=(int)cudaMemsetAsync(d_finite,0,sizeof(int),test_stream))) return fail(result);
+
+    result = vk_adam_update_device(d_params,d_grad,d_m,d_v,d_partials,d_stats,d_finite,
+        d_ranges,4,1,1,0.001f,0.9f,0.999f,0.1f,0.001f,1e-8f,0.999f,test_stream);
+    if (result != 0) return fail(result);
+    if ((result=(int)cudaMemcpyAsync(out_params,d_params,sizeof(out_params),cudaMemcpyDeviceToHost,test_stream)) ||
+        (result=(int)cudaMemcpyAsync(out_m,d_m,sizeof(out_m),cudaMemcpyDeviceToHost,test_stream)) ||
+        (result=(int)cudaMemcpyAsync(out_v,d_v,sizeof(out_v),cudaMemcpyDeviceToHost,test_stream)) ||
+        (result=(int)cudaMemcpyAsync(out_stats,d_stats,sizeof(out_stats),cudaMemcpyDeviceToHost,test_stream)) ||
+        (result=(int)cudaMemcpyAsync(&out_finite,d_finite,sizeof(int),cudaMemcpyDeviceToHost,test_stream)) ||
+        (result=(int)cudaStreamSynchronize(test_stream))) return fail(result);
+
+    double norm_sq=0.0;
+    for (int i=0;i<4;++i) norm_sq+=(double)h_grad[i]*(double)h_grad[i];
+    double expected_norm=sqrt(norm_sq);
+    if (out_finite != 0 || fabs(out_stats[0]-expected_norm)>1e-12 || fabs(out_stats[1]-1.0)>1e-12)
+        return fail((int)cudaErrorUnknown);
+    for (int i=0;i<4;++i) {
+        float g=h_grad[i];
+        float expected_m=0.9f*0.0f+0.1f*g;
+        float expected_v=0.999f*0.0f+0.001f*g*g;
+        float expected_p=h_params[i]-0.001f*(expected_m/0.1f)/(sqrtf(expected_v/0.001f)+1e-8f);
+        if (i>=1 && i<3) expected_p*=0.999f;
+        if (fabsf(out_m[i]-expected_m)>1e-7f ||
+            fabsf(out_v[i]-expected_v)>1e-7f ||
+            fabsf(out_params[i]-expected_p)>2e-6f)
+            return fail((int)cudaErrorUnknown);
+    }
+
+    const int32_t h_ids[3] = {1,1,2};
+    const float h_dx[6] = {0.1f,0.2f,0.3f,0.4f,0.5f,0.6f};
+    float out_embedding[8] = {};
+    if ((result=alloc((void**)&d_ids,sizeof(h_ids))) ||
+        (result=alloc((void**)&d_dx,sizeof(h_dx))) ||
+        (result=alloc((void**)&d_embedding_grad,sizeof(out_embedding)))) return fail(result);
+    if ((result=(int)cudaMemsetAsync(d_embedding_grad,0,sizeof(out_embedding),test_stream)) ||
+        (result=(int)cudaMemcpyAsync(d_ids,h_ids,sizeof(h_ids),cudaMemcpyHostToDevice,test_stream)) ||
+        (result=(int)cudaMemcpyAsync(d_dx,h_dx,sizeof(h_dx),cudaMemcpyHostToDevice,test_stream))) return fail(result);
+    result = vk_embedding_backward_device(d_ids,d_dx,d_embedding_grad,3,4,2,0.25f,test_stream);
+    if (result != 0) return fail(result);
+    if ((result=(int)cudaMemcpyAsync(out_embedding,d_embedding_grad,sizeof(out_embedding),cudaMemcpyDeviceToHost,test_stream)) ||
+        (result=(int)cudaStreamSynchronize(test_stream))) return fail(result);
+    const float expected_embedding[8] = {0.0f,0.0f,0.1f,0.15f,0.125f,0.15f,0.0f,0.0f};
+    for (int i=0;i<8;++i) {
+        if (fabsf(out_embedding[i]-expected_embedding[i])>2e-6f)
+            return fail((int)cudaErrorUnknown);
+    }
+
+    cleanup();
+    return 0;
+}
+

@@ -761,6 +761,7 @@ mod gpu {
     pub fn sync_weights(_: &[f32]) -> bool { false }
     pub fn invalidate_weights() {}
     pub fn invalidate_optimizer_state() {}
+    pub fn optimizer_ops_self_test() -> Result<(), String> { Ok(()) }
     pub fn clear_host_grad(grad: &mut [f32]) { grad.fill(0.0); }
     pub fn accumulate_host_grad(scale: f32, grad: &[f32], total: &mut [f32]) {
         super::optimizer_axpy(scale, grad, total);
@@ -920,6 +921,7 @@ mod gpu {
     type VkAddScaledDevice = unsafe extern "C" fn(*mut f32, *const f32, usize, f32, H) -> i32;
     type VkEmbeddingBackwardDevice = unsafe extern "C" fn(
         *const i32, *const f32, *mut f32, i32, i32, i32, f32, H) -> i32;
+    type VkOptimizerOpsSelfTest = unsafe extern "C" fn() -> i32;
 
     #[derive(Clone, Copy)]
     struct Kernels {
@@ -942,6 +944,7 @@ mod gpu {
         embedding_lookup_device: VkEmbeddingLookupDevice,
         add_scaled_device: VkAddScaledDevice,
         embedding_backward_device: VkEmbeddingBackwardDevice,
+        optimizer_ops_self_test: VkOptimizerOpsSelfTest,
     }
     impl Kernels {
         unsafe fn load(module: H) -> Result<Self, String> {
@@ -965,6 +968,7 @@ mod gpu {
                 embedding_lookup_device: symbol(module, b"vk_embedding_lookup_device\0")?,
                 add_scaled_device: symbol(module, b"vk_add_scaled_device\0")?,
                 embedding_backward_device: symbol(module, b"vk_embedding_backward_device\0")?,
+                optimizer_ops_self_test: symbol(module, b"vk_optimizer_ops_self_test\0")?,
             })
         }
     }
@@ -1319,6 +1323,16 @@ mod gpu {
         get().and_then(|workers| workers.first())
             .map(|lock| lock.lock().unwrap_or_else(|e| e.into_inner()).kernels.is_some())
             .unwrap_or(false)
+    }
+
+    pub fn optimizer_ops_self_test() -> Result<(), String> {
+        let mut code = -1i32;
+        let ok = with_kernels(|kernels| {
+            code = unsafe { (kernels.optimizer_ops_self_test)() };
+            code == 0
+        });
+        if ok { Ok(()) }
+        else { Err(format!("CUDA Adam/embedding kernel self-test вернул код {}", code)) }
     }
 
     pub fn kernel_seconds() -> f32 {
@@ -6829,6 +6843,7 @@ fn cuda_kernel_self_test() -> Result<(), String> {
     if !gpu::kernels_available() {
         return Err("native CUDA kernel library не загружена".to_string());
     }
+    gpu::optimizer_ops_self_test()?;
 
     // Global causal softmax and its derivative.
     let (rows, seq, scale) = (11usize, 23usize, 0.17f32);
