@@ -105,6 +105,15 @@ jobs:
               $hash = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLowerInvariant()
               Write-Host "$name : $((Get-Item -LiteralPath $file).Length) bytes SHA256=$hash"
           }
+          foreach ($name in @('agent_corpus.txt', 'math_corpus.txt', 'eng_corpus.txt')) {
+              $source = Join-Path $PWD $name
+              if (-not (Test-Path -LiteralPath $source -PathType Leaf) -or (Get-Item -LiteralPath $source).Length -eq 0) {
+                  throw "Required starter corpus is missing or empty: $name"
+              }
+              Copy-Item -LiteralPath $source -Destination (Join-Path $corpusRoot $name) -Force
+              $hash = (Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash.ToLowerInvariant()
+              Write-Host "$name : $((Get-Item -LiteralPath $source).Length) bytes SHA256=$hash (small seed; sampler weight is capped at 1)"
+          }
           $licenseRoot = Join-Path $corpusRoot 'source-licenses'
           New-Item -ItemType Directory -Force -Path $licenseRoot | Out-Null
           $licenseNames = @('LICENSE', 'LICENSE.md', 'LICENSE-MIT', 'LICENSE-APACHE', 'COPYING', 'NOTICE', 'README.md', 'info.csv')
@@ -205,10 +214,10 @@ jobs:
           $dist = Join-Path $PWD 'dist'
           New-Item -ItemType Directory -Force -Path $dist | Out-Null
           $corpusRoot = Join-Path $dist 'corpus'
-          foreach ($corpusName in @('rus_corpus.txt', 'rust_corpus.txt')) {
+          foreach ($corpusName in @('rus_corpus.txt', 'rust_corpus.txt', 'agent_corpus.txt', 'math_corpus.txt', 'eng_corpus.txt')) {
               $corpusFile = Join-Path $corpusRoot $corpusName
-              if (-not (Test-Path -LiteralPath $corpusFile -PathType Leaf)) {
-                  throw "Required first-run training corpus is missing: $corpusFile"
+              if (-not (Test-Path -LiteralPath $corpusFile -PathType Leaf) -or (Get-Item -LiteralPath $corpusFile).Length -eq 0) {
+                  throw "Required first-run training corpus is missing or empty: $corpusFile"
               }
           }
 
@@ -279,7 +288,7 @@ jobs:
                   if (-not (Test-Path -LiteralPath $file)) { throw "Required package file is missing: $file" }
                   Copy-Item -LiteralPath $file -Destination $package
               }
-              foreach ($corpusName in @('rus_corpus.txt', 'rust_corpus.txt')) {
+              foreach ($corpusName in @('rus_corpus.txt', 'rust_corpus.txt', 'agent_corpus.txt', 'math_corpus.txt', 'eng_corpus.txt')) {
                   Copy-Item -LiteralPath (Join-Path $corpusRoot $corpusName) -Destination $package
               }
               Copy-Item -LiteralPath (Join-Path $corpusRoot 'source-licenses') -Destination $package -Recurse -Force
@@ -369,7 +378,7 @@ jobs:
           name: Vertyshka_AI Windows ${{ github.run_number }}
           body: |
             Автоматическая стабильная Windows x64 сборка из main.
-            Основной профиль — FULL 100M. Installer содержит стартовые русские и Rust-корпуса; пользовательские checkpoint, изменённые корпуса, SFT, memory и workspace не перезаписываются. При первом запуске обучение автоматически продолжается до global step 50 000.
+            Основной профиль — FULL 100M. Installer содержит все пять стартовых корпусов; пользовательские checkpoint, изменённые корпуса, SFT, memory и workspace сохраняются при обновлении и удалении. При первом запуске обучение автоматически продолжается до global step 50 000.
           make_latest: true
           files: |
             dist/Vertyshka_AI-Windows-x64.zip
