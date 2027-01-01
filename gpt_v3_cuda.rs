@@ -4889,26 +4889,30 @@ fn load_data(rust_file: Option<&str>) -> Option<Data> {
         train_weights.push(pretraining_weight(bytes, PRETRAIN_DOMAIN_WEIGHTS[source_index]));
     }
 
-    // Optional sixth domain: curated static + downloaded Russian Wikipedia articles.
-    // It uses the same MorphBPE v6 files as every other corpus and receives its own sampler weight.
-    let knowledge_path = "knowledge_corpus.txt";
-    if let Ok(meta) = fs::metadata(knowledge_path) {
-        if meta.is_file() && meta.len() > 0 {
-            let mut tokens = read_tokens(knowledge_path);
-            if tokens.is_empty() {
-                eprintln!("корпус Wikipedia/knowledge существует, но не дал токенов: {}", knowledge_path);
-                return None;
+    // Optional Wikipedia domains: built-in curated articles and separately attributed live downloads.
+    // Both use the same MorphBPE v6 vocabulary and receive independent sampler entries.
+    for (label, knowledge_path) in [
+        ("Wikipedia/knowledge", "knowledge_corpus.txt"),
+        ("Wikipedia/live", "wiki_live_generated.txt"),
+    ] {
+        if let Ok(meta) = fs::metadata(knowledge_path) {
+            if meta.is_file() && meta.len() > 0 {
+                let mut tokens = read_tokens(knowledge_path);
+                if tokens.is_empty() {
+                    eprintln!("корпус {} существует, но не дал токенов: {}", label, knowledge_path);
+                    return None;
+                }
+                let count = tokens.len();
+                let cut = (count / 50).max(BLOCK + 1);
+                if cut > BLOCK && count.saturating_sub(cut) > BLOCK {
+                    let held_out = tokens.split_off(count - cut);
+                    val.push((label.to_string(), held_out));
+                }
+                println!("Корпус {}: {} train-токенов", label, tokens.len());
+                train.push(repeat_to_window(tokens));
+                train_domains.push(label.to_string());
+                train_weights.push(pretraining_weight(meta.len(), KNOWLEDGE_DOMAIN_WEIGHT));
             }
-            let count = tokens.len();
-            let cut = (count / 50).max(BLOCK + 1);
-            if cut > BLOCK && count.saturating_sub(cut) > BLOCK {
-                let held_out = tokens.split_off(count - cut);
-                val.push(("Wikipedia/knowledge".to_string(), held_out));
-            }
-            println!("Корпус Wikipedia/knowledge: {} train-токенов", tokens.len());
-            train.push(repeat_to_window(tokens));
-            train_domains.push("Wikipedia/knowledge".to_string());
-            train_weights.push(pretraining_weight(meta.len(), KNOWLEDGE_DOMAIN_WEIGHT));
         }
     }
 
