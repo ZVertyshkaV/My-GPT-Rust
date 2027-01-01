@@ -17,7 +17,7 @@ use std::time::Duration;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::cmp::Reverse;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -62,6 +62,47 @@ const MAX_STEPS: usize = 50000;
 // Позволяет остановить обучение командой «стоп» или «выход» из другого потока ввода.
 static STOP_TRAINING: AtomicBool = AtomicBool::new(false);
 static STOP_API: AtomicBool = AtomicBool::new(false);
+
+// Per-step counters for major host fallbacks. A successful cuBLAS matmul does not
+// imply that the surrounding layer ran on the GPU.
+const FB_LINEAR_FWD: usize = 0;
+const FB_LINEAR_BWD: usize = 1;
+const FB_ATTENTION_FWD: usize = 2;
+const FB_ATTENTION_BWD: usize = 3;
+const FB_FFN_FWD: usize = 4;
+const FB_RMSNORM_FWD: usize = 5;
+const FB_RMSNORM_BWD: usize = 6;
+const FB_ROPE: usize = 7;
+const FB_CROSS_ENTROPY: usize = 8;
+const CPU_FALLBACK_KIND_COUNT: usize = 9;
+static CPU_FALLBACKS: [AtomicU64; CPU_FALLBACK_KIND_COUNT] = [
+    AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0),
+    AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0),
+    AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0),
+];
+
+fn record_cpu_fallback(kind: usize) {
+    if let Some(counter) = CPU_FALLBACKS.get(kind) {
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+fn cpu_fallback_snapshot() -> [u64; CPU_FALLBACK_KIND_COUNT] {
+    let mut snapshot = [0u64; CPU_FALLBACK_KIND_COUNT];
+    for (index, counter) in CPU_FALLBACKS.iter().enumerate() {
+        snapshot[index] = counter.load(Ordering::Relaxed);
+    }
+    snapshot
+}
+
+fn cpu_fallback_delta(before: &[u64; CPU_FALLBACK_KIND_COUNT]) -> [u64; CPU_FALLBACK_KIND_COUNT] {
+    let after = cpu_fallback_snapshot();
+    let mut delta = [0u64; CPU_FALLBACK_KIND_COUNT];
+    for index in 0..CPU_FALLBACK_KIND_COUNT {
+        delta[index] = after[index].saturating_sub(before[index]);
+    }
+    delta
+}
 const BRAIN: &str = if MODEL_100M { "brain_v7_100m.bin" } else if POCKET { "brain_v6.bin" } else { "brain_v6_full.bin" };
 const MEMORY: &str = "memory.txt";
 const MERGES_FILE: &str = "vocab_v6.txt";
@@ -3285,8 +3326,11 @@ impl Model {
             let max_start = d.len() - BLOCK - 1;
             let mut sum = 0.0f32;
             let mut used_windows = 0usize;
-            for k in 0..8 {
-                let start = k * max_start / 7;
+            let validation_windows = (max_start + 1).min(8);
+            for k in 0..validation_windows {
+                let start = if validation_windows <= 1 { 0 } else {
+                    k * max_start / (validation_windows - 1)
+                };
                 fill_window_masked(w, d, mask, start);
                 if mask.is_some() && !w.mask[..BLOCK].iter().any(|&m| m > 0.0) {
                     continue;
@@ -3386,6 +3430,8 @@ impl Model {
             let global_window_base = self.t.saturating_mul((BATCH * ACCUM_STEPS) as u64);
             let mut loss = 0.0;
             let mut backprop_seconds = 0.0f32;
+            let mut grad_accum_seconds = 0.0f32;
+            let fallback_before = cpu_fallback_snapshot();
             let gemm_seconds_before = gpu::gemm_seconds();
             let gemm_count_before = gpu::gemm_count();
             let kernel_seconds_before = gpu::kernel_seconds();
@@ -3431,7 +3477,9 @@ impl Model {
                         self.save_report();
                         return false;
                     }
+                    let accumulation_started = Instant::now();
                     optimizer_axpy(1.0 / (BATCH * ACCUM_STEPS) as f32, &w.grad, &mut total);
+                    grad_accum_seconds += accumulation_started.elapsed().as_secs_f32();
                     loss += w.loss / (BATCH * ACCUM_STEPS) as f32;
                 }
             }
@@ -3452,10 +3500,14 @@ impl Model {
                 let cosine = 0.1 + 0.45 * (1.0 + (std::f32::consts::PI * progress).cos());
                 LR * (self.t as f32 / WARMUP).min(1.0) * cosine
             };
-            let optimizer_started = Instant::now();
+            let adam_started = Instant::now();
             let grad_norm = adam(&mut self.p, &total, &mut self.m, &mut self.v, self.t, lr);
+            let adam_seconds = adam_started.elapsed().as_secs_f32();
+            let decay_started = Instant::now();
             decay(&mut self.p, 1.0 - lr * WEIGHT_DECAY);
-            let optimizer_seconds = optimizer_started.elapsed().as_secs_f32();
+            let decay_seconds = decay_started.elapsed().as_secs_f32();
+            let optimizer_seconds = adam_seconds + decay_seconds + grad_accum_seconds;
+            let fallback_delta = cpu_fallback_delta(&fallback_before);
             gpu::invalidate_weights();
             self.loss = loss;
             let step_seconds = clock.elapsed().as_secs_f32().max(1e-6);
@@ -3476,14 +3528,20 @@ impl Model {
             let linear_fallbacks = gpu::linear_cpu_fallback_count().saturating_sub(linear_fallback_before);
             let backprop_cpu_estimate = (backprop_seconds - gemm_seconds - kernel_seconds).max(0.0);
             let stages = &workers[0].stage_timings;
-            eprintln!("step {}/{} (global {}) loss {:.4} grad_norm {:.3e}  {:.1} с/шаг  {:.0} токенов/с  backprop {:.2} с (forward {:.2}; attention fwd {:.2}; FFN {:.2}; backward {:.2}; attention bwd {:.2}; CE {:.2}; GEMM+sync {:.2}; CUDA kernels {:.2}; CPU/прочее ~{:.2}; {} GEMM)  Adam+decay {:.2} с  CPU threads={}",
+            eprintln!("step {}/{} (global {}) loss {:.4} grad_norm {:.3e}  {:.1} с/шаг  {:.0} токенов/с  backprop {:.2} с (forward {:.2}; attention fwd {:.2}; FFN {:.2}; backward {:.2}; attention bwd {:.2}; CE {:.2}; GEMM+sync {:.2}; CUDA kernels {:.2}; CPU/прочее ~{:.2}; {} GEMM)  grad_accum {:.2} с  Adam {:.2} с  decay {:.2} с  CPU threads={}",
                 step, steps, self.t, loss, grad_norm, step_seconds, tokens_per_second,
                 backprop_seconds, stages.forward, stages.attention_forward, stages.ffn_forward, stages.backward,
                 stages.attention_backward, stages.cross_entropy, gemm_seconds, kernel_seconds,
-                backprop_cpu_estimate, gemm_calls, optimizer_seconds, optimizer_threads(TOTAL));
+                backprop_cpu_estimate, gemm_calls, grad_accum_seconds, adam_seconds, decay_seconds, optimizer_threads(TOTAL));
             if step == 1 || step % diagnostic_interval == 0 || step == steps {
-                eprintln!("GPU_IO: H2D {:.1} MiB | D2H {:.1} MiB | stream_sync {} | weight_uploads {} | linear_CPU_fallbacks {}",
+                eprintln!("GPU_IO: H2D {:.1} MiB | D2H {:.1} MiB | stream_sync {} | weight_uploads {} | linear_fwd_CPU_fallbacks {}",
                     h2d_mib, d2h_mib, stream_syncs, weight_uploads, linear_fallbacks);
+                eprintln!("CPU_FALLBACKS: linear_fwd={} linear_bwd={} attention_fwd={} attention_bwd={} ffn_fwd={} rmsnorm_fwd={} rmsnorm_bwd={} rope={} cross_entropy={}",
+                    fallback_delta[FB_LINEAR_FWD], fallback_delta[FB_LINEAR_BWD],
+                    fallback_delta[FB_ATTENTION_FWD], fallback_delta[FB_ATTENTION_BWD],
+                    fallback_delta[FB_FFN_FWD], fallback_delta[FB_RMSNORM_FWD],
+                    fallback_delta[FB_RMSNORM_BWD], fallback_delta[FB_ROPE],
+                    fallback_delta[FB_CROSS_ENTROPY]);
             }
             if step % CHECKPOINT_EVERY == 0 {
                 if !self.save_report() { return false; }
@@ -3967,6 +4025,38 @@ fn pretraining_weight(bytes: u64, base: usize) -> usize {
     if bytes < MIN_CORPUS { 1 } else { base }
 }
 
+fn validation_split_cut(token_count: usize) -> Option<usize> {
+    // Keep at least one full validation window and a modest independent training
+    // slice. Small training slices are repeated only on the train side.
+    let min_validation = BLOCK + 2;
+    let min_training = 512usize;
+    if token_count < min_validation.saturating_add(min_training) {
+        return None;
+    }
+    let desired = (token_count / 50).max(min_validation);
+    Some(desired.min(token_count - min_training))
+}
+
+fn tokenizer_domain_stats(tokens: &[u16]) -> (usize, usize, f64, f64) {
+    let tokenizer = bpe();
+    let mut unique = HashSet::new();
+    let mut merged = 0usize;
+    let mut represented_bytes = 0usize;
+    let mut ordinary = 0usize;
+    for &raw in tokens {
+        let id = raw as usize;
+        if !(BYTE_BASE..VOCAB).contains(&id) { continue; }
+        let piece = &tokenizer.pieces[id];
+        if piece.is_empty() || piece.contains(&0xff) { continue; }
+        ordinary += 1;
+        represented_bytes += piece.len();
+        if id >= MERGE_BASE { merged += 1; }
+        unique.insert(id);
+    }
+    let bytes_per_token = if ordinary == 0 { 0.0 } else { represented_bytes as f64 / ordinary as f64 };
+    let merge_share = if ordinary == 0 { 0.0 } else { merged as f64 * 100.0 / ordinary as f64 };
+    (unique.len(), ordinary, bytes_per_token, merge_share)
+}
 
 fn load_data(rust_file: Option<&str>) -> Option<Data> {
     // Five independent domains. Each corpus is sampled as its own stream so a large
@@ -4009,12 +4099,17 @@ fn load_data(rust_file: Option<&str>) -> Option<Data> {
             return None;
         }
         let count = tokens.len();
-        let cut = count / 50;
-        if cut > BLOCK * 4 {
+        let (unique_tokens, ordinary_tokens, bytes_per_token, merge_share) = tokenizer_domain_stats(&tokens);
+        println!("Tokenizer {}: unique_ids={} ordinary_tokens={} avg_bytes/token={:.3} merged_token_share={:.1}%",
+            label, unique_tokens, ordinary_tokens, bytes_per_token, merge_share);
+        if let Some(cut) = validation_split_cut(count) {
             let held_out = tokens.split_off(count - cut);
-            val.push((label.to_string(), held_out));
+            println!("Validation {}: {} токенов ({}% от исходного потока)", label, held_out.len(),
+                held_out.len() * 100 / count.max(1));
+            val.push(((*label).to_string(), held_out));
         } else {
-            println!("validation для {} отключена: корпус пока слишком мал для независимого окна", label);
+            println!("WARNING: validation для {} невозможна: всего {} токенов; требуется минимум {}. Этот домен не будет оценён отдельно.",
+                label, count, BLOCK + 2 + 512);
         }
         println!("Корпус {}: {} train-токенов", label, tokens.len());
         train.push(repeat_to_window(tokens));
