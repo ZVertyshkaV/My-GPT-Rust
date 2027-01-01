@@ -4972,6 +4972,25 @@ mod tests {
         assert!(!supports_tensor_cores("Unknown CUDA GPU"));
     }
 
+    /// Эталон для tests/torch_parity.py: веса, loss, градиент и веса после Adam.
+    #[test] #[ignore] fn dump_torch_parity() {
+        let mut model = Model::new();
+        let mut w = Work::new(true);
+        let tokens: Vec<usize> = (0..=BLOCK).map(|i| (i * 7919 + 13) % VOCAB).collect();
+        w.idx.extend_from_slice(&tokens[..BLOCK]);
+        w.tgt.extend_from_slice(&tokens[1..]);
+        let dump = |name: &str, x: &[f32]| {
+            let bytes: Vec<u8> = x.iter().flat_map(|v| v.to_le_bytes()).collect();
+            fs::write(format!("parity_{}.f32", name), bytes).unwrap();
+        };
+        dump("p", &model.p);
+        backprop(&model.p, &mut w);
+        dump("grad", &w.grad);
+        dump("loss", &[w.loss]);
+        adam(&mut model.p, &w.grad, &mut model.m, &mut model.v, 1000, LR);
+        decay(&mut model.p, 1.0 - LR * WEIGHT_DECAY);
+        dump("after", &model.p);
+    }
     #[test] fn adam_step() { assert!(t_adam()); }
     #[test] fn adam_parallel_large_vector() { assert!(t_adam_parallel()); }
     #[test] fn assistant_loss_mask() { assert!(t_masked_loss()); }
@@ -6136,6 +6155,28 @@ fn main() {
     }
     if gpu::strict_cuda() && !gpu::kernels_available() {
         eprintln!("ОШИБКА: native CUDA kernels обязательны, но не загружены. Обучение не запущено; проверь nvcc и VERTYSHKA_CUDA_KERNELS.");
+        std::process::exit(1);
+    }
+    // Токены для train_torch.py тем же токенизатором; создаёт стартовый checkpoint, если его нет.
+    if args.iter().any(|a| a == "--tokenize") {
+        for name in ["rust", "rus", "agent", "math", "eng"] {
+            let path = format!("{}_corpus.txt", name);
+            let count = read_tokens(&path).len();
+            println!("{}: {} токенов", path, count);
+            if count == 0 { std::process::exit(1); }
+        }
+        if !std::path::Path::new(BRAIN).exists() {
+            let mut model = Model::new();
+            model.loss = 0.0;
+            if let Err(e) = model.save(BRAIN) {
+                eprintln!("не могу создать {}: {}", BRAIN, e);
+                std::process::exit(1);
+            }
+            println!("создан новый {}", BRAIN);
+        } else if !Model::new().load(BRAIN) {
+            eprintln!("{} не подходит к этой модели или словарю", BRAIN);
+            std::process::exit(1);
+        }
         return;
     }
     if args.iter().any(|a| a == "--cuda-self-test") {
