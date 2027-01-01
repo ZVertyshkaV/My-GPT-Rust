@@ -1994,6 +1994,7 @@ fn linear(w: &[f32], x: &[f32], y: &mut [f32], inp: usize, out: usize) {
     y.fill(0.0);
     let t = x.len() / inp;
     if gpu::mm(gpu::Op::Abt, x, w, y, t, out, inp) { return; }
+    record_cpu_fallback(FB_LINEAR_FWD);
     gpu::record_linear_cpu_fallback();
     if t == 0 || x.len() < t * inp || y.len() < t * out || w.len() < out * inp { return; }
 
@@ -2027,6 +2028,7 @@ fn linear_back(w: &[f32], gw: &mut [f32], x: &[f32], dy: &[f32], dx: &mut [f32],
     if inp == 0 || out == 0 || x.len() % inp != 0 { return; }
     let t = x.len() / inp;
     if gpu::linear_back(w, gw, x, dy, dx, inp, out) { return; }
+    record_cpu_fallback(FB_LINEAR_BWD);
     if t == 0 || x.len() < t * inp || dy.len() < t * out
         || gw.len() < out * inp || dx.len() < t * inp || w.len() < out * inp {
         return;
@@ -2084,6 +2086,7 @@ fn rmsnorm(gamma: &[f32], x: &[f32], hat: &mut [f32], rstd: &mut [f32], y: &mut 
     let dim = gamma.len();
     if dim == 0 || x.len() % dim != 0 { return; }
     if gpu::rmsnorm(gamma, x, hat, rstd, y) { return; }
+    record_cpu_fallback(FB_RMSNORM_FWD);
     let rows = x.len() / dim;
     if hat.len() < x.len() || y.len() < x.len() || rstd.len() < rows { return; }
     let workers = cpu_parallel_workers(rows.saturating_mul(dim), rows);
@@ -2125,6 +2128,7 @@ fn rmsnorm_back(gamma: &[f32], grad: &mut [f32], hat: &[f32], rstd: &[f32], dy: 
     let dim = gamma.len();
     if dim == 0 || dy.len() % dim != 0 { return; }
     if gpu::rmsnorm_back(gamma, grad, hat, rstd, dy, dx) { return; }
+    record_cpu_fallback(FB_RMSNORM_BWD);
     let rows = dy.len() / dim;
     if grad.len() < dim || hat.len() < dy.len() || rstd.len() < rows || dx.len() < dy.len() { return; }
     let workers = cpu_parallel_workers(rows.saturating_mul(dim), rows);
@@ -2210,6 +2214,7 @@ fn rope(x: &mut [f32], table: &[(f32, f32)], sign: f32) {
 /// Поворачивает все головы во всех позициях (строка = heads * HD)
 fn rope_all(x: &mut [f32], table: &[(f32, f32)], heads: usize, sign: f32) {
     if gpu::rope(x, table, heads, HD, sign) { return; }
+    record_cpu_fallback(FB_ROPE);
     let row_width = heads * HD;
     if row_width == 0 || x.len() % row_width != 0 { return; }
     let rows = x.len() / row_width;
@@ -2385,6 +2390,7 @@ fn attention_forward(q: &[f32], k: &[f32], v: &[f32], att: &mut [f32], ao: &mut 
     t: usize, layer: usize, scale: f32, scratch: &mut AttentionScratch) {
     ao.fill(0.0);
     if is_local(layer) && gpu::local_attention_forward(q, k, v, att, ao, t, scale) { return; }
+    let mut cpu_fallback_recorded = false;
     let pair_heads = N_HEAD / N_KV;
     let pair_tokens = pair_heads * t;
     scratch.ensure_forward(pair_tokens, t);
@@ -2431,6 +2437,10 @@ fn attention_forward(q: &[f32], k: &[f32], v: &[f32], att: &mut [f32], ao: &mut 
                 }
             }
         } else {
+            if !cpu_fallback_recorded {
+                record_cpu_fallback(FB_ATTENTION_FWD);
+                cpu_fallback_recorded = true;
+            }
             scores.fill(0.0);
             probs.fill(0.0);
             result.fill(0.0);
@@ -2511,6 +2521,7 @@ fn attention_backward(q: &[f32], k: &[f32], v: &[f32], att: &[f32], dout: &[f32]
     dq: &mut [f32], dk: &mut [f32], dv: &mut [f32], t: usize, layer: usize, scale: f32,
     scratch: &mut AttentionScratch) {
     if is_local(layer) && gpu::local_attention_backward(q, k, v, att, dout, dq, dk, dv, t, scale) { return; }
+    let mut cpu_fallback_recorded = false;
     let pair_heads = N_HEAD / N_KV;
     let pair_tokens = pair_heads * t;
     scratch.ensure_backward(pair_tokens, t);
@@ -2566,6 +2577,10 @@ fn attention_backward(q: &[f32], k: &[f32], v: &[f32], att: &[f32], dout: &[f32]
         }
 
         // CPU reference: each Q head writes private dK/dV buffers; reduce into the shared KV head after join.
+        if !cpu_fallback_recorded {
+            record_cpu_fallback(FB_ATTENTION_BWD);
+            cpu_fallback_recorded = true;
+        }
         dq_pair.fill(0.0);
         pair_dk.fill(0.0);
         pair_dv.fill(0.0);
@@ -2701,6 +2716,7 @@ fn forward(p: &[f32], w: &mut Work) {
             &mut c.gate[..t * F], &mut c.up[..t * F], &mut c.act[..t * F],
             &mut w.tmp[..n], t, CLAMP);
         if !ffn_gpu {
+            record_cpu_fallback(FB_FFN_FWD);
             rmsnorm(&p[o.norm2..o.norm2 + D], &w.x[..n], &mut c.hat2, &mut c.rstd2, &mut c.n2);
             linear(&p[o.gate..o.gate + 2 * F * D], &c.n2[..n],
                 &mut w.logits[..t * 2 * F], D, 2 * F);
@@ -2747,6 +2763,7 @@ fn cross_entropy(logits: &[f32], targets: &[usize], dl: &mut [f32], weight: f32)
 fn cross_entropy_masked(logits: &[f32], targets: &[usize], dl: &mut [f32], mask: &[f32], weight: f32) -> f32 {
     let t = targets.len();
     if let Some(loss) = gpu::cross_entropy_masked(logits, targets, dl, mask, weight) { return loss; }
+    record_cpu_fallback(FB_CROSS_ENTROPY);
     dl.fill(0.0);
     let active: f32 = mask.iter().take(t).map(|&m| m.clamp(0.0, 1.0)).sum();
     if active <= 0.0 { return 0.0; }
