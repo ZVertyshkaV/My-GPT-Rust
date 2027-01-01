@@ -3379,8 +3379,11 @@ impl Model {
             }
             // Sampling depends on the global step, so resuming does not replay the initial windows.
             let mut sample_rng = Rng(self.t.wrapping_add(0x9e3779b97f4a7c15).max(1));
-            let mut turn = ((self.t % MEMORY_EVERY as u64) as usize * BATCH * ACCUM_STEPS) % MEMORY_EVERY;
             total.fill(0.0);
+            let mut domain_windows = vec![0usize; data.len()];
+            let mut domain_tokens = vec![0usize; data.len()];
+            let schedule = if set.sft { Vec::new() } else { weighted_round_robin(&set.train_weights) };
+            let global_window_base = self.t.saturating_mul((BATCH * ACCUM_STEPS) as u64);
             let mut loss = 0.0;
             let mut backprop_seconds = 0.0f32;
             let gemm_seconds_before = gpu::gemm_seconds();
@@ -3396,15 +3399,15 @@ impl Model {
             for w in workers.iter_mut() { w.stage_timings.reset(); }
             for _micro in 0..ACCUM_STEPS {
                 for w in workers.iter_mut() {
-                    let slot = turn % MEMORY_EVERY;
-                    let src = if set.sft { 0 } else if data.len() > 2 && slot == MEMORY_EVERY - 1 {
-                        2
-                    } else if slot >= MEMORY_EVERY * 3 / 4 {
+                    let window_ordinal = domain_windows.iter().sum::<usize>() as u64;
+                    let src = if set.sft {
                         0
                     } else {
-                        1
+                        let schedule_pos = ((global_window_base + window_ordinal) % schedule.len() as u64) as usize;
+                        schedule[schedule_pos]
                     };
-                    turn += 1;
+                    domain_windows[src] += 1;
+                    domain_tokens[src] += BLOCK;
                     let d = &data[src];
                     if let Some(mask) = set.train_masks.get(src).and_then(|m| m.as_deref()) {
                         let supervised = &set.sft_positions;
@@ -3457,6 +3460,12 @@ impl Model {
             self.loss = loss;
             let step_seconds = clock.elapsed().as_secs_f32().max(1e-6);
             let tokens_per_second = (BATCH * ACCUM_STEPS * BLOCK) as f32 / step_seconds;
+            if !set.sft {
+                let domains = set.train_domains.iter().enumerate().map(|(i, name)| {
+                    format!("{}: {} окон / {} токенов", name, domain_windows[i], domain_tokens[i])
+                }).collect::<Vec<_>>().join("; ");
+                eprintln!("DOMAIN_SAMPLING global_step={} {}", self.t, domains);
+            }
             let gemm_seconds = (gpu::gemm_seconds() - gemm_seconds_before).max(0.0);
             let gemm_calls = gpu::gemm_count().saturating_sub(gemm_count_before);
             let kernel_seconds = (gpu::kernel_seconds() - kernel_seconds_before).max(0.0);
@@ -3922,11 +3931,42 @@ fn repeat_to_window(mut v: Vec<u16>) -> Vec<u16> {
 struct Data {
     train: Vec<Vec<u16>>,
     train_masks: Vec<Option<Vec<u8>>>, // Some(mask): 1 только на target-токенах assistant
+    train_domains: Vec<String>,
+    train_weights: Vec<usize>,
     sft_positions: Vec<u32>,
     val: Vec<(String, Vec<u16>)>,
     val_masks: Vec<Option<Vec<u8>>>,
     sft: bool,
 }
+
+// Smooth weighted round-robin: deterministic cycle, independent of process lifetime.
+// A small (<1 MiB) corpus is capped at weight 1 to avoid memorizing tiny seed files.
+fn weighted_round_robin(weights: &[usize]) -> Vec<usize> {
+    let weights: Vec<usize> = weights.iter().map(|&w| w.max(1)).collect();
+    let total: usize = weights.iter().sum();
+    let mut current = vec![0isize; weights.len()];
+    let mut schedule = Vec::with_capacity(total);
+    for _ in 0..total {
+        let mut selected = 0usize;
+        for i in 0..weights.len() {
+            current[i] += weights[i] as isize;
+            if current[i] > current[selected] { selected = i; }
+        }
+        current[selected] -= total as isize;
+        schedule.push(selected);
+    }
+    schedule
+}
+
+fn weighted_source_for_window(weights: &[usize], global_window: u64) -> usize {
+    let schedule = weighted_round_robin(weights);
+    schedule[(global_window % schedule.len() as u64) as usize]
+}
+
+fn pretraining_weight(bytes: u64, base: usize) -> usize {
+    if bytes < MIN_CORPUS { 1 } else { base }
+}
+
 
 fn load_data(rust_file: Option<&str>) -> Option<Data> {
     // Five independent domains. Each corpus is sampled as its own stream so a large
@@ -3957,8 +3997,12 @@ fn load_data(rust_file: Option<&str>) -> Option<Data> {
         }
     }
     let mut train: Vec<Vec<u16>> = Vec::with_capacity(sources.len() + 1);
+    let mut train_domains = Vec::with_capacity(sources.len() + 1);
+    let mut train_weights = Vec::with_capacity(sources.len() + 1);
+    let base_weights = [20usize, 20, 8, 8, 8];
     let mut val: Vec<(String, Vec<u16>)> = Vec::new();
-    for (label, path) in sources {
+    for (source_index, (label, path)) in sources.iter().enumerate() {
+        let bytes = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
         let mut tokens = read_tokens(path);
         if tokens.is_empty() {
             println!("корпус {} не дал токенов: {}", label, path);
@@ -3974,21 +4018,25 @@ fn load_data(rust_file: Option<&str>) -> Option<Data> {
         }
         println!("Корпус {}: {} train-токенов", label, tokens.len());
         train.push(repeat_to_window(tokens));
+        train_domains.push((*label).to_string());
+        train_weights.push(pretraining_weight(bytes, base_weights[source_index]));
     }
     if let Ok(mem) = fs::read_to_string(MEMORY) {
         if !mem.trim().is_empty() {
             let memory_tokens: Vec<u16> = encode(&mem).iter().map(|&i| i as u16).collect();
-            if memory_tokens.len() >= BLOCK + 1 {
-                train.push(memory_tokens);
-            } else {
-                println!("memory.txt пока слишком короткий для отдельного окна обучения; он сохранён, но пока не используется");
+            if !memory_tokens.is_empty() {
+                // Short memory files are repeated to one training window and still get
+                // only one sampler slot per cycle, never a corpus-sized weight.
+                train.push(repeat_to_window(memory_tokens));
+                train_domains.push("memory".to_string());
+                train_weights.push(1);
             }
         }
     }
     let train_masks = vec![None; train.len()];
     let val_masks = vec![None; val.len()];
-    println!("Активны 5 доменов: Rust, русский, агент, математика, английский.");
-    Some(Data { train, train_masks, sft_positions: Vec::new(), val, val_masks, sft: false })
+    println!("Активные домены и веса окон: {:?}", train_domains.iter().zip(&train_weights).collect::<Vec<_>>());
+    Some(Data { train, train_masks, train_domains, train_weights, sft_positions: Vec::new(), val, val_masks, sft: false })
 }
 
 /// Окно: вход d[start..start+BLOCK], цель сдвинута на 1
@@ -4294,6 +4342,8 @@ fn load_sft_data(path: &str) -> Option<Data> {
     Some(Data {
         train: vec![train_tokens],
         train_masks: vec![Some(train_mask)],
+        train_domains: vec!["SFT".to_string()],
+        train_weights: vec![1],
         sft_positions,
         val,
         val_masks,
@@ -5120,8 +5170,31 @@ fn t_model() -> bool {
     shape && grad && w.loss.is_finite()
 }
 
+fn t_weighted_sampler() -> bool {
+    let weights = [20usize, 20, 8, 8, 8];
+    let schedule = weighted_round_robin(&weights);
+    if schedule.len() != 64 { return false; }
+    let mut counts = [0usize; 5];
+    for &source in &schedule { counts[source] += 1; }
+    counts == [20, 20, 8, 8, 8]
+        && (0..schedule.len() as u64).all(|step| weighted_source_for_window(&weights, step) == schedule[step as usize])
+        && (0..schedule.len() as u64).all(|step| weighted_source_for_window(&weights, step + 64) == schedule[step as usize])
+        && schedule.iter().all(|&source| source < 5)
+}
+
+fn t_sampler_small_and_memory() -> bool {
+    let base = [20usize, 20, 8, 8, 8];
+    let effective: Vec<usize> = base.iter().enumerate()
+        .map(|(i, &weight)| pretraining_weight(if i == 2 || i == 3 || i == 4 { 15 * 1024 } else { 8 * 1024 * 1024 }, weight))
+        .chain(std::iter::once(1usize)) // connected memory.txt
+        .collect();
+    effective == [20, 20, 1, 1, 1, 1]
+        && weighted_round_robin(&effective).len() == 44
+        && weighted_round_robin(&effective).iter().any(|&source| source == 5)
+}
+
 fn self_test() -> bool {
-    let tests: [(&str, fn() -> bool); 22] = [
+    let tests: [(&str, fn() -> bool); 24] = [
         ("tokenizer", t_tokenizer), ("generation tokens", t_generation_tokens), ("pre-tokenizer bounds", t_pre_tokenizer),
         ("parameter count", t_parameter_count), ("50M->100M padding copy", t_padded_matrix_copy), ("morph", t_morph),
         ("rmsnorm", t_rmsnorm), ("rope", t_rope), ("softmax", t_softmax),
@@ -5133,6 +5206,8 @@ fn self_test() -> bool {
         ("checkpoint source filename guard", t_checkpoint_source_name_guard), ("FULL GGUF manifest", t_full_gguf_manifest),
         ("KV cache equivalence", t_kv_cache_equivalence),
         ("training quality review schedule", t_quality_review_schedule),
+        ("weighted sampler weights and resume", t_weighted_sampler),
+        ("small corpus weight cap and memory weight", t_sampler_small_and_memory),
         ("attention forward+backward", t_attention),
     ];
     let mut all = true;
@@ -5176,6 +5251,8 @@ mod tests {
     #[test] fn full_gguf_tensor_manifest_covers_all_weights() { assert!(t_full_gguf_manifest()); }
     #[test] fn kv_cache_equivalence() { assert!(t_kv_cache_equivalence()); }
     #[test] fn training_quality_review_schedule() { assert!(t_quality_review_schedule()); }
+    #[test] fn weighted_sampler_weights_and_resume() { assert!(t_weighted_sampler()); }
+    #[test] fn sampler_small_corpus_and_memory_weight() { assert!(t_sampler_small_and_memory()); }
     #[test] fn attention() { assert!(t_attention()); }
     #[test] fn api_requires_loopback_host_and_rejects_origin() {
         assert!(local_request_headers_allowed("POST /health HTTP/1.1\r\nHost: 127.0.0.1:8000\r\n\r\n"));
