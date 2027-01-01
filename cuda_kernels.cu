@@ -717,11 +717,13 @@ __global__ void adam_update_kernel(float* params, const float* grad, float* m,
 extern "C" VERTYSHKA_EXPORT int vk_adam_step(
     float* device_params, float* host_params, const float* host_grad,
     const float* host_m, const float* host_v, const int* host_ranges,
-    int range_count, size_t n, float lr, float bc1, float bc2,
+    int range_count, const int* host_sync_ranges, int sync_range_count,
+    size_t n, float lr, float bc1, float bc2,
     float beta1, float beta2, float eps, float decay_factor, int reset_state,
     void* stream_ptr, float* host_norm) {
     if (!device_params || !host_params || !host_grad || !host_m || !host_v ||
-        !host_ranges || range_count <= 0 || n == 0 || !stream_ptr || !host_norm)
+        !host_ranges || range_count <= 0 || !host_sync_ranges || sync_range_count <= 0 ||
+        n == 0 || !stream_ptr || !host_norm)
         return (int)cudaErrorInvalidValue;
     std::lock_guard<std::mutex> lock(adam_gate);
     cudaStream_t caller_stream = reinterpret_cast<cudaStream_t>(stream_ptr);
@@ -759,8 +761,16 @@ extern "C" VERTYSHKA_EXPORT int vk_adam_step(
         adam_ranges_buffer, range_count, n, lr, bc1, bc2, beta1, beta2, eps, decay_factor);
     if ((e = (int)cudaGetLastError())) return e;
 
-    if ((e = (int)cudaMemcpyAsync(host_params, device_params, n * sizeof(float),
-        cudaMemcpyDeviceToHost, caller_stream))) return e;
+    // Only host-side lookups (embedding table and normalization vectors) are mirrored
+    // after each step. Matrix weights remain authoritative in the persistent VRAM buffer.
+    for (int r = 0; r < sync_range_count; ++r) {
+        const int begin = host_sync_ranges[2 * r];
+        const int end = host_sync_ranges[2 * r + 1];
+        if (begin < 0 || end <= begin || (size_t)end > n)
+            return (int)cudaErrorInvalidValue;
+        if ((e = (int)cudaMemcpyAsync(host_params + begin, device_params + begin,
+            (size_t)(end - begin) * sizeof(float), cudaMemcpyDeviceToHost, caller_stream))) return e;
+    }
     if ((e = (int)cudaMemcpyAsync(host_norm, adam_stats_buffer, sizeof(float),
         cudaMemcpyDeviceToHost, caller_stream))) return e;
     if ((e = (int)cudaStreamSynchronize(caller_stream))) return e;
