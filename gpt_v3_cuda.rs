@@ -69,6 +69,33 @@ const TOKENS_FILE: &str = "tokens_v5.txt";
 const PLAN_STEPS: f32 = 50000.0; // график для увеличенного числа токенов на шаг
 const WARMUP: f32 = 500.0;
 const WEIGHT_DECAY: f32 = 0.05;
+const QUALITY_REVIEW_EVERY: u64 = 50;
+const QUALITY_REVIEW_QUESTIONS: [&str; 8] = [
+    "Привет! Поздоровайся и коротко представься.",
+    "Какой сегодня день недели и какая дата? Если у тебя нет доступа к актуальной дате, честно скажи, что не знаешь.",
+    "Сколько будет 17 × 23? Покажи короткое вычисление.",
+    "Объясни простыми словами, что такое переменная в Rust. Приведи короткий пример.",
+    "Напиши короткую функцию на Rust, которая складывает два числа i32.",
+    "Чем отличаются Vec<T> и &[T] в Rust? Ответь кратко.",
+    "Объясни, зачем нужны тесты в программе. Ответь ровно тремя предложениями.",
+    "Если ты не уверен в факте, как должен поступить полезный ассистент?"
+];
+
+fn quality_review_question(global_step: u64) -> &'static str {
+    let slot = global_step
+        .checked_div(QUALITY_REVIEW_EVERY)
+        .unwrap_or(0)
+        .saturating_sub(1) as usize;
+    QUALITY_REVIEW_QUESTIONS[slot % QUALITY_REVIEW_QUESTIONS.len()]
+}
+
+fn t_quality_review_schedule() -> bool {
+    QUALITY_REVIEW_QUESTIONS.len() == 8
+        && QUALITY_REVIEW_QUESTIONS.iter().all(|q| !q.trim().is_empty())
+        && quality_review_question(QUALITY_REVIEW_EVERY) == QUALITY_REVIEW_QUESTIONS[0]
+        && quality_review_question(QUALITY_REVIEW_EVERY * 2) == QUALITY_REVIEW_QUESTIONS[1]
+        && quality_review_question(QUALITY_REVIEW_EVERY * 9) == QUALITY_REVIEW_QUESTIONS[0]
+}
 const MIN_CORPUS: u64 = 1024 * 1024; // меньше этого словарь строить нельзя
 const BPE_BYTES: u64 = 8 * 1024 * 1024; // сколько корпуса читать для словаря
 const SPECIAL: usize = 6;
@@ -3388,6 +3415,37 @@ impl Model {
                     break;
                 }
             }
+            // The desktop app gets one live quality sample per 50 GLOBAL steps.
+            // This is evaluation only: it never adds generated text to the training
+            // corpus or changes the optimizer/checkpoint format.
+            if self.t > 0
+                && self.t % QUALITY_REVIEW_EVERY == 0
+                && std::env::var_os("VERTYSHKA_GUI").is_some()
+            {
+                let question = quality_review_question(self.t);
+                let prompt = format!(
+                    "{}### user:\n{}\n### assistant:\n",
+                    local_tools_system_prompt(),
+                    question
+                );
+                println!("__VERTYSHKA_QUALITY_BEGIN__:{}", self.t);
+                println!("__VERTYSHKA_QUALITY_PROMPT__:{}", question);
+                println!("__VERTYSHKA_QUALITY_ANSWER_BEGIN__");
+                let generated = self.generate(&encode(&prompt), 64, 0.3, 20);
+                let answer = decode(&generated);
+                if answer.trim().is_empty() {
+                    println!("(Модель не сгенерировала ответ.)");
+                } else {
+                    println!("{}", answer);
+                }
+                println!("__VERTYSHKA_QUALITY_ANSWER_END__");
+                let _ = io::stdout().flush();
+                if gpu::execution_failed() {
+                    eprintln!("CUDA ошибка во время контрольной генерации. Останавливаю обучение и сохраняю последний корректный шаг {}.", self.t);
+                    self.save_report();
+                    return false;
+                }
+            }
             clock = Instant::now();
         }
         eprintln!();
@@ -4898,7 +4956,7 @@ fn t_model() -> bool {
 }
 
 fn self_test() -> bool {
-    let tests: [(&str, fn() -> bool); 20] = [
+    let tests: [(&str, fn() -> bool); 21] = [
         ("tokenizer", t_tokenizer), ("generation tokens", t_generation_tokens),
         ("parameter count", t_parameter_count), ("50M->100M padding copy", t_padded_matrix_copy), ("morph", t_morph),
         ("rmsnorm", t_rmsnorm), ("rope", t_rope), ("softmax", t_softmax),
@@ -4909,6 +4967,7 @@ fn self_test() -> bool {
         ("workspace search query guard", t_workspace_search_query_guard),
         ("checkpoint source filename guard", t_checkpoint_source_name_guard), ("FULL GGUF manifest", t_full_gguf_manifest),
         ("KV cache equivalence", t_kv_cache_equivalence),
+        ("training quality review schedule", t_quality_review_schedule),
         ("attention forward+backward", t_attention),
     ];
     let mut all = true;
@@ -4950,6 +5009,7 @@ mod tests {
     #[test] fn checkpoint_source_name_guard() { assert!(t_checkpoint_source_name_guard()); }
     #[test] fn full_gguf_tensor_manifest_covers_all_weights() { assert!(t_full_gguf_manifest()); }
     #[test] fn kv_cache_equivalence() { assert!(t_kv_cache_equivalence()); }
+    #[test] fn training_quality_review_schedule() { assert!(t_quality_review_schedule()); }
     #[test] fn attention() { assert!(t_attention()); }
     #[test] fn api_requires_loopback_host_and_rejects_origin() {
         assert!(local_request_headers_allowed("POST /health HTTP/1.1\r\nHost: 127.0.0.1:8000\r\n\r\n"));

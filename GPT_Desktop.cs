@@ -35,6 +35,10 @@ namespace GPTDesktop
         private const string ChatBegin = "__VERTYSHKA_CHAT_BEGIN__";
         private const string ChatEnd = "__VERTYSHKA_CHAT_END__";
         private const string EventPrefix = "__VERTYSHKA_EVENT__:";
+        private const string QualityBeginPrefix = "__VERTYSHKA_QUALITY_BEGIN__:";
+        private const string QualityPromptPrefix = "__VERTYSHKA_QUALITY_PROMPT__:";
+        private const string QualityAnswerBegin = "__VERTYSHKA_QUALITY_ANSWER_BEGIN__";
+        private const string QualityAnswerEnd = "__VERTYSHKA_QUALITY_ANSWER_END__";
 
         private readonly string baseDir = AppDomain.CurrentDomain.BaseDirectory;
         private readonly bool fullMode;
@@ -47,6 +51,7 @@ namespace GPTDesktop
         private readonly List<Button> navigation = new List<Button>();
         private readonly List<Label> fileRows = new List<Label>();
         private readonly StringBuilder pendingAssistant = new StringBuilder();
+        private readonly StringBuilder pendingQualityAnswer = new StringBuilder();
         private readonly System.Windows.Forms.Timer uiTimer = new System.Windows.Forms.Timer();
 
         private Panel pageHost;
@@ -63,6 +68,12 @@ namespace GPTDesktop
         private TextBox sftFile;
         private ProgressBar trainingProgress;
         private Label trainingInfo;
+        private Panel qualityReviewCard;
+        private Label qualityReviewStepLabel;
+        private Label qualityReviewPromptLabel;
+        private RichTextBox qualityReviewAnswer;
+        private TextBox qualityReviewCorrection;
+        private FlowLayoutPanel qualityReviewButtons;
         private Label engineBadge;
         private Label gpuBadge;
         private Label gpuDetails;
@@ -74,6 +85,11 @@ namespace GPTDesktop
         private bool closing;
         private bool closeAllowed;
         private bool capturingAssistant;
+        private bool capturingQualityAnswer;
+        private bool qualityReviewPending;
+        private long pendingQualityStep;
+        private string pendingQualityPrompt = "";
+        private string pendingQualityText = "";
         private bool trainingActive;
         private int requestedSteps;
         private long lastGlobalStep;
@@ -348,6 +364,78 @@ namespace GPTDesktop
             summary.Controls.Add(trainingProgress);
             stack.Controls.Add(summary);
 
+            qualityReviewCard = MakeCard();
+            qualityReviewCard.Height = 374;
+            qualityReviewCard.Visible = false;
+            qualityReviewCard.Controls.Add(MakeLabel("Проверка качества ответа", 12F, FontStyle.Bold, TextMain));
+
+            qualityReviewStepLabel = MakeLabel("Контрольный шаг", 9F, FontStyle.Bold, Accent);
+            qualityReviewStepLabel.Location = new Point(16, 40);
+            qualityReviewStepLabel.AutoSize = true;
+            qualityReviewCard.Controls.Add(qualityReviewStepLabel);
+
+            qualityReviewCard.Controls.Add(MakeLabel("Вопрос модели", 9F, FontStyle.Bold, TextMuted).WithLocation(16, 66));
+            qualityReviewPromptLabel = MakeLabel("", 10F, FontStyle.Regular, TextMain);
+            qualityReviewPromptLabel.Location = new Point(16, 87);
+            qualityReviewPromptLabel.Size = new Size(700, 40);
+            qualityReviewPromptLabel.Anchor = AnchorStyles.Left | AnchorStyles.Right | AnchorStyles.Top;
+            qualityReviewCard.Controls.Add(qualityReviewPromptLabel);
+
+            qualityReviewCard.Controls.Add(MakeLabel("Ответ Vertyshka_AI", 9F, FontStyle.Bold, TextMuted).WithLocation(16, 132));
+            qualityReviewAnswer = new RichTextBox();
+            qualityReviewAnswer.Location = new Point(16, 153);
+            qualityReviewAnswer.Size = new Size(700, 82);
+            qualityReviewAnswer.Anchor = AnchorStyles.Left | AnchorStyles.Right | AnchorStyles.Top;
+            qualityReviewAnswer.ReadOnly = true;
+            qualityReviewAnswer.WordWrap = true;
+            qualityReviewAnswer.ScrollBars = RichTextBoxScrollBars.Vertical;
+            qualityReviewAnswer.BorderStyle = BorderStyle.FixedSingle;
+            qualityReviewAnswer.BackColor = CardAlt;
+            qualityReviewAnswer.ForeColor = TextMain;
+            qualityReviewAnswer.Font = new Font("Segoe UI", 9.5F);
+            qualityReviewCard.Controls.Add(qualityReviewAnswer);
+
+            qualityReviewCard.Controls.Add(MakeLabel("Как лучше ответить? (необязательно; исправление попадёт в SFT)", 9F, FontStyle.Bold, TextMuted).WithLocation(16, 242));
+            qualityReviewCorrection = new TextBox();
+            qualityReviewCorrection.Location = new Point(16, 263);
+            qualityReviewCorrection.Size = new Size(700, 48);
+            qualityReviewCorrection.Anchor = AnchorStyles.Left | AnchorStyles.Right | AnchorStyles.Top;
+            qualityReviewCorrection.Multiline = true;
+            qualityReviewCorrection.AcceptsReturn = true;
+            qualityReviewCorrection.ScrollBars = ScrollBars.Vertical;
+            qualityReviewCorrection.MaxLength = 10000;
+            qualityReviewCorrection.BorderStyle = BorderStyle.FixedSingle;
+            qualityReviewCorrection.BackColor = CardAlt;
+            qualityReviewCorrection.ForeColor = TextMain;
+            qualityReviewCorrection.Font = new Font("Segoe UI", 9F);
+            qualityReviewCard.Controls.Add(qualityReviewCorrection);
+
+            qualityReviewButtons = new FlowLayoutPanel();
+            qualityReviewButtons.Location = new Point(16, 318);
+            qualityReviewButtons.Size = new Size(700, 42);
+            qualityReviewButtons.Anchor = AnchorStyles.Left | AnchorStyles.Right | AnchorStyles.Top;
+            qualityReviewButtons.WrapContents = false;
+            qualityReviewButtons.BackColor = CardBg;
+            var qualityLike = MakeButton("👍 Нравится", Green, delegate { CompleteQualityReview("like"); });
+            qualityLike.Width = 142;
+            var qualityDislike = MakeButton("👎 Не нравится", Red, delegate { CompleteQualityReview("dislike"); });
+            qualityDislike.Width = 160;
+            var qualitySkip = MakeButton("Пропустить", CardAlt, delegate { CompleteQualityReview("skipped"); });
+            qualitySkip.Width = 126;
+            qualityReviewButtons.Controls.Add(qualityLike);
+            qualityReviewButtons.Controls.Add(qualityDislike);
+            qualityReviewButtons.Controls.Add(qualitySkip);
+            qualityReviewCard.Controls.Add(qualityReviewButtons);
+            qualityReviewCard.Resize += delegate
+            {
+                int width = Math.Max(440, qualityReviewCard.ClientSize.Width - 32);
+                qualityReviewPromptLabel.Width = width;
+                qualityReviewAnswer.Width = width;
+                qualityReviewCorrection.Width = width;
+                qualityReviewButtons.Width = width;
+            };
+            stack.Controls.Add(qualityReviewCard);
+
             var raw = MakeCard();
             raw.Height = 150;
             raw.Controls.Add(MakeLabel("Предобучение на корпусах", 12F, FontStyle.Bold, TextMain));
@@ -411,6 +499,23 @@ namespace GPTDesktop
             rollback.Location = new Point(16, 117);
             rollback.Size = new Size(235, 34);
             sft.Controls.Add(rollback);
+            var useQualitySft = MakeButton("SFT по оценкам", CardAlt, delegate
+            {
+                string feedbackSft = Path.Combine(baseDir, "quality_feedback_sft.jsonl");
+                if (!File.Exists(feedbackSft))
+                {
+                    MessageBox.Show("Пока нет положительных оценок или исправленных ответов. Сначала оцени несколько контрольных ответов во время обучения.",
+                        "SFT по отзывам", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                }
+                else
+                {
+                    sftFile.Text = "quality_feedback_sft.jsonl";
+                    AppendConsole("Выбран отдельный SFT-набор из оценок: " + feedbackSft, Green);
+                }
+            });
+            useQualitySft.Location = new Point(265, 117);
+            useQualitySft.Size = new Size(190, 34);
+            sft.Controls.Add(useQualitySft);
             stack.Controls.Add(sft);
 
             var controls = MakeCard();
@@ -1233,6 +1338,37 @@ namespace GPTDesktop
             while (normalized.StartsWith(">", StringComparison.Ordinal))
                 normalized = normalized.Substring(1).TrimStart();
 
+            if (normalized.StartsWith(QualityBeginPrefix, StringComparison.Ordinal))
+            {
+                long.TryParse(normalized.Substring(QualityBeginPrefix.Length), out pendingQualityStep);
+                return true;
+            }
+            if (normalized.StartsWith(QualityPromptPrefix, StringComparison.Ordinal))
+            {
+                pendingQualityPrompt = normalized.Substring(QualityPromptPrefix.Length);
+                return true;
+            }
+            if (normalized == QualityAnswerBegin)
+            {
+                capturingQualityAnswer = true;
+                pendingQualityAnswer.Length = 0;
+                return true;
+            }
+            if (capturingQualityAnswer)
+            {
+                if (normalized == QualityAnswerEnd)
+                {
+                    capturingQualityAnswer = false;
+                    ShowQualityReview(
+                        pendingQualityStep,
+                        pendingQualityPrompt,
+                        pendingQualityAnswer.ToString().TrimEnd('\r', '\n'));
+                    return true;
+                }
+                pendingQualityAnswer.AppendLine(line);
+                return true;
+            }
+
             if (normalized == ChatBegin)
             {
                 capturingAssistant = true;
@@ -1285,6 +1421,155 @@ namespace GPTDesktop
                 SetTrainingInfo("Сессия обучения завершена. Checkpoint сохранён движком.", Green);
                 RefreshFiles();
             }
+        }
+
+        private void ShowQualityReview(long globalStep, string prompt, string answer)
+        {
+            if (IsDisposed || !IsHandleCreated || closing) return;
+            if (InvokeRequired)
+            {
+                try { BeginInvoke((MethodInvoker)delegate { ShowQualityReview(globalStep, prompt, answer); }); } catch { }
+                return;
+            }
+
+            // Keep the UI to one visible card. An unanswered older sample is
+            // explicitly recorded as skipped rather than silently overwritten.
+            if (qualityReviewPending) CompleteQualityReview("skipped");
+
+            pendingQualityStep = globalStep;
+            pendingQualityPrompt = prompt ?? "";
+            pendingQualityText = answer ?? "";
+            qualityReviewPending = true;
+
+            qualityReviewStepLabel.Text = "Контрольная проверка · global step " + globalStep.ToString("N0");
+            qualityReviewPromptLabel.Text = pendingQualityPrompt;
+            qualityReviewAnswer.Text = pendingQualityText.Length == 0 ? "(Пустой ответ)" : pendingQualityText;
+            qualityReviewAnswer.SelectionStart = 0;
+            qualityReviewAnswer.SelectionLength = 0;
+            qualityReviewCorrection.Clear();
+            qualityReviewCard.Visible = true;
+            ShowPage("Обучение");
+            SetTrainingInfo("Оцени ответ модели на шаге " + globalStep.ToString("N0") + ". Оценка сохранится отдельно от checkpoint.", Accent);
+            qualityReviewCard.BringToFront();
+        }
+
+        private string EscapeQualityJson(string value)
+        {
+            if (value == null) return "";
+            var escaped = new StringBuilder(value.Length + 16);
+            foreach (char ch in value)
+            {
+                switch (ch)
+                {
+                    case '\\': escaped.Append("\\\\"); break;
+                    case '"': escaped.Append("\\\""); break;
+                    case '\b': escaped.Append("\\b"); break;
+                    case '\f': escaped.Append("\\f"); break;
+                    case '\n': escaped.Append("\\n"); break;
+                    case '\r': escaped.Append("\\r"); break;
+                    case '\t': escaped.Append("\\t"); break;
+                    default:
+                        if (ch < 0x20)
+                        {
+                            escaped.Append("\\u");
+                            escaped.Append(((int)ch).ToString("x4", CultureInfo.InvariantCulture));
+                        }
+                        else
+                        {
+                            escaped.Append(ch);
+                        }
+                        break;
+                }
+            }
+            return escaped.ToString();
+        }
+
+        private void AppendQualityJsonLine(string path, string json)
+        {
+            using (var stream = new FileStream(path, FileMode.Append, FileAccess.Write, FileShare.Read))
+            using (var writer = new StreamWriter(stream, new UTF8Encoding(false)))
+            {
+                writer.WriteLine(json);
+                writer.Flush();
+                stream.Flush(true);
+            }
+        }
+
+        private void CompleteQualityReview(string rating)
+        {
+            if (!qualityReviewPending) return;
+
+            string correction = qualityReviewCorrection == null ? "" : qualityReviewCorrection.Text.Trim();
+            string profile = model100m ? "FULL_100M" : (fullMode ? "FULL_50M" : "POCKET_50M");
+            string createdUtc = DateTime.UtcNow.ToString("o", CultureInfo.InvariantCulture);
+            string feedbackPath = Path.Combine(baseDir, "quality_feedback.jsonl");
+            string rawRecord = "{"
+                + "\"schema\":\"vertyshka-quality-v1\","
+                + "\"created_utc\":\"" + EscapeQualityJson(createdUtc) + "\","
+                + "\"model\":\"" + profile + "\","
+                + "\"global_step\":" + pendingQualityStep.ToString(CultureInfo.InvariantCulture) + ","
+                + "\"rating\":\"" + EscapeQualityJson(rating) + "\","
+                + "\"prompt\":\"" + EscapeQualityJson(pendingQualityPrompt) + "\","
+                + "\"answer\":\"" + EscapeQualityJson(pendingQualityText) + "\","
+                + "\"correction\":\"" + EscapeQualityJson(correction) + "\""
+                + "}";
+
+            try
+            {
+                AppendQualityJsonLine(feedbackPath, rawRecord);
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(
+                    "Не удалось сохранить оценку. Карточка оставлена открытой.\r\n" + ex.Message,
+                    "Оценка ответа",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Error);
+                return;
+            }
+
+            // Only liked answers or an explicit user correction become positive
+            // SFT targets. A disliked raw model answer is never trained as good.
+            string supervisedAnswer = "";
+            if (rating == "like")
+                supervisedAnswer = correction.Length > 0 ? correction : pendingQualityText;
+            else if (rating == "dislike" && correction.Length > 0)
+                supervisedAnswer = correction;
+
+            bool addedToSft = false;
+            if (supervisedAnswer.Trim().Length > 0)
+            {
+                string sftPath = Path.Combine(baseDir, "quality_feedback_sft.jsonl");
+                string sftRecord = "{\"messages\":["
+                    + "{\"role\":\"user\",\"content\":\"" + EscapeQualityJson(pendingQualityPrompt) + "\"},"
+                    + "{\"role\":\"assistant\",\"content\":\"" + EscapeQualityJson(supervisedAnswer) + "\"}"
+                    + "]}";
+                try
+                {
+                    AppendQualityJsonLine(sftPath, sftRecord);
+                    addedToSft = true;
+                }
+                catch (Exception ex)
+                {
+                    AppendConsole("Оценка сохранена, но SFT-пример не удалось добавить: " + ex.Message, Red);
+                }
+            }
+
+            long savedStep = pendingQualityStep;
+            qualityReviewPending = false;
+            qualityReviewCard.Visible = false;
+            qualityReviewCorrection.Clear();
+
+            string status = rating == "like" ? "Ответ понравился." :
+                rating == "dislike" ? "Ответ отмечен как плохой." : "Проверка пропущена.";
+            if (addedToSft) status += " Пример добавлен в quality_feedback_sft.jsonl.";
+            else if (rating == "dislike" && correction.Length == 0)
+                status += " Для SFT понадобится исправленный вариант.";
+            SetTrainingInfo(status + " Global step " + savedStep.ToString("N0"), rating == "dislike" ? Red : Green);
+            AppendConsole(
+                "QUALITY_REVIEW_SAVED: step " + savedStep.ToString(CultureInfo.InvariantCulture)
+                + ", rating=" + rating + (addedToSft ? ", SFT example added" : ""),
+                Green);
         }
 
         private void AppendChat(string speaker, string message, Color color)
@@ -2109,6 +2394,7 @@ namespace GPTDesktop
 
         private void OnFormClosing(object sender, FormClosingEventArgs e)
         {
+            if (qualityReviewPending) CompleteQualityReview("skipped");
             if (closeAllowed) return;
             if (engine == null || SafeHasExited(engine))
             {
