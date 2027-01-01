@@ -1,7 +1,7 @@
 //! GPT на чистом Rust (std-only).
 //! 50M FULL — базовая конфигурация; 100M FULL включается флагом --cfg model_100m.
 //! Обе конфигурации: 8 Q / 4 KV, shared Loop Transformer (2 прохода),
-//! p-RoPE, QK-Norm, Clamped SwiGLU, Gated Attention, Attention Residual, MTP.
+//! standard RoPE (base=10000), QK-Norm, Clamped SwiGLU, Gated Attention, Attention Residual, MTP.
 //! Токенизатор: byte-level MorphBPE, 8192 токена
 //! Телефон (GGUF для llama.cpp/PocketPal): добавить --cfg pocket
 //! Сборка CPU: rustc -O --edition 2021 gpt.rs -o gpt && ./gpt
@@ -90,7 +90,8 @@ fn supports_tensor_cores(gpu_name: &str) -> bool {
 const MAX_SOURCE_BYTES: u64 = 500 * 1024 * 1024;
 const MAX_TRAIN_TOKENS: usize = 150_000_000; // по 2 байта на токен, до 300 МБ ОЗУ на корпус
 
-// Типы слоёв: 2 локальных + 1 глобальный; последний слой глобальный с K=V
+// FULL: два локальных слоя, затем один глобальный. При 13 слоях индекс 12 локальный;
+// последний слой использует общую K=V проекцию, но не является глобальным.
 const fn is_local(l: usize) -> bool {
     !POCKET && l % 3 != 2
 }
@@ -2830,17 +2831,36 @@ struct Model {
 
 struct KvLayer { k: Vec<f32>, v: Vec<f32> }
 
-/// Prefill вычисляет prompt обычным batched forward и переносит все K/V в cache.
+/// Keeps only the last local-attention window in an incremental-decode cache.
+/// Keys already contain their absolute RoPE positions, so truncating old entries
+/// does not change the remaining attention scores. Global layers must not call this.
+fn retain_last_local_kv_window(cache: &mut KvLayer) {
+    let keep = WINDOW * KV;
+    if cache.k.len() > keep {
+        let remove = cache.k.len() - keep;
+        cache.k.drain(..remove);
+    }
+    if cache.v.len() > keep {
+        let remove = cache.v.len() - keep;
+        cache.v.drain(..remove);
+    }
+}
+
+/// Prefill computes the prompt once and keeps only the visible window for local layers.
 fn prefill_kv(p: &[f32], tokens: &[usize], cache: &mut [KvLayer]) -> Vec<f32> {
     let mut w = Work::new(false);
     w.idx.extend_from_slice(tokens);
     forward(p, &mut w);
     let t = tokens.len();
-    for (dst, src) in cache.iter_mut().zip(w.layers.iter()) {
-        dst.k.clear();
-        dst.v.clear();
-        dst.k.extend_from_slice(&src.k[..t * KV]);
-        dst.v.extend_from_slice(&src.v[..t * KV]);
+    for (pass, (dst, src)) in cache.iter_mut().zip(w.layers.iter()).enumerate() {
+        let layer = pass % N_LAYER;
+        let first = if is_local(layer) { t.saturating_sub(WINDOW) } else { 0 };
+        let start = first * KV;
+        let end = t * KV;
+        // Allocate only the retained suffix: Vec::drain alone would keep the
+        // original full-prompt capacity allocated.
+        dst.k = src.k[start..end].to_vec();
+        dst.v = src.v[start..end].to_vec();
     }
     w.logits[(t - 1) * VOCAB..t * VOCAB].to_vec()
 }
@@ -2905,6 +2925,11 @@ fn forward_token(p: &[f32], token: usize, position: usize,
                 let base = j * KV + kv_head * HD;
                 axpy(prob, &layer_cache.v[base..base + HD], &mut ao[h * HD..(h + 1) * HD]);
             }
+        }
+        // The current token has already attended to the correct last WINDOW entries.
+        // Keep that bounded history for the next decode step.
+        if is_local(l) {
+            retain_last_local_kv_window(layer_cache);
         }
 
         let mut proj = vec![0.0f32; D];
@@ -4556,34 +4581,63 @@ fn t_kv_cache_equivalence() -> bool {
     }
     p[LNF..HEAD].fill(1.0);
 
-    let prompt = encode("hello test");
-    if prompt.len() < 2 || prompt.len() + 1 >= BLOCK { return false; }
-    let mut full = Work::new(false);
-    full.idx = prompt.clone();
-    forward(&p, &mut full);
-    let expected_prefill = full.logits[(prompt.len() - 1) * VOCAB..prompt.len() * VOCAB].to_vec();
+    // One token beyond the local window, followed by two decode steps.
+    // The final logits are compared with a fresh full-sequence forward pass.
+    let prompt = vec![BYTE_BASE + b'x' as usize; WINDOW + 1];
+    let additions = [
+        BYTE_BASE + b'!' as usize,
+        BYTE_BASE + b'y' as usize,
+    ];
+    if prompt.len() < 2 || prompt.len() + additions.len() >= BLOCK { return false; }
 
     let mut cache: Vec<KvLayer> = (0..N_LAYER * LOOP)
         .map(|_| KvLayer { k: Vec::new(), v: Vec::new() }).collect();
-    let actual_prefill = prefill_kv(&p, &prompt, &mut cache);
-    if !expected_prefill.iter().zip(&actual_prefill).all(|(a, b)| (a - b).abs() < 1e-4) {
+    let _ = prefill_kv(&p, &prompt, &mut cache);
+
+    for (pass, layer_cache) in cache.iter().enumerate() {
+        let layer = pass % N_LAYER;
+        let expected_len = if is_local(layer) { WINDOW } else { prompt.len() };
+        if layer_cache.k.len() != expected_len * KV
+            || layer_cache.v.len() != expected_len * KV {
+            return false;
+        }
+    }
+
+    let rope = rope_table(CTX);
+    let mut sequence = prompt;
+    let mut actual = Vec::new();
+    for &next_token in &additions {
+        actual = forward_token(&p, next_token, sequence.len(), &mut cache, &rope);
+        sequence.push(next_token);
+    }
+
+    let mut reference = Work::new(false);
+    reference.idx = sequence.clone();
+    forward(&p, &mut reference);
+    let t = reference.idx.len();
+    let expected = &reference.logits[(t - 1) * VOCAB..t * VOCAB];
+    let logits_match = expected.iter().zip(&actual)
+        .all(|(a, b)| a.is_finite() && b.is_finite() && (a - b).abs() < 2e-3);
+    if !logits_match {
+        eprintln!("KV cache incremental logits differ from full forward");
         return false;
     }
 
-    let next = encode("!");
-    let Some(&next_token) = next.first() else { return false; };
-    let rope = rope_table(CTX);
-    let actual_next = forward_token(&p, next_token, prompt.len(), &mut cache, &rope);
-
-    let mut full_next = Work::new(false);
-    full_next.idx = prompt;
-    full_next.idx.push(next_token);
-    forward(&p, &mut full_next);
-    let t = full_next.idx.len();
-    let expected_next = &full_next.logits[(t - 1) * VOCAB..t * VOCAB];
-    expected_next.iter().zip(&actual_next).all(|(a, b)| (a - b).abs() < 2e-3)
+    for (pass, layer_cache) in cache.iter().enumerate() {
+        let layer = pass % N_LAYER;
+        let expected_len = if is_local(layer) {
+            sequence.len().min(WINDOW)
+        } else {
+            sequence.len()
+        };
+        if layer_cache.k.len() != expected_len * KV
+            || layer_cache.v.len() != expected_len * KV {
+            eprintln!("KV cache length mismatch at pass {}", pass);
+            return false;
+        }
+    }
+    true
 }
-
 fn t_masked_loss() -> bool {
     let logits = vec![0.0f32; 2 * VOCAB];
     let targets = [17usize, 23usize];
