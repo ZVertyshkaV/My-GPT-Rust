@@ -47,7 +47,6 @@ const MTP_WEIGHT: f32 = 0.3;
 const ROPE_BASE: f32 = 10000.0;
 const BATCH: usize = 1; // один Work: не дублируем многогигабайтные активации
 const ACCUM_STEPS: usize = 4; // четыре окна на один optimizer step, Work переиспользуется
-const MEMORY_EVERY: usize = 64; // legacy diagnostic constant; weighted sampler is authoritative
 const PRETRAIN_DOMAIN_WEIGHTS: [usize; 5] = [20, 20, 8, 8, 8];
 const EARLY_STOP_PATIENCE: usize = 20; // проверки раз в 200 шагов
 const EARLY_STOP_MIN_DELTA: f32 = 0.001;
@@ -5285,7 +5284,6 @@ fn tokenizer_domain_stats(tok: &Bpe, text: &str) -> TokenizerDomainStats {
 }
 
 fn print_tokenizer_domain_report() -> bool {
-    let tok = bpe();
     println!("MorphBPE v6 domain report; vocabulary unchanged; BPE training sources remain rus_corpus.txt + rust_corpus.txt.");
     let mut all_ok = true;
     for (name, path) in [
@@ -6644,7 +6642,8 @@ fn main() {
     println!("Важно: LOOP повторно использует те же веса и не умножает число параметров.");
     println!("Контекст 2048; FULL хранит локальные attention-строки компактно (32 позиции).");
     println!("Обучение: micro-batch={} × accumulation={} окон, effective={} токенов/optimizer step; LR={}, warmup={}, cosine-план={} шагов; CPU optimizer threads={}", BATCH, ACCUM_STEPS, BATCH * ACCUM_STEPS * BLOCK, LR, WARMUP, PLAN_STEPS, optimizer_threads(TOTAL));
-    println!("Early stopping: patience={} validation-проверок, min_delta={}; memory sampling: 1/{}", EARLY_STOP_PATIENCE, EARLY_STOP_MIN_DELTA, MEMORY_EVERY);
+    println!("Early stopping: patience={} validation-проверок, min_delta={}; sampler weights Rust/RU/Agent/Math/EN={:?}; tiny corpora and memory use weight 1",
+        EARLY_STOP_PATIENCE, EARLY_STOP_MIN_DELTA, PRETRAIN_DOMAIN_WEIGHTS);
     println!("BPE: словарь {} (спец 6 + байты 256 + merges {})", VOCAB, bpe().merges.len());
     match gpu::name() {
         Some(n) => println!("CUDA/cuBLAS GPU: {}", n),
