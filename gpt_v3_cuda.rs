@@ -761,6 +761,9 @@ mod gpu {
     pub fn sync_weights(_: &[f32]) -> bool { false }
     pub fn invalidate_weights() {}
     pub fn invalidate_optimizer_state() {}
+    pub fn begin_gradient_accumulation() -> Result<bool, String> { Ok(false) }
+    pub fn set_gradient_accumulation_source(_: *const f32) {}
+    pub fn cancel_gradient_accumulation() {}
     pub fn embedding_lookup(_: &[f32], _: &[usize], _: &mut [f32]) -> bool { false }
     pub fn sync_model_weights(_: &mut [f32]) -> Result<(), String> { Ok(()) }
     pub fn sync_optimizer_state(_: &mut [f32], _: &mut [f32]) -> Result<(), String> { Ok(()) }
@@ -907,6 +910,7 @@ mod gpu {
         *const u64, usize, usize, i32, f32, f32, f32, f32, f32, f32, f32, H) -> i32;
     type VkEmbeddingLookupDevice = unsafe extern "C" fn(
         *const f32, *const i32, *mut f32, i32, i32, i32, H) -> i32;
+    type VkAddScaledDevice = unsafe extern "C" fn(*mut f32, *const f32, usize, f32, H) -> i32;
 
     #[derive(Clone, Copy)]
     struct Kernels {
@@ -927,6 +931,7 @@ mod gpu {
         local_attention_backward: VkLocalAttentionBackward,
         adam_update_device: VkAdamUpdateDevice,
         embedding_lookup_device: VkEmbeddingLookupDevice,
+        add_scaled_device: VkAddScaledDevice,
     }
     impl Kernels {
         unsafe fn load(module: H) -> Result<Self, String> {
@@ -948,6 +953,7 @@ mod gpu {
                 local_attention_backward: symbol(module, b"vk_local_attention_backward\0")?,
                 adam_update_device: symbol(module, b"vk_adam_update_device\0")?,
                 embedding_lookup_device: symbol(module, b"vk_embedding_lookup_device\0")?,
+                add_scaled_device: symbol(module, b"vk_add_scaled_device\0")?,
             })
         }
     }
@@ -992,6 +998,8 @@ mod gpu {
         adam_partial_count: usize,
         adam_state_valid: bool,
         adam_host_state_valid: bool,
+        adam_grad_accum_active: bool,
+        adam_grad_host_ptr: usize,
         out: Vec<f32>,
         out2: Vec<f32>,
         name: String,
@@ -1237,6 +1245,7 @@ mod gpu {
                 adam_partials: null_mut(), adam_stats: null_mut(), adam_finite: null_mut(),
                 adam_decay_ranges: null_mut(), adam_partial_count: 0, adam_state_valid: false,
                 adam_host_state_valid: true,
+                adam_grad_accum_active: false, adam_grad_host_ptr: 0,
                 out: vec![0.0; MAX],
                 out2: vec![0.0; MAX],
                 name: format!("NVIDIA CUDA/cuBLAS {} ({} устройств; {}; native CUDA kernels {})",
@@ -1578,6 +1587,57 @@ mod gpu {
         Ok(())
     }
 
+
+    /// Start one optimizer-step accumulation window. Matrix dW contributions are
+    /// accumulated directly into the persistent device gradient buffer across all microbatches.
+    pub fn begin_gradient_accumulation() -> Result<bool, String> {
+        let Some(workers) = get() else {
+            if strict_cuda() { return Err("CUDA backend недоступен для gradient accumulation".to_string()); }
+            return Ok(false);
+        };
+        let Some(lock) = workers.first() else {
+            if strict_cuda() { return Err("CUDA worker отсутствует для gradient accumulation".to_string()); }
+            return Ok(false);
+        };
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let g = &mut *guard;
+        if g.kernels.is_none() {
+            if strict_cuda() { return Err("native CUDA kernels не загружены для gradient accumulation".to_string()); }
+            return Ok(false);
+        }
+        ensure_adam_buffers(g)?;
+        unsafe {
+            status((g.cuda_memset_async)(g.adam_grad, 0, super::TOTAL * 4, g.stream),
+                "CUDA gradient accumulation reset")?;
+        }
+        g.adam_grad_accum_active = true;
+        g.adam_grad_host_ptr = 0;
+        Ok(true)
+    }
+
+    /// Set the host gradient base for the Work currently running backprop.
+    pub fn set_gradient_accumulation_source(host_grad: *const f32) {
+        if host_grad.is_null() { return; }
+        if let Some(workers) = get() {
+            if let Some(lock) = workers.first() {
+                let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+                if g.adam_grad_accum_active {
+                    g.adam_grad_host_ptr = host_grad as usize;
+                }
+            }
+        }
+    }
+
+    pub fn cancel_gradient_accumulation() {
+        if let Some(workers) = get() {
+            if let Some(lock) = workers.first() {
+                let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+                g.adam_grad_accum_active = false;
+                g.adam_grad_host_ptr = 0;
+            }
+        }
+    }
+
     pub fn optimizer_available() -> bool {
         get().and_then(|workers| workers.first()).map_or(false, |lock| {
             let g = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -1637,8 +1697,22 @@ mod gpu {
                     CUDA_MEMCPY_HOST_TO_DEVICE, g.stream), "CUDA Adam v initialization")?;
                 h2d += super::TOTAL * 8;
             }
-            status((g.cuda_memcpy_async)(g.adam_grad, grad.as_ptr().cast(), super::TOTAL * 4,
-                CUDA_MEMCPY_HOST_TO_DEVICE, g.stream), "CUDA Adam gradient upload")?;
+            if g.adam_grad_accum_active {
+                let mut offset = 0usize;
+                while offset < super::TOTAL {
+                    let count = (super::TOTAL - offset).min(MAX);
+                    status((g.cuda_memcpy_async)(g.c, grad[offset..offset + count].as_ptr().cast(),
+                        count * 4, CUDA_MEMCPY_HOST_TO_DEVICE, g.stream),
+                        "CUDA residual gradient chunk H2D")?;
+                    status((kernels.add_scaled_device)(
+                        (g.adam_grad as *mut f32).add(offset), g.c.cast(), count, 1.0, g.stream),
+                        "vk_add_scaled_device host gradient merge")?;
+                    offset += count;
+                }
+            } else {
+                status((g.cuda_memcpy_async)(g.adam_grad, grad.as_ptr().cast(), super::TOTAL * 4,
+                    CUDA_MEMCPY_HOST_TO_DEVICE, g.stream), "CUDA Adam gradient upload")?;
+            }
             status((g.cuda_memcpy_async)(g.adam_decay_ranges, packed_ranges.as_ptr().cast(),
                 packed_ranges.len() * 8, CUDA_MEMCPY_HOST_TO_DEVICE, g.stream), "CUDA Adam decay ranges upload")?;
             status((g.cuda_memset_async)(g.adam_finite, 0, 4, g.stream), "CUDA Adam finite flag reset")?;
@@ -1664,6 +1738,8 @@ mod gpu {
         g.adam_state_valid = true;
         g.adam_host_state_valid = false;
         g.host_weights_fully_synced = false;
+        g.adam_grad_accum_active = false;
+        g.adam_grad_host_ptr = 0;
         H2D_BYTES.fetch_add(h2d as u64, Ordering::Relaxed);
         D2H_BYTES.fetch_add((active_d2h_bytes + 20) as u64, Ordering::Relaxed);
         STREAM_SYNCS.fetch_add(1, Ordering::Relaxed);
@@ -2036,6 +2112,21 @@ mod gpu {
             mark_cuda_failure("linear backward не нашёл актуальную копию весов в VRAM");
             return false;
         };
+        let gpu_grad_offset = if g.adam_grad_accum_active {
+            let start = gw.as_ptr() as usize;
+            let base = g.adam_grad_host_ptr;
+            let bytes = w_need.saturating_mul(4);
+            match start.checked_sub(base) {
+                Some(offset) if base != 0 && offset % 4 == 0
+                    && offset.checked_add(bytes).map_or(false, |end| end <= super::TOTAL * 4) =>
+                    Some(offset / 4),
+                _ => {
+                    mark_cuda_failure("linear backward не смог сопоставить host dW с device gradient buffer");
+                    return false;
+                }
+            }
+        } else { None };
+        let grad_scale = 1.0f32 / (super::BATCH * super::ACCUM_STEPS) as f32;
 
         let gemm_started = std::time::Instant::now();
         let result = unsafe {
@@ -2045,13 +2136,21 @@ mod gpu {
                 status((g.cuda_memcpy_async)(g.b, x.as_ptr().cast(), x_need * 4,
                     CUDA_MEMCPY_HOST_TO_DEVICE, g.stream), "cudaMemcpyAsync X H2D")?;
 
-                // dW = dY^T X. Copy C to a host staging vector before C is reused.
+                // dW = dY^T X. When accumulating a training step, add it directly
+                // to the persistent device gradient before reusing C for dX.
                 let first_output = g.c;
                 let x_device = g.b;
                 let a_device = g.a;
                 launch_gemm(g, Op::Atb, a_device, x_device, first_output, out, inp, t)?;
-                status((g.cuda_memcpy_async)(g.out2.as_mut_ptr().cast(), first_output,
-                    w_need * 4, CUDA_MEMCPY_DEVICE_TO_HOST, g.stream), "cudaMemcpyAsync dW D2H")?;
+                if let Some(offset) = gpu_grad_offset {
+                    let kernels = g.kernels.ok_or("native CUDA add kernel is unavailable")?;
+                    status((kernels.add_scaled_device)(
+                        (g.adam_grad as *mut f32).add(offset), first_output.cast(),
+                        w_need, grad_scale, g.stream), "vk_add_scaled_device dW accumulation")?;
+                } else {
+                    status((g.cuda_memcpy_async)(g.out2.as_mut_ptr().cast(), first_output,
+                        w_need * 4, CUDA_MEMCPY_DEVICE_TO_HOST, g.stream), "cudaMemcpyAsync dW D2H")?;
+                }
 
                 // dX = dY W. The weight matrix comes from the persistent model buffer.
                 let second_output = g.c;
@@ -2069,9 +2168,12 @@ mod gpu {
             return false;
         }
         H2D_BYTES.fetch_add(((dy_need + x_need) * 4) as u64, Ordering::Relaxed);
-        D2H_BYTES.fetch_add(((w_need + dx_need) * 4) as u64, Ordering::Relaxed);
+        let d2h_bytes = (dx_need + if gpu_grad_offset.is_some() { 0 } else { w_need }) * 4;
+        D2H_BYTES.fetch_add(d2h_bytes as u64, Ordering::Relaxed);
         STREAM_SYNCS.fetch_add(1, Ordering::Relaxed);
-        for (dst, &value) in gw.iter_mut().zip(g.out2[..w_need].iter()) { *dst += value; }
+        if gpu_grad_offset.is_none() {
+            for (dst, &value) in gw.iter_mut().zip(g.out2[..w_need].iter()) { *dst += value; }
+        }
         for (dst, &value) in dx.iter_mut().zip(g.out[..dx_need].iter()) { *dst += value; }
         GEMM_COUNT.fetch_add(2, Ordering::Relaxed);
         GEMM_NANOS.fetch_add(gemm_started.elapsed().as_nanos().min(u64::MAX as u128) as u64, Ordering::Relaxed);
@@ -3808,9 +3910,16 @@ impl Model {
             let uploads_before = gpu::weight_upload_count();
             let linear_fallback_before = gpu::linear_cpu_fallback_count();
             let linear_backward_fallback_before = gpu::linear_backward_cpu_fallback_count();
-            // Gradient accumulation: веса не обновляются между micro-окнами;
-            // один Work повторно используется, поэтому пик RAM почти не растёт.
+            // Matrix weight gradients are accumulated in VRAM; norm/attention/residual
+            // gradients remain on host and are merged into the device buffer before Adam.
             for w in workers.iter_mut() { w.stage_timings.reset(); }
+            let gpu_gradient_accumulation = match gpu::begin_gradient_accumulation() {
+                Ok(enabled) => enabled,
+                Err(error) => {
+                    eprintln!("\nНе удалось начать GPU gradient accumulation: {}. Обучение остановлено до изменения весов.", error);
+                    return false;
+                }
+            };
             for _micro in 0..ACCUM_STEPS {
                 for w in workers.iter_mut() {
                     let window_ordinal = sampled_windows.iter().sum::<usize>() as u64;
@@ -3836,11 +3945,15 @@ impl Model {
                 }
                 for (worker_id, w) in workers.iter_mut().enumerate() {
                     gpu::set_worker(worker_id);
+                    if gpu_gradient_accumulation {
+                        gpu::set_gradient_accumulation_source(w.grad.as_ptr());
+                    }
                     let backprop_started = Instant::now();
                     backprop(&self.p, w);
                     backprop_seconds += backprop_started.elapsed().as_secs_f32();
                     if gpu::execution_failed() {
                         eprintln!("\nCUDA операция завершилась ошибкой в строгом GPU-режиме. Optimizer step отменён; сохраняю последний корректный global step {}.", self.t);
+                        gpu::cancel_gradient_accumulation();
                         self.save_report();
                         return false;
                     }
@@ -3856,6 +3969,7 @@ impl Model {
             let finite_check_seconds = finite_check_started.elapsed().as_secs_f32();
             if !finite_ok {
                 eprintln!("\nloss взорвался, уменьши LR (веса после этого шага не менялись)");
+                gpu::cancel_gradient_accumulation();
                 self.save_report();
                 return false;
             }

@@ -11,7 +11,7 @@
 - До GPU Adam: global gradient norm, clipping, Adam, weight decay и gradient accumulation выполнялись в host RAM.
 - В CUDA backend добавлен GPU Adam: градиент загружается один раз за optimizer step, global norm вычисляется с FP64 reduction на устройстве, clipping и Adam+decay обновляют веса и моменты в VRAM. Параметры скачиваются обратно в RAM, потому что embedding, RMSNorm, residual и часть backward-графа пока используют host-массивы.
 - Моменты Adam остаются в VRAM между шагами и скачиваются только при создании checkpoint или best-checkpoint. При resume они инициализируются из checkpoint. Если свободной VRAM недостаточно, строгий CUDA-режим завершает шаг с понятной ошибкой вместо скрытого CPU fallback.
-- Gradient accumulation пока остаётся CPU: backward ещё выдаёт значительную часть градиентов в host RAM. Полная GPU-resident accumulation требует дальнейшего перевода backward kernels и градиентных буферов на общие device pointers.
+- Градиенты крупных линейных матриц dW теперь накапливаются напрямую в постоянном GPU gradient buffer across all four microbatches; их больше не нужно скачивать в host RAM. Небольшие/не-GEMM градиенты по нормализации, attention и residual пока считаются на CPU и затем объединяются в GPU gradient buffer чанками через CUDA.
 
 ## Почему CPU заметно загружен
 
