@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import platform
 import re
 import shutil
 import statistics
@@ -65,19 +66,40 @@ def read_process_rss_mb(pid: int) -> float | None:
     return None
 
 
-def read_gpu_sample() -> dict[str, float] | None:
+def read_gpu_sample() -> dict[str, Any] | None:
     command = [
         "nvidia-smi",
-        "--query-gpu=utilization.gpu,memory.used,memory.total",
+        "--query-gpu=name,utilization.gpu,memory.used,memory.total",
         "--format=csv,noheader,nounits",
     ]
     try:
         line = subprocess.check_output(command, text=True, stderr=subprocess.DEVNULL).splitlines()[0]
-        values = [float(part.strip()) for part in line.split(",")]
-        if len(values) != 3:
+        parts = [part.strip() for part in line.split(",")]
+        if len(parts) != 4:
             return None
-        return {"gpu_util_percent": values[0], "vram_used_mb": values[1], "vram_total_mb": values[2]}
+        return {
+            "gpu_name": parts[0],
+            "gpu_util_percent": float(parts[1]),
+            "vram_used_mb": float(parts[2]),
+            "vram_total_mb": float(parts[3]),
+        }
     except (OSError, subprocess.SubprocessError, ValueError, IndexError):
+        return None
+
+def read_host_memory_total_mb() -> float | None:
+    if os.name == "nt":
+        command = [
+            "powershell", "-NoProfile", "-Command",
+            "[Console]::Write((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory)",
+        ]
+        try:
+            raw = subprocess.check_output(command, text=True, stderr=subprocess.DEVNULL).strip()
+            return int(raw) / (1024 * 1024) if raw else None
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return None
+    try:
+        return os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE") / (1024 * 1024)
+    except (AttributeError, OSError, ValueError):
         return None
 
 
@@ -141,7 +163,12 @@ def main() -> int:
         "profile": args.profile,
         "steps_requested": args.steps,
         "self_test": "skipped" if args.skip_cuda_self_test else "not_run",
-        "hardware": {},
+        "hardware": {
+            "os": platform.platform(),
+            "cpu": platform.processor() or platform.machine(),
+            "logical_cpu_count": os.cpu_count(),
+            "host_ram_total_mb": read_host_memory_total_mb(),
+        },
         "measurements": {},
         "limitations": [
             "A real NVIDIA GPU is required; compilation alone is not a GPU benchmark.",
@@ -212,23 +239,27 @@ def main() -> int:
             result["self_test"] = "skipped_by_user"
 
         training_log = output_dir / f"{args.profile}-training.log"
-        process = subprocess.Popen(
-            [str(binary), "--train-to", str(args.steps)],
-            cwd=work, env=env, stdout=training_log.open("w", encoding="utf-8"),
-            stderr=subprocess.STDOUT,
-        )
         samples: list[dict[str, Any]] = []
-        while process.poll() is None:
-            sample: dict[str, Any] = {"elapsed_seconds": round(time.monotonic(), 3)}
-            rss = read_process_rss_mb(process.pid)
-            if rss is not None:
-                sample["process_rss_mb"] = rss
-            gpu = read_gpu_sample()
-            if gpu is not None:
-                sample.update(gpu)
-            samples.append(sample)
-            time.sleep(1.0)
-        return_code = process.wait()
+        benchmark_started = time.monotonic()
+        with training_log.open("w", encoding="utf-8") as training_stream:
+            process = subprocess.Popen(
+                [str(binary), "--train-to", str(args.steps)],
+                cwd=work, env=env, stdout=training_stream,
+                stderr=subprocess.STDOUT,
+            )
+            while process.poll() is None:
+                sample: dict[str, Any] = {
+                    "elapsed_seconds": round(time.monotonic() - benchmark_started, 3)
+                }
+                rss = read_process_rss_mb(process.pid)
+                if rss is not None:
+                    sample["process_rss_mb"] = rss
+                gpu = read_gpu_sample()
+                if gpu is not None:
+                    sample.update(gpu)
+                samples.append(sample)
+                time.sleep(1.0)
+            return_code = process.wait()
         if return_code != 0:
             print(training_log.read_text(encoding="utf-8", errors="replace")[-12000:])
             result["training_exit_code"] = return_code
