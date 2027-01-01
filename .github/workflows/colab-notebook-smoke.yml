@@ -48,7 +48,7 @@ jobs:
           code = "\\n".join(source)
 
           required = {
-              "Linux source branch": 'SOURCE_BRANCH = "linux"',
+              "source branch": 'SOURCE_BRANCH = "colab-gpu-diagnostics"',
               "actual repository path": '/content/Vertyshka_AI_linux',
               "100M binary path": '/content/Vertyshka_AI_Full_CUDA_100M',
               "15-second subprocess heartbeat": 'HEARTBEAT: phase=',
