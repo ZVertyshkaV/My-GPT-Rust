@@ -1455,12 +1455,33 @@ namespace GPTDesktop
 
         private string EscapeQualityJson(string value)
         {
-            if (value == null) value = "";
-            return value.Replace("\\", "\\\\")
-                .Replace("\"", "\\\"")
-                .Replace("\r", "\\r")
-                .Replace("\n", "\\n")
-                .Replace("\t", "\\t");
+            if (value == null) return "";
+            var escaped = new StringBuilder(value.Length + 16);
+            foreach (char ch in value)
+            {
+                switch (ch)
+                {
+                    case '\\': escaped.Append("\\\\"); break;
+                    case '"': escaped.Append("\\\""); break;
+                    case '\b': escaped.Append("\\b"); break;
+                    case '\f': escaped.Append("\\f"); break;
+                    case '\n': escaped.Append("\\n"); break;
+                    case '\r': escaped.Append("\\r"); break;
+                    case '\t': escaped.Append("\\t"); break;
+                    default:
+                        if (ch < 0x20)
+                        {
+                            escaped.Append("\\u");
+                            escaped.Append(((int)ch).ToString("x4", CultureInfo.InvariantCulture));
+                        }
+                        else
+                        {
+                            escaped.Append(ch);
+                        }
+                        break;
+                }
+            }
+            return escaped.ToString();
         }
 
         private void AppendQualityJsonLine(string path, string json)
