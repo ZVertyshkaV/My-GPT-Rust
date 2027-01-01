@@ -64,8 +64,10 @@ static STOP_TRAINING: AtomicBool = AtomicBool::new(false);
 static STOP_API: AtomicBool = AtomicBool::new(false);
 const BRAIN: &str = if MODEL_100M { "brain_v7_100m.bin" } else if POCKET { "brain_v6.bin" } else { "brain_v6_full.bin" };
 const MEMORY: &str = "memory.txt";
-const MERGES_FILE: &str = "vocab_v5.txt";
-const TOKENS_FILE: &str = "tokens_v5.txt";
+const MERGES_FILE: &str = "vocab_v6.txt";
+const TOKENS_FILE: &str = "tokens_v6.txt";
+const MAX_PRETOKEN_BYTES: usize = 64;
+const MAX_WHITESPACE_PRETOKEN_BYTES: usize = 8;
 const PLAN_STEPS: f32 = 50000.0; // график для увеличенного числа токенов на шаг
 const WARMUP: f32 = 500.0;
 const WEIGHT_DECAY: f32 = 0.05;
@@ -269,40 +271,83 @@ fn crosses_morpheme(a: &[u8], b: &[u8]) -> bool {
     is_cyrillic(a) && SUFFIXES.iter().any(|s| s.as_bytes() == b)
 }
 
-/// Режет текст как pre-tokenizer GPT-2 в llama.cpp: BPE не склеивает через эти границы
+/// Добавляет срезы по границам Unicode code point, не превышая лимит в байтах.
+fn push_bounded<'a>(
+    text: &'a str,
+    chars: &[(usize, char)],
+    start: usize,
+    end: usize,
+    max_bytes: usize,
+    out: &mut Vec<&'a str>,
+) {
+    let mut i = start;
+    while i < end {
+        let byte_start = chars[i].0;
+        let mut j = i + 1;
+        while j < end && chars[j].0 + chars[j].1.len_utf8() - byte_start <= max_bytes {
+            j += 1;
+        }
+        let byte_end = if j < chars.len() { chars[j].0 } else { text.len() };
+        out.push(&text[byte_start..byte_end]);
+        i = j;
+    }
+}
+
+/// MorphBPE v6 pre-tokenizer: сохраняет границы классов и ограничивает длину
+/// каждого pre-token. Длинные серии пробелов дробятся отдельно и не съедают vocab.
 fn split_words(text: &str) -> Vec<&str> {
-    let c: Vec<(usize, char)> = text.char_indices().collect();
-    let n = c.len();
-    let at = |i: usize| if i < n { c[i].0 } else { text.len() };
+    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    let n = chars.len();
     let class = |ch: char| {
         if ch.is_whitespace() { 0 } else if ch.is_alphabetic() { 1 } else if ch.is_numeric() { 2 } else { 3 }
     };
     let mut out = Vec::new();
     let mut i = 0;
+
     while i < n {
-        let rest = &text[at(i)..];
-        if let Some(s) = ["'s", "'t", "'re", "'ve", "'m", "'ll", "'d"].iter().find(|s| rest.starts_with(**s)) {
-            out.push(&rest[..s.len()]);
-            i += s.len();
+        let byte_start = chars[i].0;
+        let rest = &text[byte_start..];
+        if let Some(suffix) = ["'s", "'t", "'re", "'ve", "'m", "'ll", "'d"]
+            .iter()
+            .find(|suffix| rest.starts_with(**suffix))
+        {
+            out.push(&rest[..suffix.len()]);
+            i += suffix.chars().count();
             continue;
         }
-        let mut j = i;
-        if c[i].1 == ' ' && i + 1 < n && class(c[i + 1].1) != 0 {
-            j += 1;
+
+        // Одиночный ASCII-пробел перед словом присоединяется к следующему pre-token.
+        let leading_space = chars[i].1 == ' ' && i + 1 < n && !chars[i + 1].1.is_whitespace();
+        if chars[i].1.is_whitespace() && !leading_space {
+            let mut end = i + 1;
+            while end < n && chars[end].1.is_whitespace() {
+                end += 1;
+            }
+            // Из длинного пробельного прогона оставляем только один конечный ASCII space
+            // следующему слову. Переносы строк и табуляция остаются отдельными.
+            let attach_last_space = end - i > 1 && end < n && chars[end - 1].1 == ' ';
+            let emit_end = if attach_last_space { end - 1 } else { end };
+            push_bounded(text, &chars, i, emit_end, MAX_WHITESPACE_PRETOKEN_BYTES, &mut out);
+            i = emit_end;
+            continue;
         }
-        let k = class(c[j].1);
-        let mut e = j;
-        while e < n && class(c[e].1) == k {
-            e += 1;
+
+        let run_start = if leading_space { i + 1 } else { i };
+        let run_class = class(chars[run_start].1);
+        let mut end = run_start + 1;
+        while end < n && class(chars[end].1) == run_class {
+            end += 1;
         }
-        // последний пробел перед словом остаётся этому слову
-        if k == 0 && e < n && e - i > 1 {
-            e -= 1;
-        }
-        out.push(&text[at(i)..at(e)]);
-        i = e;
+        push_bounded(text, &chars, i, end, MAX_PRETOKEN_BYTES, &mut out);
+        i = end;
     }
     out
+}
+
+fn is_whitespace_piece(bytes: &[u8]) -> bool {
+    std::str::from_utf8(bytes)
+        .map(|s| !s.is_empty() && s.chars().all(char::is_whitespace))
+        .unwrap_or(false)
 }
 
 fn merge_pair(seq: &[usize], a: usize, b: usize, new: usize) -> Vec<usize> {
@@ -320,20 +365,46 @@ fn merge_pair(seq: &[usize], a: usize, b: usize, new: usize) -> Vec<usize> {
     out
 }
 
-/// До BPE_BYTES кусками по всему файлу, а не только из начала
+/// Убирает только неполные UTF-8 code point на краях семпла.
+/// Некорректные байты внутри окна остаются: ниже они обрабатываются lossily.
+fn utf8_window_bounds(bytes: &[u8]) -> (usize, usize) {
+    let mut start = 0;
+    while start < bytes.len() && bytes[start] & 0xC0 == 0x80 {
+        start += 1;
+    }
+    let mut end = bytes.len();
+    if start < end {
+        if let Err(error) = std::str::from_utf8(&bytes[start..end]) {
+            if error.error_len().is_none() {
+                end = start + error.valid_up_to();
+            }
+        }
+    }
+    (start, end)
+}
+
+/// Берёт равномерные окна из всего файла; для больших корпусов не читает файл целиком.
+/// Каждый корпус получает одинаковый бюджет BPE_BYTES (8 MiB).
 fn sample_file(path: &str) -> Option<Vec<u8>> {
     const PART: u64 = 128 * 1024;
-    let mut f = File::open(path).ok()?;
-    let len = f.metadata().ok()?.len();
+    let mut file = File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
     let mut out = Vec::new();
     if len <= BPE_BYTES {
-        f.read_to_end(&mut out).ok()?;
+        file.read_to_end(&mut out).ok()?;
         return Some(out);
     }
     let parts = BPE_BYTES / PART;
+    let mut window = Vec::with_capacity(PART as usize);
     for i in 0..parts {
-        f.seek(io::SeekFrom::Start(i * (len - PART) / (parts - 1))).ok()?;
-        (&mut f).take(PART).read_to_end(&mut out).ok()?;
+        let offset = i * (len - PART) / (parts - 1);
+        file.seek(io::SeekFrom::Start(offset)).ok()?;
+        window.clear();
+        (&mut file).take(PART).read_to_end(&mut window).ok()?;
+        let (start, end) = utf8_window_bounds(&window);
+        if start < end {
+            out.extend_from_slice(&window[start..end]);
+        }
         out.push(b'\n');
     }
     Some(out)
@@ -366,6 +437,14 @@ impl Bpe {
         // словарь другого размера не принимается
         if merges.len() != VOCAB - MERGE_BASE || pieces[BYTE_BASE..].iter().any(|p| p.is_empty()) {
             return None;
+        }
+        // V6 never stores oversized ordinary tokens or long whitespace-only pieces.
+        for piece in &pieces[MERGE_BASE..] {
+            if piece.contains(&0xff) { continue; } // unreachable padding IDs
+            if piece.len() > MAX_PRETOKEN_BYTES
+                || (is_whitespace_piece(piece) && piece.len() > MAX_WHITESPACE_PRETOKEN_BYTES) {
+                return None;
+            }
         }
         // Byte IDs must map to their exact byte, and every merge must match its parents.
         for b in 0..256 {
@@ -485,14 +564,14 @@ impl Bpe {
             writeln!(tf)?;
         }
         tf.into_inner().map_err(|e| e.into_error())?.sync_all()?;
-        fs::rename(tmp_t, TOKENS_FILE)?;
+        atomic_replace_path(&tmp_t, TOKENS_FILE)?;
         let tmp_m = format!("{}.tmp", MERGES_FILE);
         let mut vf = BufWriter::new(File::create(&tmp_m)?);
         for (i, (a, b)) in self.merges.iter().enumerate() {
             writeln!(vf, "{} {} {}", a, b, MERGE_BASE + i)?;
         }
         vf.into_inner().map_err(|e| e.into_error())?.sync_all()?;
-        fs::rename(tmp_m, MERGES_FILE)
+        atomic_replace_path(&tmp_m, MERGES_FILE)
     }
 
     /// BPE внутри одного слова: каждый раз применяется самое раннее слияние
@@ -531,15 +610,46 @@ impl Bpe {
     }
 }
 
+#[cfg(test)]
+fn tokenizer_test_fixture() -> Bpe {
+    let mut pieces = vec![Vec::new(); VOCAB];
+    for byte in 0..256 {
+        pieces[BYTE_BASE + byte] = vec![byte as u8];
+    }
+    let pair = (BYTE_BASE + b'a' as usize, BYTE_BASE + b'b' as usize);
+    let mut merges = Vec::with_capacity(VOCAB - MERGE_BASE);
+    let mut ranks = HashMap::new();
+    for id in MERGE_BASE..VOCAB {
+        if id == MERGE_BASE {
+            pieces[id] = b"ab".to_vec();
+            ranks.insert(pair, 0);
+            merges.push(pair);
+        } else {
+            pieces[id] = vec![0xff];
+            merges.push((BYTE_BASE + 255, BYTE_BASE + 255));
+        }
+    }
+    Bpe { pieces, merges, ranks }
+}
+
 fn init_tokenizer() {
     TOKENIZER.get_or_init(|| {
         Bpe::load().unwrap_or_else(|| {
-            println!("Обучаю MorphBPE-словарь на {} токенов...", VOCAB);
-            let b = Bpe::train();
-            if let Some(e) = (!cfg!(test)).then(|| b.save().err()).flatten() {
-                eprintln!("не удалось сохранить BPE: {}", e);
+            #[cfg(test)]
+            {
+                return tokenizer_test_fixture();
             }
-            b
+            #[cfg(not(test))]
+            {
+                println!("Обучаю MorphBPE v6: {} токенов, max pre-token {} bytes, whitespace {} bytes...",
+                    VOCAB, MAX_PRETOKEN_BYTES, MAX_WHITESPACE_PRETOKEN_BYTES);
+                let b = Bpe::train();
+                if let Err(e) = b.save() {
+                    eprintln!("не удалось сохранить MorphBPE v6: {}", e);
+                    panic!("MorphBPE v6 must be saved before training or inference");
+                }
+                b
+            }
         })
     });
 }
@@ -3695,7 +3805,7 @@ fn hash_file(path: &str) -> Option<u64> {
 /// Идентификатор пары файлов, определяющих отображение token ID -> bytes.
 fn tokenizer_fingerprint() -> Option<String> {
     // Change this tag whenever split_words/BPE semantics change.
-    Some(format!("morphbpe-v2:{:016x}-{:016x}", hash_file(MERGES_FILE)?, hash_file(TOKENS_FILE)?))
+    Some(format!("morphbpe-v6:pt64-ws8:{:016x}-{:016x}", hash_file(MERGES_FILE)?, hash_file(TOKENS_FILE)?))
 }
 
 /// Отпечаток корпуса и обоих файлов словаря: старый кэш не переживает смену токенизатора.
@@ -3710,7 +3820,7 @@ fn stamp(path: &str) -> String {
             })
             .unwrap_or_else(|_| "missing".to_string())
     };
-    format!("tokcache-v2:{}:{}:{}", one(path), one(MERGES_FILE), tokenizer_fingerprint().unwrap_or_else(|| "missing".to_string()))
+    format!("tokcache-v6:{}:{}:{}", one(path), one(MERGES_FILE), tokenizer_fingerprint().unwrap_or_else(|| "missing".to_string()))
 }
 
 fn read_cache(cache: &str, key: &str) -> Option<Vec<u16>> {
@@ -4378,7 +4488,7 @@ fn export_gguf(p: &[f32], path: &str) -> io::Result<()> {
                     ("general.name", model_name),
                     ("general.description", "Vertyshka FULL: exact custom architecture, local/global GQA, gated attention, attention residual, shared loop weights and MTP."),
                     ("tokenizer.ggml.model", "gpt2"),
-                    ("tokenizer.ggml.pre", "vertyshka-morphbpe-v2"),
+                    ("tokenizer.ggml.pre", "vertyshka-morphbpe-v6"),
                     ("vertyshka.rope.layout", "half_split"),
                     ("vertyshka.activation", "clamped_swiglu"),
                     ("vertyshka.attention.layout", "mixed_local_global_gqa"),
@@ -4505,16 +4615,55 @@ fn export_gguf(p: &[f32], path: &str) -> io::Result<()> {
 
 // === ТЕСТЫ (команда "тест" и rustc --test) ===
 fn t_tokenizer() -> bool {
-    let text = "fn main() {\n    let x = 1;\n}";
-    encode("привет").len() == 1 && encode("пожалуйста").len() <= 2 && decode(&encode(text)) == text
-        && bpe().merges.len() == VOCAB - MERGE_BASE
+    let tok = bpe();
+    let samples = [
+        "fn main() {\n    let x: usize = 42;\n}",
+        "Привет, мир! Русский + English; emoji 🧠🚀; путь: C:\\Rust\\src",
+        "let long_identifier_name_0123456789 = \"таблица\"; // комментарий",
+        "line\n\t  repeated   whitespace\r\n",
+    ];
+    samples.iter().all(|sample| tok.decode(&tok.encode(sample)) == *sample)
+        && tok.merges.len() == VOCAB - MERGE_BASE
+        && tok.pieces[MERGE_BASE..].iter().filter(|p| !p.contains(&0xff)).all(|p| {
+            p.len() <= MAX_PRETOKEN_BYTES
+                && (!is_whitespace_piece(p) || p.len() <= MAX_WHITESPACE_PRETOKEN_BYTES)
+        })
 }
 fn t_generation_tokens() -> bool {
     let tok = bpe();
     (0..SPECIAL).all(|id| tok.is_generatable(id) == (id == 3))
+        && (BYTE_BASE..BYTE_BASE + 255).all(|id| tok.is_generatable(id))
         && !tok.is_generatable(BYTE_BASE + 255)
-        && decode(&[BYTE_BASE + 255]).is_empty()
+        && tok.decode(&[BYTE_BASE + 255]).is_empty()
         && (MERGE_BASE..VOCAB).all(|id| tok.is_generatable(id) == !tok.pieces[id].contains(&0xff))
+}
+fn t_pre_tokenizer() -> bool {
+    let long_spaces = " ".repeat(257);
+    let long_tabs = "\t".repeat(90);
+    let long_russian = "проверка".repeat(30);
+    let samples = [
+        "",
+        "  hello  world  ",
+        "русский текст и English text",
+        "fn main() { let n = 123456789; }",
+        "emoji 🧠🚀👩‍💻 and combining e\u{301}",
+        "line\n\t  mixed\r\nend",
+    ];
+    let check = |sample: &str| {
+        let pieces = split_words(sample);
+        pieces.iter().all(|piece| {
+            !piece.is_empty()
+                && piece.len() <= if is_whitespace_piece(piece.as_bytes()) {
+                    MAX_WHITESPACE_PRETOKEN_BYTES
+                } else {
+                    MAX_PRETOKEN_BYTES
+                }
+        }) && pieces.iter().copied().collect::<String>() == sample
+    };
+    samples.iter().all(|sample| check(sample))
+        && check(&long_spaces)
+        && check(&long_tabs)
+        && check(&long_russian)
 }
 fn t_attention() -> bool {
     let max_diff = |actual: &[f32], expected: &[f32]| -> (f32, usize) {
@@ -4947,8 +5096,12 @@ fn t_model() -> bool {
     let m = Model::new();
     let mut w = Work::new(true);
     let ids = encode("fn main() { привет мир, что такое спасибо }");
-    w.idx = ids[..ids.len() - 1].to_vec();
-    w.tgt = ids[1..].to_vec();
+    // The test tokenizer fixture intentionally has only a minimal merge table.
+    // Keep the synthetic sequence inside the configured context window.
+    let len = ids.len().min(BLOCK);
+    if len < 2 { return false; }
+    w.idx = ids[..len - 1].to_vec();
+    w.tgt = ids[1..len].to_vec();
     backprop(&m.p, &mut w);
     let shape = w.logits[..w.idx.len() * VOCAB].iter().all(|x| x.is_finite());
     let grad = w.grad[MTP..TOTAL].iter().any(|&g| g != 0.0);
@@ -4956,8 +5109,8 @@ fn t_model() -> bool {
 }
 
 fn self_test() -> bool {
-    let tests: [(&str, fn() -> bool); 21] = [
-        ("tokenizer", t_tokenizer), ("generation tokens", t_generation_tokens),
+    let tests: [(&str, fn() -> bool); 22] = [
+        ("tokenizer", t_tokenizer), ("generation tokens", t_generation_tokens), ("pre-tokenizer bounds", t_pre_tokenizer),
         ("parameter count", t_parameter_count), ("50M->100M padding copy", t_padded_matrix_copy), ("morph", t_morph),
         ("rmsnorm", t_rmsnorm), ("rope", t_rope), ("softmax", t_softmax),
         ("adam", t_adam), ("parallel Adam (large vector)", t_adam_parallel), ("assistant loss mask", t_masked_loss), ("SFT JSONL parser", t_sft_json_parser),
@@ -4984,6 +5137,7 @@ mod tests {
     use super::*;
     #[test] fn tokenizer() { assert!(t_tokenizer()); }
     #[test] fn generation_tokens() { assert!(t_generation_tokens()); }
+    #[test] fn pre_tokenizer_bounds() { assert!(t_pre_tokenizer()); }
     #[test] fn parameter_count() { assert!(t_parameter_count()); }
     #[test] fn padded_matrix_copy_for_checkpoint_migration() { assert!(t_padded_matrix_copy()); }
     #[test] fn morph() { assert!(t_morph()); }
@@ -6215,17 +6369,39 @@ fn cuda_kernel_self_test() -> Result<(), String> {
 }
 
 fn main() {
-    // If the tokenizer is missing or malformed, a new vocabulary must be built from real corpora.
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    // Build/validate the tokenizer as a standalone preparation step: no model allocation or GPU needed.
+    if args.iter().any(|arg| arg == "--build-tokenizer") {
+        if Bpe::load().is_none() {
+            for path in ["rus_corpus.txt", "rust_corpus.txt"] {
+                if fs::metadata(path).map_or(0, |meta| meta.len()) < MIN_CORPUS {
+                    eprintln!("TOKENIZER_BUILD_FAILED: {} отсутствует или меньше 1 MiB.", path);
+                    std::process::exit(2);
+                }
+            }
+        }
+        init_tokenizer();
+        let tok = bpe();
+        let max_piece = tok.pieces[MERGE_BASE..].iter()
+            .filter(|piece| !piece.contains(&0xff)).map(|piece| piece.len()).max().unwrap_or(0);
+        let max_whitespace = tok.pieces[MERGE_BASE..].iter()
+            .filter(|piece| !piece.contains(&0xff) && is_whitespace_piece(piece))
+            .map(|piece| piece.len()).max().unwrap_or(0);
+        println!("TOKENIZER_READY: MorphBPE v6; vocab={}; merges={}; max_piece_bytes={}; max_whitespace_bytes={}",
+            VOCAB, tok.merges.len(), max_piece, max_whitespace);
+        println!("TOKENIZER_FINGERPRINT: {}", tokenizer_fingerprint().unwrap_or_else(|| "unavailable".to_string()));
+        return;
+    }
+    // A clean training run builds V6 from the two actual source corpora.
     if Bpe::load().is_none() {
-        for f in ["rust_corpus.txt", "rus_corpus.txt"] {
-            if fs::metadata(f).map_or(0, |m| m.len()) < MIN_CORPUS {
-                println!("Нет данных: {} отсутствует или меньше 1 МБ. Добавь настоящий корпус; словарь по коротким встроенным фразам не создаётся.", f);
+        for path in ["rus_corpus.txt", "rust_corpus.txt"] {
+            if fs::metadata(path).map_or(0, |meta| meta.len()) < MIN_CORPUS {
+                eprintln!("Нет данных: {} отсутствует или меньше 1 MiB. Добавь корпус; MorphBPE v6 не строится по коротким встроенным фразам.", path);
                 return;
             }
         }
     }
     init_tokenizer();
-    let args: Vec<String> = std::env::args().skip(1).collect();
     let mode = if POCKET { "POCKET" } else { "FULL" };
     println!("Модель {}: {} параметров ({:.3} млн)", mode, TOTAL, TOTAL as f64 / 1_000_000.0);
     println!("Конфигурация: {}; архитектура: {} слоёв × {} прохода с общими весами; D={}, F={}, Q/KV={}/{}, vocab={}, контекст={}",
@@ -6297,7 +6473,7 @@ fn main() {
             println!("Загружен {} (шаг {})", BRAIN, model.t);
         } else if checkpoint_exists {
             if require_checkpoint {
-                eprintln!("ОШИБКА: найден {}, но он несовместим/повреждён или не совпадает с токенизатором. Существующий файл оставлен нетронутым; проверь tokens_v5.txt и vocab_v5.txt.", BRAIN);
+                eprintln!("ОШИБКА: найден {}, но он несовместим/повреждён или не совпадает с токенизатором. Существующий файл оставлен нетронутым; проверь tokens_v6.txt и vocab_v6.txt.", BRAIN);
                 return;
             }
             if !backup_brain() {

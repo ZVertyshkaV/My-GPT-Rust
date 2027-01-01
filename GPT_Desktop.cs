@@ -115,9 +115,8 @@ namespace GPTDesktop
                 AppendChat("Система", "Запускаю локальный Rust-движок. Первый старт может занять несколько секунд.", TextMuted);
                 try
                 {
-                    EnsureEmbeddedFile("VertyshkaVocab", "vocab_v5.txt");
-                    EnsureEmbeddedFile("VertyshkaTokens", "tokens_v5.txt");
                     EnsureEmbeddedFile("VertyshkaSftExample", "sft.example.jsonl");
+                    ArchiveLegacyCheckpointsWithoutMorphBpeV6();
                 }
                 catch (Exception ex)
                 {
@@ -618,8 +617,8 @@ namespace GPTDesktop
             AddFileRow(card, "Checkpoint", brain, 88);
             AddFileRow(card, "Русский корпус", "rus_corpus.txt", 132);
             AddFileRow(card, "Rust-корпус", "rust_corpus.txt", 176);
-            AddFileRow(card, "Токены", "tokens_v5.txt", 220);
-            AddFileRow(card, "Словарь", "vocab_v5.txt", 264);
+            AddFileRow(card, "Токены", "tokens_v6.txt", 220);
+            AddFileRow(card, "Словарь", "vocab_v6.txt", 264);
             AddFileRow(card, "SFT-датасет", "sft.jsonl", 308);
             AddFileRow(card, "Память", "memory.txt", 352);
             checkpointInfo = MakeLabel("Checkpoint будет показан здесь.", 9F, FontStyle.Bold, Green);
@@ -674,17 +673,19 @@ namespace GPTDesktop
 
         private string GetTokenizerFingerprint()
         {
-            if (tokenizerFingerprintLoaded) return cachedTokenizerFingerprint;
+            if (tokenizerFingerprintLoaded && !String.IsNullOrEmpty(cachedTokenizerFingerprint))
+                return cachedTokenizerFingerprint;
             tokenizerFingerprintLoaded = true;
             ulong merges;
             ulong tokens;
-            if (!TryHashFileFNV1a(Path.Combine(baseDir, "vocab_v5.txt"), out merges) ||
-                !TryHashFileFNV1a(Path.Combine(baseDir, "tokens_v5.txt"), out tokens))
+            if (!TryHashFileFNV1a(Path.Combine(baseDir, "vocab_v6.txt"), out merges) ||
+                !TryHashFileFNV1a(Path.Combine(baseDir, "tokens_v6.txt"), out tokens))
             {
                 cachedTokenizerFingerprint = null;
+                tokenizerFingerprintLoaded = false;
                 return null;
             }
-            cachedTokenizerFingerprint = "morphbpe-v2:" + merges.ToString("x16", CultureInfo.InvariantCulture) +
+            cachedTokenizerFingerprint = "morphbpe-v6:pt64-ws8:" + merges.ToString("x16", CultureInfo.InvariantCulture) +
                 "-" + tokens.ToString("x16", CultureInfo.InvariantCulture);
             return cachedTokenizerFingerprint;
         }
@@ -736,9 +737,7 @@ namespace GPTDesktop
                         return String.Format(CultureInfo.InvariantCulture, "Совместим · шаг {0:N0} · loss {1:0.0000}", step, loss);
                     }
 
-                    // Старые файлы без fingerprint всё ещё принимаются движком, но он выдаёт предупреждение.
-                    compatible = true;
-                    return String.Format(CultureInfo.InvariantCulture, "Legacy без fingerprint · шаг {0:N0} · loss {1:0.0000}", step, loss);
+                    return "Нет tokenizer fingerprint — требуется чистый checkpoint MorphBPE v6";
                 }
             }
             catch (Exception ex)
@@ -1212,6 +1211,66 @@ namespace GPTDesktop
             return SendEngineCommand(command, false);
         }
 
+        private void ArchiveLegacyCheckpointsWithoutMorphBpeV6()
+        {
+            string tokenPath = Path.Combine(baseDir, "tokens_v6.txt");
+            string vocabPath = Path.Combine(baseDir, "vocab_v6.txt");
+            bool tokenizerReady = File.Exists(tokenPath) && File.Exists(vocabPath)
+                && new FileInfo(tokenPath).Length > 0 && new FileInfo(vocabPath).Length > 0;
+
+            bool incompatibleCheckpoint = false;
+            string activeCheckpoint = Path.Combine(baseDir, CheckpointName);
+            if (tokenizerReady && File.Exists(activeCheckpoint))
+            {
+                bool compatible;
+                string status = InspectCheckpoint(activeCheckpoint, out compatible);
+                incompatibleCheckpoint = !compatible &&
+                    (status.IndexOf("fingerprint", StringComparison.OrdinalIgnoreCase) >= 0);
+            }
+            if (tokenizerReady && !incompatibleCheckpoint) return;
+
+            string stamp = DateTime.UtcNow.ToString("yyyyMMdd_HHmmss_fff", CultureInfo.InvariantCulture);
+            var candidates = new List<string>();
+            candidates.AddRange(new[]
+            {
+                CheckpointName,
+                CheckpointName + ".best.bin",
+                CheckpointName + ".best.bin.val",
+                CheckpointName + ".best.bin.previous.bin",
+                CheckpointName + ".sft_best.bin",
+                CheckpointName + ".sft_best.bin.val",
+                CheckpointName + ".sft_best.bin.previous.bin"
+            });
+            candidates.AddRange(Directory.GetFiles(baseDir, CheckpointName + ".pre_sft_*.bin"));
+            candidates.AddRange(Directory.GetFiles(baseDir, CheckpointName + ".restore_backup_*"));
+
+            int archivedCount = 0;
+            var seenPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (string candidate in candidates)
+            {
+                string source = Path.IsPathRooted(candidate) ? candidate : Path.Combine(baseDir, candidate);
+                if (!seenPaths.Add(source) || !File.Exists(source)) continue;
+                string destination = source + ".legacy_no_morphbpe6_" + stamp;
+                int suffix = 1;
+                while (File.Exists(destination))
+                {
+                    destination = source + ".legacy_no_morphbpe6_" + stamp + "_" +
+                        suffix.ToString(CultureInfo.InvariantCulture);
+                    suffix++;
+                }
+
+                // Preserve old model state; abort startup if it cannot be archived.
+                File.Move(source, destination);
+                archivedCount++;
+                AppendConsole("Старый checkpoint сохранён без удаления: " + Path.GetFileName(destination), TextMuted);
+            }
+
+            if (archivedCount > 0)
+                AppendConsole("Старые веса несовместимы с MorphBPE v6. Новая модель будет обучаться с нуля.", TextMuted);
+            else if (!tokenizerReady)
+                AppendConsole("MorphBPE v6 ещё не построен. Новый словарь будет создан из русско- и Rust-корпуса до начала обучения.", TextMuted);
+        }
+
         private void StartEngine()
         {
             if (engine != null && !SafeHasExited(engine))
@@ -1254,14 +1313,9 @@ namespace GPTDesktop
                 if (model100m)
                 {
                     string targetCheckpoint = Path.Combine(baseDir, CheckpointName);
-                    string sourceCheckpoint = Path.Combine(baseDir, "brain_v6_full.bin");
-                    if (!File.Exists(targetCheckpoint) && File.Exists(sourceCheckpoint))
+                    if (!File.Exists(targetCheckpoint))
                     {
-                        psi.Arguments += " --import-v6-checkpoint brain_v6_full.bin";
-                    }
-                    else if (!File.Exists(targetCheckpoint))
-                    {
-                        AppendConsole("Checkpoint 100M не найден. Создаю новую модель; после загрузки движка начнётся первое raw pretraining до global step 50 000.", TextMuted);
+                        AppendConsole("Checkpoint 100M не найден. Создаю модель с нуля; сначала Rust построит MorphBPE v6 из корпусов, затем начнётся raw pretraining до global step 50 000.", TextMuted);
                     }
                 }
                 psi.WorkingDirectory = baseDir;
@@ -1748,8 +1802,8 @@ namespace GPTDesktop
             }
             string[] paths = {
                 CheckpointName,
-                "rus_corpus.txt", "rust_corpus.txt", "tokens_v5.txt",
-                "vocab_v5.txt", "sft.jsonl", "memory.txt"
+                "rus_corpus.txt", "rust_corpus.txt", "tokens_v6.txt",
+                "vocab_v6.txt", "sft.jsonl", "memory.txt"
             };
             for (int i = 0; i < fileRows.Count && i < paths.Length; i++)
             {
@@ -1777,7 +1831,7 @@ namespace GPTDesktop
             else
             {
                 checkpointInfo.Text = model100m
-                    ? "100M checkpoint не найден. Для первого переноса нужен brain_v6_full.bin (50M FULL)."
+                    ? "100M checkpoint не найден. Новая модель будет создана после подготовки MorphBPE v6."
                     : "Checkpoint пока не найден. Новый будет создан после первых шагов обучения.";
                 checkpointInfo.ForeColor = model100m ? Color.FromArgb(226, 179, 111) : TextMuted;
             }

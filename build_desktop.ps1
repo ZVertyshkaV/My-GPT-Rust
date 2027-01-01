@@ -57,8 +57,6 @@ $guiSource = Join-Path $PSScriptRoot 'GPT_Desktop.cs'
 $guiExe = Join-Path $PSScriptRoot 'Vertyshka_AI.exe'
 if (-not (Test-Path $guiSource)) { throw "Не найден $guiSource" }
 
-$vocabResource = Join-Path $PSScriptRoot 'vocab_v5.txt'
-$tokensResource = Join-Path $PSScriptRoot 'tokens_v5.txt'
 $sftResource = Join-Path $PSScriptRoot 'sft.example.jsonl'
 $updaterResource = Join-Path $PSScriptRoot 'Update_Vertyshka_AI.ps1'
 $projectManagerResource = Join-Path $PSScriptRoot 'Project_Manager.ps1'
@@ -83,14 +81,14 @@ if ($gitCommand) {
 }
 Set-Content -LiteralPath $buildInfoResource -Value @("run=$buildNumber", "sha=$commitId") -Encoding Ascii
 
-foreach ($resourcePath in @($vocabResource, $tokensResource, $sftResource, $updaterResource, $projectManagerResource, $buildInfoResource)) {
+foreach ($resourcePath in @($sftResource, $updaterResource, $projectManagerResource, $buildInfoResource)) {
     if (-not (Test-Path -LiteralPath $resourcePath -PathType Leaf)) {
         Remove-Item -LiteralPath $buildInfoResource -Force -ErrorAction SilentlyContinue
         throw "Не найден встраиваемый ресурс: $resourcePath"
     }
 }
 
-& $csc /nologo /target:winexe /platform:x64 /codepage:65001 "/out:$guiExe" "/resource:$engineExe,VertyshkaEngine" "/resource:$kernelDll,VertyshkaCudaKernels" "/resource:$vocabResource,VertyshkaVocab" "/resource:$tokensResource,VertyshkaTokens" "/resource:$sftResource,VertyshkaSftExample" "/resource:$updaterResource,VertyshkaUpdater" "/resource:$projectManagerResource,VertyshkaProjectManager" "/resource:$buildInfoResource,VertyshkaBuildInfo" /reference:System.dll /reference:System.Core.dll /reference:System.Drawing.dll /reference:System.Windows.Forms.dll $guiSource
+& $csc /nologo /target:winexe /platform:x64 /codepage:65001 "/out:$guiExe" "/resource:$engineExe,VertyshkaEngine" "/resource:$kernelDll,VertyshkaCudaKernels" "/resource:$sftResource,VertyshkaSftExample" "/resource:$updaterResource,VertyshkaUpdater" "/resource:$projectManagerResource,VertyshkaProjectManager" "/resource:$buildInfoResource,VertyshkaBuildInfo" /reference:System.dll /reference:System.Core.dll /reference:System.Drawing.dll /reference:System.Windows.Forms.dll $guiSource
 $compileExitCode = $LASTEXITCODE
 Remove-Item -LiteralPath $buildInfoResource -Force -ErrorAction SilentlyContinue
 if ($compileExitCode -ne 0 -or -not (Test-Path $guiExe)) {

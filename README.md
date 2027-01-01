@@ -1,6 +1,6 @@
 # Vertyshka_AI
 
-Экспериментальная локальная языковая модель и Rust/CUDA-движок для обучения и генерации текста. Проект ориентирован на русский язык и Rust, поддерживает MorphBPE v5, raw next-token pretraining, диалоговое SFT с assistant-only loss mask, KV-cache при генерации, локальный OpenAI-compatible HTTP API и Windows GUI.
+Экспериментальная локальная языковая модель и Rust/CUDA-движок для обучения и генерации текста. Проект ориентирован на русский язык и Rust, поддерживает MorphBPE v6, raw next-token pretraining, диалоговое SFT с assistant-only loss mask, KV-cache при генерации, локальный OpenAI-compatible HTTP API и Windows GUI.
 
 **Основная ветка проекта: `main`.** В ней основной профиль — FULL 100M. Colab с NVIDIA T4 — рекомендуемый сценарий обучения; Windows поддерживает FULL 100M и два совместимых режима 50M.
 
@@ -27,7 +27,7 @@
 ## Возможности
 
 - Rust decoder-only языковая модель с собственным обучающим и inference-путём.
-- MorphBPE v5: словарь из 8 192 токенов.
+- MorphBPE v6: словарь из 8 192 токенов.
 - POCKET 50M, FULL 50M и FULL 100M — отдельные конфигурации с собственными форматами checkpoint.
 - GQA, RoPE, RMSNorm, QK-Norm, SwiGLU и Multi-Token Prediction (MTP).
 - GGUF export для POCKET и точный custom GGUF v3 export для FULL 50M/100M.
@@ -81,12 +81,11 @@
 
 100M собирается только вместе с FULL (`--cfg full --cfg model_100m`). Это самостоятельная архитектура, а не просто другое название старой модели.
 
-### Перенос 50M → 100M
+### Чистый переход на MorphBPE v6
 
-Colab notebook поддерживает явный warm-start из `brain_v6_full.bin`, если `brain_v7_100m.bin` ещё не существует. Механизм переноса сохраняет совместимые части модели (embedding, первые шесть слоёв, выходную голову и MTP), расширяет FFN и добавляет новые слои. Исходный checkpoint 50M не перезаписывается.
+Стандартный Colab и Windows launcher не переносят веса из старого FULL 50M в FULL 100M и не используют checkpoint, обученный с другой версией токенизатора. Для чистого старта создаётся пара `tokens_v6.txt` / `vocab_v6.txt`; старый checkpoint без этой пары архивируется, а новая модель инициализируется заново. Исходные файлы не удаляются.
 
-При таком переносе optimizer moments и global step сбрасываются: это инициализация новой архитектуры весами прежней модели, а не точное продолжение прежней оптимизационной траектории. Checkpoint POCKET `brain_v6.bin` не является заменой FULL checkpoint для такого импорта.
-
+Ручной импортёр Windows в режиме 100M ищет только `brain_v7_100m.bin`; файл `brain_v6_full.bin` остаётся отдельной 50M моделью.
 ## Вычисления и точность
 
 ### FP32 и Tensor Cores
@@ -118,7 +117,7 @@ CUDA/cuBLAS ускоряют крупные матричные операции 
 
 Основной ноутбук:
 
-[Открыть Vertyshka_AI_Colab.ipynb в Google Colab](https://colab.research.google.com/github/ZVertyshkaV/My-GPT-Rust/blob/main/Vertyshka_AI_Colab.ipynb)
+[Открыть Vertyshka_AI_Colab.ipynb в Google Colab](https://colab.research.google.com/github/ZVertyshkaV/My-GPT-Rust/blob/feature/morphbpe-v6-pretrain/Vertyshka_AI_Colab.ipynb)
 
 [Посмотреть ноутбук в основной ветке main на GitHub](https://github.com/ZVertyshkaV/My-GPT-Rust/blob/main/Vertyshka_AI_Colab.ipynb)
 
@@ -263,8 +262,9 @@ strict CUDA mode и не должен незаметно переходить н
 При запуске `Start_Vertyshka_AI.ps1` пакет автоматически ищет checkpoint в папке
 приложения, рядом с ней, в `Downloads`, `Desktop` и `Documents`. Дополнительную папку
 можно передать через `VERTYSHKA_WEIGHTS_DIR`. Импортёр `Import_Vertyshka_Weights.ps1`
-сначала ищет точные веса выбранного профиля; для FULL 100M он также находит
-`brain_v6_full.bin` и оставляет его рядом с приложением для штатного warm-start.
+сначала ищет точный checkpoint выбранного профиля. Для FULL 100M ищется
+только `brain_v7_100m.bin`; `brain_v6_full.bin` не используется как warm-start и
+остаётся отдельным FULL 50M checkpoint.
 Копирование проверяется по размеру, оригинал по умолчанию сохраняется, существующие
 веса не перезаписываются. Для ручного поиска используй:
 
@@ -356,7 +356,7 @@ Rust-движок через полную проверку весов и fingerp
 .\build_desktop.ps1 -Model100M -NoLaunch
 ```
 
-`build_desktop.ps1` собирает Rust/CUDA engine, native CUDA kernels и WinForms GUI `Vertyshka_AI.exe`. Engine, kernels, словарь, токенизатор, пример SFT и скрипт обновления встраиваются как ресурсы EXE; при запуске приложение извлекает требуемые файлы с проверкой SHA-256. Рядом не нужны `gpt_cuda.exe`, `vert_cuda_kernels.dll`, `vocab_v5.txt`, `tokens_v5.txt` и `Update_Vertyshka_AI.ps1`. Пользовательские checkpoint/корпуса и CUDA Runtime/cuBLAS остаются внешними.
+`build_desktop.ps1` собирает Rust/CUDA engine, native CUDA kernels и WinForms GUI `Vertyshka_AI.exe`. Engine, kernels, пример SFT и скрипт обновления встраиваются как ресурсы EXE; при запуске приложение извлекает их с проверкой SHA-256. Токенизатор MorphBPE v6 не вшивается в EXE: он строится из `rus_corpus.txt` и `rust_corpus.txt` при первом запуске и сохраняется рядом с данными как `tokens_v6.txt` и `vocab_v6.txt`. Пользовательские checkpoint/корпуса, токенизатор и CUDA Runtime/cuBLAS остаются внешними.
 
 ### Данные Windows
 
@@ -367,10 +367,10 @@ Rust-движок через полную проверку весов и fingerp
 
 Токенизатор хранится в:
 
-- `tokens_v5.txt`
-- `vocab_v5.txt`
+- `tokens_v6.txt`
+- `vocab_v6.txt`
 
-Не заменяй эти файлы произвольными версиями при наличии checkpoint: словарь и разбиение на токены должны соответствовать весам. Checkpoint нельзя переносить между POCKET, FULL 50M и FULL 100M простым переименованием.
+Не заменяй эту пару произвольными версиями после начала обучения: fingerprint checkpoint связан с точными файлами словаря и версией pre-tokenizer. Старые `tokens_v5.txt` / `vocab_v5.txt` остаются историческими файлами и не используются движком V6. Checkpoint нельзя переносить между POCKET, FULL 50M и FULL 100M простым переименованием.
 
 GTX 1650 с 4 GB VRAM может использовать CUDA/cuBLAS для FP32 GEMM, но Tensor Cores на ней нет. Полный training workload не помещается целиком в VRAM: часть состояний остаётся в RAM. Для основной 100M тренировки рекомендуется использовать Colab GPU с большим объёмом видеопамяти.
 
@@ -388,13 +388,15 @@ GTX 1650 с 4 GB VRAM может использовать CUDA/cuBLAS для FP3
 
 `prepare_data.py` формирует умеренный стартовый набор из открытых Rust-репозиториев и источника RusLit. Это не полный web-scale корпус, не тысячи книг и не гарантия прав на каждую запись. Перед дальнейшим использованием проверь источник и лицензию каждого набора.
 
-### MorphBPE v5
+### MorphBPE v6
 
 - Размер словаря: 8 192 токена.
 - 6 служебных токенов.
 - 256 byte tokens.
 - 7 930 BPE merges.
-- Словарь и таблица токенов: `vocab_v5.txt` и `tokens_v5.txt`.
+- Словарь и таблица токенов: `vocab_v6.txt` и `tokens_v6.txt`; они создаются из обоих корпусов при первом запуске и должны храниться вместе с checkpoint.
+- Pre-tokenizer ограничивает обычный фрагмент 64 байтами, а пробельный фрагмент — 8 байтами; длинные пробелы не занимают тысячи токенных байтов.
+- Для построения словаря выбираются равномерные окна по всему каждому корпусу: до 8 MiB из русского текста и до 8 MiB из Rust-корпуса. Для файлов меньше 8 MiB используется весь файл.
 
 Python legacy-модель имеет отдельный pre-tokenizer и собственный token cache. Не используй её `.py.u16` кэш как Rust token cache и не считай две реализации токенизатора полностью взаимозаменяемыми.
 
@@ -703,7 +705,7 @@ Manifest использует политику `deny_until_verified`: непод
 
 - [GitHub repository](https://github.com/ZVertyshkaV/My-GPT-Rust)
 - [Основная ветка main](https://github.com/ZVertyshkaV/My-GPT-Rust/tree/main)
-- [Colab notebook](https://colab.research.google.com/github/ZVertyshkaV/My-GPT-Rust/blob/main/Vertyshka_AI_Colab.ipynb)
+- [Colab notebook](https://colab.research.google.com/github/ZVertyshkaV/My-GPT-Rust/blob/feature/morphbpe-v6-pretrain/Vertyshka_AI_Colab.ipynb)
 - [Руководство по датасетам](TRAINING_DATASETS.md)
 - [Manifest источников данных](datasets/corpus_sources_manifest.ru.json)
 - [Руководство по Colab](COLAB_RUST_SETUP.md)
