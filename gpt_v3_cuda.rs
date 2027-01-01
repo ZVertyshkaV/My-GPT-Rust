@@ -48,6 +48,7 @@ const ROPE_BASE: f32 = 10000.0;
 const BATCH: usize = 1; // один Work: не дублируем многогигабайтные активации
 const ACCUM_STEPS: usize = 4; // четыре окна на один optimizer step, Work переиспользуется
 const PRETRAIN_DOMAIN_WEIGHTS: [usize; 5] = [20, 20, 8, 8, 8];
+const KNOWLEDGE_DOMAIN_WEIGHT: usize = 4;
 const EARLY_STOP_PATIENCE: usize = 20; // проверки раз в 200 шагов
 const EARLY_STOP_MIN_DELTA: f32 = 0.001;
 const CHECKPOINT_EVERY: usize = 25; // periodic checkpoint for long Colab sessions
@@ -4859,9 +4860,9 @@ fn load_data(rust_file: Option<&str>) -> Option<Data> {
             }
         }
     }
-    let mut train: Vec<Vec<u16>> = Vec::with_capacity(sources.len() + 1);
-    let mut train_domains = Vec::with_capacity(sources.len() + 1);
-    let mut train_weights = Vec::with_capacity(sources.len() + 1);
+    let mut train: Vec<Vec<u16>> = Vec::with_capacity(sources.len() + 2);
+    let mut train_domains = Vec::with_capacity(sources.len() + 2);
+    let mut train_weights = Vec::with_capacity(sources.len() + 2);
     let mut val: Vec<(String, Vec<u16>)> = Vec::new();
     for (source_index, (label, path)) in sources.iter().enumerate() {
         let bytes = fs::metadata(path).map(|meta| meta.len()).unwrap_or(0);
@@ -4887,6 +4888,30 @@ fn load_data(rust_file: Option<&str>) -> Option<Data> {
         train_domains.push((*label).to_string());
         train_weights.push(pretraining_weight(bytes, PRETRAIN_DOMAIN_WEIGHTS[source_index]));
     }
+
+    // Optional sixth domain: curated static + downloaded Russian Wikipedia articles.
+    // It uses the same MorphBPE v6 files as every other corpus and receives its own sampler weight.
+    let knowledge_path = "knowledge_corpus.txt";
+    if let Ok(meta) = fs::metadata(knowledge_path) {
+        if meta.is_file() && meta.len() > 0 {
+            let mut tokens = read_tokens(knowledge_path);
+            if tokens.is_empty() {
+                eprintln!("корпус Wikipedia/knowledge существует, но не дал токенов: {}", knowledge_path);
+                return None;
+            }
+            let count = tokens.len();
+            let cut = (count / 50).max(BLOCK + 1);
+            if cut > BLOCK && count.saturating_sub(cut) > BLOCK {
+                let held_out = tokens.split_off(count - cut);
+                val.push(("Wikipedia/knowledge".to_string(), held_out));
+            }
+            println!("Корпус Wikipedia/knowledge: {} train-токенов", tokens.len());
+            train.push(repeat_to_window(tokens));
+            train_domains.push("Wikipedia/knowledge".to_string());
+            train_weights.push(pretraining_weight(meta.len(), KNOWLEDGE_DOMAIN_WEIGHT));
+        }
+    }
+
     if let Ok(mem) = fs::read_to_string(MEMORY) {
         if !mem.trim().is_empty() {
             let memory_tokens: Vec<u16> = encode(&mem).iter().map(|&i| i as u16).collect();
@@ -6062,6 +6087,11 @@ fn t_sampler_small_and_memory() -> bool {
     schedule.len() == 44 && schedule.iter().any(|&source| source == 5)
 }
 
+fn t_knowledge_domain_weight() -> bool {
+    pretraining_weight(MIN_CORPUS, KNOWLEDGE_DOMAIN_WEIGHT) == KNOWLEDGE_DOMAIN_WEIGHT
+        && pretraining_weight(16 * 1024, KNOWLEDGE_DOMAIN_WEIGHT) == 1
+}
+
 fn t_adam_fused_decay() -> bool {
     let (mut reference_p, mut reference_m, mut reference_v) =
         (vec![0.5f32; 12], vec![0.01f32; 12], vec![0.02f32; 12]);
@@ -6154,7 +6184,7 @@ fn t_tokenizer_domain_stats() -> bool {
 }
 
 fn self_test() -> bool {
-    let tests: [(&str, fn() -> bool); 26] = [
+    let tests: [(&str, fn() -> bool); 27] = [
         ("tokenizer", t_tokenizer), ("generation tokens", t_generation_tokens), ("pre-tokenizer bounds", t_pre_tokenizer),
         ("parameter count", t_parameter_count), ("50M->100M padding copy", t_padded_matrix_copy), ("morph", t_morph),
         ("rmsnorm", t_rmsnorm), ("rope", t_rope), ("softmax", t_softmax),
@@ -6168,6 +6198,7 @@ fn self_test() -> bool {
         ("training quality review schedule", t_quality_review_schedule),
         ("weighted sampler exact ratios and resume", t_weighted_sampler),
         ("small corpus weight cap and memory weight", t_sampler_small_and_memory),
+        ("Wikipedia domain weight", t_knowledge_domain_weight),
         ("Adam+weight-decay fused equivalence", t_adam_fused_decay),
         ("tokenizer domain stats", t_tokenizer_domain_stats),
         ("attention forward+backward", t_attention),
@@ -7424,6 +7455,14 @@ fn cuda_kernel_self_test() -> Result<(), String> {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(pos) = args.iter().position(|arg| arg == "--train-steps") {
+        let valid = args.get(pos + 1).and_then(|value| value.parse::<usize>().ok())
+            .map_or(false, |steps| steps > 0 && steps <= MAX_STEPS);
+        if !valid {
+            eprintln!("COLAB_TRAIN_STEPS_FAILED: --train-steps ожидает число от 1 до {}.", MAX_STEPS);
+            return;
+        }
+    }
     // Build/validate the tokenizer as a standalone preparation step: no model allocation or GPU needed.
     if args.iter().any(|arg| arg == "--build-tokenizer") {
         if Bpe::load().is_none() {
@@ -7545,7 +7584,7 @@ fn main() {
             // Persist deterministic initial weights and zeroed Adam state before
             // expensive first-run tokenization/training. A restart can then resume
             // from global step 0 instead of reinitializing the network.
-            if args.iter().any(|a| a == "--auto-train-to") {
+            if args.iter().any(|a| a == "--auto-train-to" || a == "--train-steps") {
                 model.loss = 0.0;
                 if !model.save_report() {
                     eprintln!("ОШИБКА: не удалось сохранить начальный checkpoint {}. Автообучение отменено.", BRAIN);
@@ -7644,6 +7683,37 @@ fn main() {
         }
         return;
     }
+
+    // Colab entry point: train exactly N additional global steps, then return.
+    if let Some(pos) = args.iter().position(|a| a == "--train-steps") {
+        let steps = args.get(pos + 1).and_then(|value| value.parse::<usize>().ok()).unwrap_or(0);
+        let Some(target) = model.t.checked_add(steps as u64) else {
+            eprintln!("COLAB_TRAIN_STEPS_FAILED: переполнение global step.");
+            std::process::exit(2);
+        };
+        println!("COLAB_TRAIN_STEPS_START: global {} -> target {} ({} новых шагов)", model.t, target, steps);
+        STOP_TRAINING.store(false, Ordering::Relaxed);
+        match load_data(None) {
+            Some(data) => {
+                let saved = model.train(&data, steps);
+                if !saved || gpu::execution_failed() {
+                    eprintln!("COLAB_TRAIN_STEPS_FAILED: обучение или checkpoint завершились ошибкой; global step {}.", model.t);
+                    std::process::exit(2);
+                }
+                if STOP_TRAINING.load(Ordering::Relaxed) {
+                    println!("COLAB_TRAIN_STEPS_STOPPED: global step {} / {}", model.t, target);
+                } else {
+                    println!("COLAB_TRAIN_STEPS_DONE: global step {} / {}", model.t, target);
+                }
+            }
+            None => {
+                eprintln!("COLAB_TRAIN_STEPS_FAILED: не удалось загрузить учебные корпуса.");
+                std::process::exit(2);
+            }
+        }
+        return;
+    }
+
     print_help();
 
     // Ввод вынесен в отдельный поток: команда «стоп»/«выход» может прервать обучение.
