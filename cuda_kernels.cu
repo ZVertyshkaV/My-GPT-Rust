@@ -628,8 +628,11 @@ float* adam_grad_buffer = nullptr;
 double* adam_partial_buffer = nullptr;
 float* adam_stats_buffer = nullptr; // [0] global grad norm, [1] clip factor
 int* adam_ranges_buffer = nullptr;  // [start0,end0,start1,end1,...]
-size_t adam_capacity = 0;
+size_t adam_m_capacity = 0;
+size_t adam_v_capacity = 0;
+size_t adam_grad_capacity = 0;
 size_t adam_partial_capacity = 0;
+size_t adam_stats_capacity = 0;
 size_t adam_ranges_capacity = 0;
 bool adam_initialized = false;
 std::mutex adam_gate;
@@ -648,8 +651,9 @@ __global__ void adam_norm_partial_kernel(const float* grad, double* partial, siz
     const int tid = threadIdx.x;
     const size_t first = (size_t)blockIdx.x * ADAM_ITEMS_PER_BLOCK + tid;
     double sum = 0.0;
-    for (size_t i = first; i < min((size_t)(blockIdx.x + 1) * ADAM_ITEMS_PER_BLOCK, n);
-         i += ADAM_THREADS) {
+    const size_t block_end = ((size_t)(blockIdx.x + 1) * ADAM_ITEMS_PER_BLOCK < n)
+        ? (size_t)(blockIdx.x + 1) * ADAM_ITEMS_PER_BLOCK : n;
+    for (size_t i = first; i < block_end; i += ADAM_THREADS) {
         const double g = (double)grad[i];
         sum += g * g;
     }
@@ -723,12 +727,12 @@ extern "C" VERTYSHKA_EXPORT int vk_adam_step(
     cudaStream_t caller_stream = reinterpret_cast<cudaStream_t>(stream_ptr);
     const size_t partial_count = (n + ADAM_ITEMS_PER_BLOCK - 1) / ADAM_ITEMS_PER_BLOCK;
     int e = 0;
-    if ((e = ensure_adam_buffer((void**)&adam_m_buffer, adam_capacity, n * sizeof(float)))) return e;
-    if ((e = ensure_adam_buffer((void**)&adam_v_buffer, adam_capacity, n * sizeof(float)))) return e;
-    if ((e = ensure_adam_buffer((void**)&adam_grad_buffer, adam_capacity, n * sizeof(float)))) return e;
+    if ((e = ensure_adam_buffer((void**)&adam_m_buffer, adam_m_capacity, n * sizeof(float)))) return e;
+    if ((e = ensure_adam_buffer((void**)&adam_v_buffer, adam_v_capacity, n * sizeof(float)))) return e;
+    if ((e = ensure_adam_buffer((void**)&adam_grad_buffer, adam_grad_capacity, n * sizeof(float)))) return e;
     if ((e = ensure_adam_buffer((void**)&adam_partial_buffer, adam_partial_capacity,
         partial_count * sizeof(double)))) return e;
-    if ((e = ensure_adam_buffer((void**)&adam_stats_buffer, adam_ranges_capacity,
+    if ((e = ensure_adam_buffer((void**)&adam_stats_buffer, adam_stats_capacity,
         2 * sizeof(float)))) return e;
     if ((e = ensure_adam_buffer((void**)&adam_ranges_buffer, adam_ranges_capacity,
         (size_t)range_count * 2 * sizeof(int)))) return e;
