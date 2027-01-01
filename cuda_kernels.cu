@@ -616,4 +616,173 @@ extern "C" VERTYSHKA_EXPORT int vk_swiglu_forward_device(
     return (int)cudaGetLastError();
 }
 
+
+
+// Persistent GPU Adam state. Moments remain on device between optimizer steps.
+namespace {
+constexpr int ADAM_THREADS = 256;
+constexpr size_t ADAM_ITEMS_PER_BLOCK = 1024;
+float* adam_m_buffer = nullptr;
+float* adam_v_buffer = nullptr;
+float* adam_grad_buffer = nullptr;
+double* adam_partial_buffer = nullptr;
+float* adam_stats_buffer = nullptr; // [0] global grad norm, [1] clip factor
+int* adam_ranges_buffer = nullptr;  // [start0,end0,start1,end1,...]
+size_t adam_capacity = 0;
+size_t adam_partial_capacity = 0;
+size_t adam_ranges_capacity = 0;
+bool adam_initialized = false;
+std::mutex adam_gate;
+
+int ensure_adam_buffer(void** ptr, size_t& capacity, size_t bytes) {
+    if (*ptr && capacity >= bytes) return 0;
+    if (*ptr) { cudaFree(*ptr); *ptr = nullptr; capacity = 0; }
+    cudaError_t e = cudaMalloc(ptr, bytes);
+    if (e != cudaSuccess) return (int)e;
+    capacity = bytes;
+    return 0;
+}
+
+__global__ void adam_norm_partial_kernel(const float* grad, double* partial, size_t n) {
+    __shared__ double sums[ADAM_THREADS];
+    const int tid = threadIdx.x;
+    const size_t first = (size_t)blockIdx.x * ADAM_ITEMS_PER_BLOCK + tid;
+    double sum = 0.0;
+    for (size_t i = first; i < min((size_t)(blockIdx.x + 1) * ADAM_ITEMS_PER_BLOCK, n);
+         i += ADAM_THREADS) {
+        const double g = (double)grad[i];
+        sum += g * g;
+    }
+    sums[tid] = sum;
+    __syncthreads();
+    for (int stride = ADAM_THREADS / 2; stride > 0; stride >>= 1) {
+        if (tid < stride) sums[tid] += sums[tid + stride];
+        __syncthreads();
+    }
+    if (tid == 0) partial[blockIdx.x] = sums[0];
+}
+
+__global__ void adam_norm_finish_kernel(const double* partial, size_t count,
+    float* stats) {
+    __shared__ double sums[ADAM_THREADS];
+    const int tid = threadIdx.x;
+    double sum = 0.0;
+    for (size_t i = tid; i < count; i += ADAM_THREADS) sum += partial[i];
+    sums[tid] = sum;
+    __syncthreads();
+    for (int stride = ADAM_THREADS / 2; stride > 0; stride >>= 1) {
+        if (tid < stride) sums[tid] += sums[tid + stride];
+        __syncthreads();
+    }
+    if (tid == 0) {
+        const double norm = sqrt(sums[0]);
+        stats[0] = (float)norm;
+        stats[1] = norm > 1.0 ? (float)(1.0 / norm) : 1.0f;
+    }
+}
+
+__global__ void adam_update_kernel(float* params, const float* grad, float* m,
+    float* v, const float* stats, const int* ranges, int range_count, size_t n,
+    float lr, float bc1, float bc2, float beta1, float beta2, float eps,
+    float decay_factor) {
+    const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const float g = grad[i] * stats[1];
+    const float mi = beta1 * m[i] + (1.0f - beta1) * g;
+    const float vi = beta2 * v[i] + (1.0f - beta2) * g * g;
+    m[i] = mi;
+    v[i] = vi;
+    float p = params[i] - lr * (mi / bc1) / (sqrtf(vi / bc2) + eps);
+
+    // Ranges are sorted and disjoint. Binary search avoids scanning every range.
+    int lo = 0, hi = range_count;
+    bool apply_decay = false;
+    while (lo < hi) {
+        const int mid = lo + ((hi - lo) >> 1);
+        const int begin = ranges[2 * mid];
+        const int end = ranges[2 * mid + 1];
+        if ((int)i < begin) hi = mid;
+        else if ((int)i >= end) lo = mid + 1;
+        else { apply_decay = true; break; }
+    }
+    if (apply_decay) p *= decay_factor;
+    params[i] = p;
+}
+} // namespace
+
+extern "C" VERTYSHKA_EXPORT int vk_adam_step(
+    float* device_params, float* host_params, const float* host_grad,
+    const float* host_m, const float* host_v, const int* host_ranges,
+    int range_count, size_t n, float lr, float bc1, float bc2,
+    float beta1, float beta2, float eps, float decay_factor, int reset_state,
+    void* stream_ptr, float* host_norm) {
+    if (!device_params || !host_params || !host_grad || !host_m || !host_v ||
+        !host_ranges || range_count <= 0 || n == 0 || !stream_ptr || !host_norm)
+        return (int)cudaErrorInvalidValue;
+    std::lock_guard<std::mutex> lock(adam_gate);
+    cudaStream_t caller_stream = reinterpret_cast<cudaStream_t>(stream_ptr);
+    const size_t partial_count = (n + ADAM_ITEMS_PER_BLOCK - 1) / ADAM_ITEMS_PER_BLOCK;
+    int e = 0;
+    if ((e = ensure_adam_buffer((void**)&adam_m_buffer, adam_capacity, n * sizeof(float)))) return e;
+    if ((e = ensure_adam_buffer((void**)&adam_v_buffer, adam_capacity, n * sizeof(float)))) return e;
+    if ((e = ensure_adam_buffer((void**)&adam_grad_buffer, adam_capacity, n * sizeof(float)))) return e;
+    if ((e = ensure_adam_buffer((void**)&adam_partial_buffer, adam_partial_capacity,
+        partial_count * sizeof(double)))) return e;
+    if ((e = ensure_adam_buffer((void**)&adam_stats_buffer, adam_ranges_capacity,
+        2 * sizeof(float)))) return e;
+    if ((e = ensure_adam_buffer((void**)&adam_ranges_buffer, adam_ranges_capacity,
+        (size_t)range_count * 2 * sizeof(int)))) return e;
+
+    if (reset_state || !adam_initialized) {
+        if ((e = (int)cudaMemcpyAsync(adam_m_buffer, host_m, n * sizeof(float),
+            cudaMemcpyHostToDevice, caller_stream))) return e;
+        if ((e = (int)cudaMemcpyAsync(adam_v_buffer, host_v, n * sizeof(float),
+            cudaMemcpyHostToDevice, caller_stream))) return e;
+    }
+    if ((e = (int)cudaMemcpyAsync(adam_grad_buffer, host_grad, n * sizeof(float),
+        cudaMemcpyHostToDevice, caller_stream))) return e;
+    if ((e = (int)cudaMemcpyAsync(adam_ranges_buffer, host_ranges,
+        (size_t)range_count * 2 * sizeof(int), cudaMemcpyHostToDevice, caller_stream))) return e;
+
+    adam_norm_partial_kernel<<<(unsigned)partial_count, ADAM_THREADS, 0, caller_stream>>>(
+        adam_grad_buffer, adam_partial_buffer, n);
+    if ((e = (int)cudaGetLastError())) return e;
+    adam_norm_finish_kernel<<<1, ADAM_THREADS, 0, caller_stream>>>(
+        adam_partial_buffer, partial_count, adam_stats_buffer);
+    if ((e = (int)cudaGetLastError())) return e;
+    adam_update_kernel<<<(unsigned)((n + 255) / 256), 256, 0, caller_stream>>>(
+        device_params, adam_grad_buffer, adam_m_buffer, adam_v_buffer, adam_stats_buffer,
+        adam_ranges_buffer, range_count, n, lr, bc1, bc2, beta1, beta2, eps, decay_factor);
+    if ((e = (int)cudaGetLastError())) return e;
+
+    if ((e = (int)cudaMemcpyAsync(host_params, device_params, n * sizeof(float),
+        cudaMemcpyDeviceToHost, caller_stream))) return e;
+    if ((e = (int)cudaMemcpyAsync(host_norm, adam_stats_buffer, sizeof(float),
+        cudaMemcpyDeviceToHost, caller_stream))) return e;
+    if ((e = (int)cudaStreamSynchronize(caller_stream))) return e;
+    adam_initialized = true;
+    return 0;
+}
+
+extern "C" VERTYSHKA_EXPORT int vk_adam_snapshot(
+    float* host_m, float* host_v, size_t n, void* stream_ptr) {
+    if (!host_m || !host_v || n == 0 || !stream_ptr) return (int)cudaErrorInvalidValue;
+    std::lock_guard<std::mutex> lock(adam_gate);
+    if (!adam_initialized) return (int)cudaErrorNotReady;
+    cudaStream_t caller_stream = reinterpret_cast<cudaStream_t>(stream_ptr);
+    int e = (int)cudaMemcpyAsync(host_m, adam_m_buffer, n * sizeof(float),
+        cudaMemcpyDeviceToHost, caller_stream);
+    if (e) return e;
+    e = (int)cudaMemcpyAsync(host_v, adam_v_buffer, n * sizeof(float),
+        cudaMemcpyDeviceToHost, caller_stream);
+    if (e) return e;
+    return (int)cudaStreamSynchronize(caller_stream);
+}
+
+extern "C" VERTYSHKA_EXPORT int vk_adam_reset() {
+    std::lock_guard<std::mutex> lock(adam_gate);
+    adam_initialized = false;
+    return 0;
+}
+
 extern "C" VERTYSHKA_EXPORT int vk_cuda_kernels_version() { return 1; }
