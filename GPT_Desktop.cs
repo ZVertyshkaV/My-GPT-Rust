@@ -1338,6 +1338,37 @@ namespace GPTDesktop
             while (normalized.StartsWith(">", StringComparison.Ordinal))
                 normalized = normalized.Substring(1).TrimStart();
 
+            if (normalized.StartsWith(QualityBeginPrefix, StringComparison.Ordinal))
+            {
+                long.TryParse(normalized.Substring(QualityBeginPrefix.Length), out pendingQualityStep);
+                return true;
+            }
+            if (normalized.StartsWith(QualityPromptPrefix, StringComparison.Ordinal))
+            {
+                pendingQualityPrompt = normalized.Substring(QualityPromptPrefix.Length);
+                return true;
+            }
+            if (normalized == QualityAnswerBegin)
+            {
+                capturingQualityAnswer = true;
+                pendingQualityAnswer.Length = 0;
+                return true;
+            }
+            if (capturingQualityAnswer)
+            {
+                if (normalized == QualityAnswerEnd)
+                {
+                    capturingQualityAnswer = false;
+                    ShowQualityReview(
+                        pendingQualityStep,
+                        pendingQualityPrompt,
+                        pendingQualityAnswer.ToString().TrimEnd('\r', '\n'));
+                    return true;
+                }
+                pendingQualityAnswer.AppendLine(line);
+                return true;
+            }
+
             if (normalized == ChatBegin)
             {
                 capturingAssistant = true;
@@ -1390,6 +1421,134 @@ namespace GPTDesktop
                 SetTrainingInfo("Сессия обучения завершена. Checkpoint сохранён движком.", Green);
                 RefreshFiles();
             }
+        }
+
+        private void ShowQualityReview(long globalStep, string prompt, string answer)
+        {
+            if (IsDisposed || !IsHandleCreated || closing) return;
+            if (InvokeRequired)
+            {
+                try { BeginInvoke((MethodInvoker)delegate { ShowQualityReview(globalStep, prompt, answer); }); } catch { }
+                return;
+            }
+
+            // Keep the UI to one visible card. An unanswered older sample is
+            // explicitly recorded as skipped rather than silently overwritten.
+            if (qualityReviewPending) CompleteQualityReview("skipped");
+
+            pendingQualityStep = globalStep;
+            pendingQualityPrompt = prompt ?? "";
+            pendingQualityText = answer ?? "";
+            qualityReviewPending = true;
+
+            qualityReviewStepLabel.Text = "Контрольная проверка · global step " + globalStep.ToString("N0");
+            qualityReviewPromptLabel.Text = pendingQualityPrompt;
+            qualityReviewAnswer.Text = pendingQualityText.Length == 0 ? "(Пустой ответ)" : pendingQualityText;
+            qualityReviewAnswer.SelectionStart = 0;
+            qualityReviewAnswer.SelectionLength = 0;
+            qualityReviewCorrection.Clear();
+            qualityReviewCard.Visible = true;
+            ShowPage("Обучение");
+            SetTrainingInfo("Оцени ответ модели на шаге " + globalStep.ToString("N0") + ". Оценка сохранится отдельно от checkpoint.", Accent);
+            qualityReviewCard.BringToFront();
+        }
+
+        private string EscapeQualityJson(string value)
+        {
+            if (value == null) value = "";
+            return value.Replace("\\", "\\\\")
+                .Replace("\"", "\\\"")
+                .Replace("\r", "\\r")
+                .Replace("\n", "\\n")
+                .Replace("\t", "\\t");
+        }
+
+        private void AppendQualityJsonLine(string path, string json)
+        {
+            using (var stream = new FileStream(path, FileMode.Append, FileAccess.Write, FileShare.Read))
+            using (var writer = new StreamWriter(stream, new UTF8Encoding(false)))
+            {
+                writer.WriteLine(json);
+                writer.Flush();
+                stream.Flush(true);
+            }
+        }
+
+        private void CompleteQualityReview(string rating)
+        {
+            if (!qualityReviewPending) return;
+
+            string correction = qualityReviewCorrection == null ? "" : qualityReviewCorrection.Text.Trim();
+            string profile = model100m ? "FULL_100M" : (fullMode ? "FULL_50M" : "POCKET_50M");
+            string createdUtc = DateTime.UtcNow.ToString("o", CultureInfo.InvariantCulture);
+            string feedbackPath = Path.Combine(baseDir, "quality_feedback.jsonl");
+            string rawRecord = "{"
+                + "\"schema\":\"vertyshka-quality-v1\","
+                + "\"created_utc\":\"" + EscapeQualityJson(createdUtc) + "\","
+                + "\"model\":\"" + profile + "\","
+                + "\"global_step\":" + pendingQualityStep.ToString(CultureInfo.InvariantCulture) + ","
+                + "\"rating\":\"" + EscapeQualityJson(rating) + "\","
+                + "\"prompt\":\"" + EscapeQualityJson(pendingQualityPrompt) + "\","
+                + "\"answer\":\"" + EscapeQualityJson(pendingQualityText) + "\","
+                + "\"correction\":\"" + EscapeQualityJson(correction) + "\""
+                + "}";
+
+            try
+            {
+                AppendQualityJsonLine(feedbackPath, rawRecord);
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(
+                    "Не удалось сохранить оценку. Карточка оставлена открытой.\r\n" + ex.Message,
+                    "Оценка ответа",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Error);
+                return;
+            }
+
+            // Only liked answers or an explicit user correction become positive
+            // SFT targets. A disliked raw model answer is never trained as good.
+            string supervisedAnswer = "";
+            if (rating == "like")
+                supervisedAnswer = correction.Length > 0 ? correction : pendingQualityText;
+            else if (rating == "dislike" && correction.Length > 0)
+                supervisedAnswer = correction;
+
+            bool addedToSft = false;
+            if (supervisedAnswer.Trim().Length > 0)
+            {
+                string sftPath = Path.Combine(baseDir, "quality_feedback_sft.jsonl");
+                string sftRecord = "{\"messages\":["
+                    + "{\"role\":\"user\",\"content\":\"" + EscapeQualityJson(pendingQualityPrompt) + "\"},"
+                    + "{\"role\":\"assistant\",\"content\":\"" + EscapeQualityJson(supervisedAnswer) + "\"}"
+                    + "]}";
+                try
+                {
+                    AppendQualityJsonLine(sftPath, sftRecord);
+                    addedToSft = true;
+                }
+                catch (Exception ex)
+                {
+                    AppendConsole("Оценка сохранена, но SFT-пример не удалось добавить: " + ex.Message, Red);
+                }
+            }
+
+            long savedStep = pendingQualityStep;
+            qualityReviewPending = false;
+            qualityReviewCard.Visible = false;
+            qualityReviewCorrection.Clear();
+
+            string status = rating == "like" ? "Ответ понравился." :
+                rating == "dislike" ? "Ответ отмечен как плохой." : "Проверка пропущена.";
+            if (addedToSft) status += " Пример добавлен в quality_feedback_sft.jsonl.";
+            else if (rating == "dislike" && correction.Length == 0)
+                status += " Для SFT понадобится исправленный вариант.";
+            SetTrainingInfo(status + " Global step " + savedStep.ToString("N0"), rating == "dislike" ? Red : Green);
+            AppendConsole(
+                "QUALITY_REVIEW_SAVED: step " + savedStep.ToString(CultureInfo.InvariantCulture)
+                + ", rating=" + rating + (addedToSft ? ", SFT example added" : ""),
+                Green);
         }
 
         private void AppendChat(string speaker, string message, Color color)
