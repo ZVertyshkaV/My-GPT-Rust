@@ -1408,9 +1408,15 @@ namespace GPTDesktop
             var folders = MakeCard();
             folders.Height = 108;
             folders.Controls.Add(MakeLabel("Папки приложения", 12F, FontStyle.Bold, TextMain));
-            folders.Controls.Add(MakeButton("Открыть папку приложения", CardAlt, delegate { OpenProjectFolder(); }).WithLocation(16, 48));
-            folders.Controls.Add(MakeButton("Открыть workspace", CardAlt, delegate { OpenWorkspaceFolder(); }).WithLocation(236, 48));
-            folders.Controls.Add(MakeButton("Проверить GPU", CardAlt, delegate { RefreshGpuAsync(); }).WithLocation(426, 48));
+            var openAppFolder = MakeButton("Открыть папку приложения", CardAlt, delegate { OpenProjectFolder(); });
+            openAppFolder.Location = new Point(16, 48);
+            folders.Controls.Add(openAppFolder);
+            var openWorkspace = MakeButton("Открыть workspace", CardAlt, delegate { OpenWorkspaceFolder(); });
+            openWorkspace.Location = new Point(236, 48);
+            folders.Controls.Add(openWorkspace);
+            var checkGpu = MakeButton("Проверить GPU", CardAlt, delegate { RefreshGpuAsync(); });
+            checkGpu.Location = new Point(426, 48);
+            folders.Controls.Add(checkGpu);
             stack.Controls.Add(folders);
 
             var safety = MakeCard();
