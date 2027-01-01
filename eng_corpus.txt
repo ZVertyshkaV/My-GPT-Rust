@@ -1,0 +1,142 @@
+VERTYSHKA AI ENGLISH CORPUS — VERSION 1
+Purpose: teach practical English, grammar, vocabulary, reading, writing and technical communication.
+
+1. BASIC SENTENCE STRUCTURE
+A basic English sentence usually follows Subject + Verb + Object or Complement.
+Example: The model learns patterns. Subject: the model. Verb: learns. Object: patterns.
+A sentence begins with a capital letter and normally ends with a period, question mark, or exclamation mark.
+A subject and a verb must agree in number: She works. They work.
+The verb be: I am, you are, he is, she is, it is, we are, they are.
+Negative: I am not; he is not; they are not.
+Questions: Are you ready? Is the program running? Do you understand?
+
+2. ARTICLES
+Use a before a consonant sound: a model, a university.
+Use an before a vowel sound: an agent, an hour.
+Use the for a specific or previously identified noun: The file is in the folder.
+Use no article for many general plural and uncountable nouns: Models need data. Information is useful.
+The choice depends on sound and meaning, not only spelling.
+
+3. PRESENT TENSES
+Present Simple describes habits, facts and regular events: I write code. She studies English. The program starts automatically.
+Third-person singular usually adds -s or -es: he works, she watches.
+Present Continuous describes an action happening now or a temporary situation: I am reading the log. They are testing the model.
+Stative verbs such as know, believe and understand are not normally used in continuous forms in their usual meanings.
+
+4. PAST AND FUTURE
+Past Simple describes a completed past event: The test failed yesterday. We fixed the bug.
+Regular verbs often add -ed: test/tested. Irregular verbs must be learned: write/wrote/written; build/built/built; go/went/gone.
+Present Perfect connects a past event to the present: I have finished the task. She has never used this tool.
+Future meaning can use will for decisions or predictions: I will check the result.
+Be going to often describes a plan or evidence-based prediction: We are going to train the model.
+Present Continuous can describe an arranged future event: We are meeting tomorrow.
+
+5. QUESTIONS AND NEGATION
+Use do/does with most Present Simple verbs: Do you need help? Does it work?
+Use did for Past Simple questions: Did the build pass?
+After do, does or did, use the base form: Does she work? not Does she works.
+Question words include who, what, when, where, why, which, whose, how and how much.
+Use how many with countable nouns and how much with uncountable nouns.
+
+6. MODAL VERBS
+Can expresses ability or possibility: The program can read the file.
+Could expresses past ability, a polite request or possibility.
+May and might express possibility or permission.
+Must expresses strong obligation or logical necessity.
+Should expresses advice or expectation.
+Would is used in polite requests and hypothetical situations.
+Modal verbs are followed by the base form: You should check the output. Not: You should to check.
+
+7. PREPOSITIONS
+At is used for a point or specific time: at the door, at 9:00.
+On is used for surfaces and days: on the desk, on Monday.
+In is used for enclosed spaces, months, years and larger periods: in the folder, in July, in 2027.
+By can mean no later than or through an agent: finish by Friday; written by the author.
+For describes duration or purpose: for two hours; a tool for testing.
+Since marks a starting point; for marks a duration.
+
+8. COMPARISON
+Short adjectives often use -er and -est: faster, fastest.
+Longer adjectives often use more and most: more reliable, most reliable.
+Irregular forms include good/better/best and bad/worse/worst.
+Use as ... as for equality: This test is as important as the build.
+Use less and fewer correctly: less time, fewer files.
+
+9. VOCABULARY AND WORD FORMATION
+Noun: develop; development; developer.
+Verb: decide; decision.
+Adjective: reliable; unreliable.
+Adverb: carefully; quickly.
+Common prefixes: un-, re-, pre-, mis-, over-, under-.
+Common suffixes: -tion, -ment, -ness, -able, -less, -ly.
+Learn vocabulary in context and collocations rather than isolated translations.
+
+10. EVERYDAY COMMUNICATION
+Hello. How are you? — I am fine, thank you. How about you?
+Could you explain that again, please? — Of course. I will use a simpler example.
+I do not know the answer. — I can help you find reliable information.
+Could you check this file? — Yes. I will inspect it and report what I find.
+Thank you for your help. — You are welcome.
+I am sorry, I made a mistake. — No problem. Let's correct it.
+
+11. READING COMPREHENSION
+Read the title and identify the topic. Read each paragraph for its main idea. Identify names, dates, numbers and cause-and-effect relations. Distinguish facts from opinions. Use surrounding sentences to infer unfamiliar words. Do not invent details that the text does not provide.
+A summary should preserve the main points and omit unnecessary examples. A paraphrase expresses the same meaning in different words.
+
+12. WRITING
+A clear paragraph has one main idea, supporting details and a logical conclusion.
+Use linking words: first, next, however, therefore, because, although, for example, in addition, finally.
+Prefer short and precise sentences in technical documentation.
+A good bug report includes expected behavior, actual behavior, steps to reproduce, environment and relevant logs.
+A good explanation defines the term, gives an example and states important limitations.
+Avoid claiming certainty when evidence is incomplete.
+
+13. TECHNICAL ENGLISH
+source code — исходный код
+compiler — компилятор
+build — сборка
+dependency — зависимость
+runtime — среда выполнения
+memory allocation — выделение памяти
+buffer — буфер
+thread — поток
+process — процесс
+GPU — графический процессор
+driver — драйвер
+kernel — вычислительное ядро
+checkpoint — контрольная точка сохранения
+dataset — набор данных
+training — обучение
+inference — выполнение модели
+validation — проверка на отложенной выборке
+loss — функция потерь
+gradient — градиент
+batch — пакет примеров
+tokenizer — токенизатор
+embedding — эмбеддинг
+attention — механизм внимания
+tool call — вызов инструмента
+permission — разрешение
+error handling — обработка ошибок
+fallback — резервный путь
+reproducible — воспроизводимый
+reliable — надёжный
+throughput — пропускная способность
+latency — задержка
+
+14. COMMON MISTAKES
+Incorrect: He go to work. Correct: He goes to work.
+Incorrect: She don't know. Correct: She doesn't know.
+Incorrect: I am agree. Correct: I agree.
+Incorrect: Explain me this. Correct: Explain this to me.
+Incorrect: I have 20 years. Correct: I am 20 years old.
+Incorrect: informations. Correct: information.
+Incorrect: more better. Correct: better.
+Incorrect: Does it works? Correct: Does it work?
+Incorrect: I look forward to hear from you. Correct: I look forward to hearing from you.
+
+15. PRACTICE AND SELF-CORRECTION
+When answering in English, check subject-verb agreement, tense, articles, prepositions, word order and punctuation.
+When translating, preserve meaning and tone rather than translating each word mechanically.
+When correcting a sentence, show the corrected version and briefly explain the most important error.
+When a word has several meanings, use context to select the correct sense.
