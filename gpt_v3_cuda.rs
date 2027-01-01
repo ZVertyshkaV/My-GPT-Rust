@@ -3329,6 +3329,12 @@ impl Model {
         let mut workers: Vec<Work> = (0..BATCH).map(|_| Work::new(true)).collect();
         let mut total = zeros(TOTAL);
         let mut clock = Instant::now();
+        let source_schedule = if set.sft { Vec::new() } else { weighted_round_robin(&set.train_weights) };
+        if !set.sft && (source_schedule.is_empty() || set.train_domains.len() != data.len()
+            || set.train_weights.len() != data.len()) {
+            eprintln!("ошибка sampler: список доменов/весов не соответствует загруженным корпусам");
+            return false;
+        }
         let diagnostic_interval = std::env::var("VERTYSHKA_DIAGNOSTICS_EVERY")
             .ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(1).max(1);
         let best_path = if set.sft {
@@ -3380,7 +3386,9 @@ impl Model {
             }
             // Sampling depends on the global step, so resuming does not replay the initial windows.
             let mut sample_rng = Rng(self.t.wrapping_add(0x9e3779b97f4a7c15).max(1));
-            let mut turn = ((self.t % MEMORY_EVERY as u64) as usize * BATCH * ACCUM_STEPS) % MEMORY_EVERY;
+            let global_window_base = self.t.saturating_mul((BATCH * ACCUM_STEPS) as u64);
+            let mut sampled_windows = vec![0usize; data.len()];
+            let mut sampled_tokens = vec![0usize; data.len()];
             total.fill(0.0);
             let mut loss = 0.0;
             let mut backprop_seconds = 0.0f32;
@@ -3392,20 +3400,20 @@ impl Model {
             let sync_before = gpu::stream_sync_count();
             let uploads_before = gpu::weight_upload_count();
             let linear_fallback_before = gpu::linear_cpu_fallback_count();
+            let linear_backward_fallback_before = gpu::linear_backward_cpu_fallback_count();
             // Gradient accumulation: веса не обновляются между micro-окнами;
             // один Work повторно используется, поэтому пик RAM почти не растёт.
             for w in workers.iter_mut() { w.stage_timings.reset(); }
             for _micro in 0..ACCUM_STEPS {
                 for w in workers.iter_mut() {
-                    let slot = turn % MEMORY_EVERY;
-                    let src = if set.sft { 0 } else if data.len() > 2 && slot == MEMORY_EVERY - 1 {
-                        2
-                    } else if slot >= MEMORY_EVERY * 3 / 4 {
+                    let window_ordinal = sampled_windows.iter().sum::<usize>() as u64;
+                    let src = if set.sft {
                         0
                     } else {
-                        1
+                        source_schedule[((global_window_base + window_ordinal) % source_schedule.len() as u64) as usize]
                     };
-                    turn += 1;
+                    sampled_windows[src] += 1;
+                    sampled_tokens[src] += BLOCK;
                     let d = &data[src];
                     if let Some(mask) = set.train_masks.get(src).and_then(|m| m.as_deref()) {
                         let supervised = &set.sft_positions;
@@ -3466,6 +3474,7 @@ impl Model {
             let stream_syncs = gpu::stream_sync_count().saturating_sub(sync_before);
             let weight_uploads = gpu::weight_upload_count().saturating_sub(uploads_before);
             let linear_fallbacks = gpu::linear_cpu_fallback_count().saturating_sub(linear_fallback_before);
+            let linear_backward_fallbacks = gpu::linear_backward_cpu_fallback_count().saturating_sub(linear_backward_fallback_before);
             let backprop_cpu_estimate = (backprop_seconds - gemm_seconds - kernel_seconds).max(0.0);
             let stages = &workers[0].stage_timings;
             eprintln!("step {}/{} (global {}) loss {:.4} grad_norm {:.3e}  {:.1} с/шаг  {:.0} токенов/с  backprop {:.2} с (forward {:.2}; attention fwd {:.2}; FFN {:.2}; backward {:.2}; attention bwd {:.2}; CE {:.2}; GEMM+sync {:.2}; CUDA kernels {:.2}; CPU/прочее ~{:.2}; {} GEMM)  Adam+decay {:.2} с  CPU threads={}",
@@ -3474,8 +3483,15 @@ impl Model {
                 stages.attention_backward, stages.cross_entropy, gemm_seconds, kernel_seconds,
                 backprop_cpu_estimate, gemm_calls, optimizer_seconds, optimizer_threads(TOTAL));
             if step == 1 || step % diagnostic_interval == 0 || step == steps {
-                eprintln!("GPU_IO: H2D {:.1} MiB | D2H {:.1} MiB | stream_sync {} | weight_uploads {} | linear_CPU_fallbacks {}",
-                    h2d_mib, d2h_mib, stream_syncs, weight_uploads, linear_fallbacks);
+                eprintln!("GPU_IO: H2D {:.1} MiB | D2H {:.1} MiB | stream_sync {} | weight_uploads {} | linear_CPU_fallbacks fwd={} bwd={}",
+                    h2d_mib, d2h_mib, stream_syncs, weight_uploads, linear_fallbacks, linear_backward_fallbacks);
+                if !set.sft {
+                    let domains = set.train_domains.iter().enumerate().map(|(i, name)| {
+                        format!("{}={} windows/{} tokens (weight {})", name, sampled_windows[i],
+                            sampled_tokens[i], set.train_weights[i])
+                    }).collect::<Vec<_>>().join("; ");
+                    eprintln!("DOMAIN_WINDOWS global_step={} {}", self.t, domains);
+                }
             }
             if step % CHECKPOINT_EVERY == 0 {
                 if !self.save_report() { return false; }
@@ -3951,6 +3967,13 @@ fn weighted_round_robin(weights: &[usize]) -> Vec<usize> {
 
 fn pretraining_weight(bytes: u64, normal_weight: usize) -> usize {
     if bytes < MIN_CORPUS { 1 } else { normal_weight.max(1) }
+}
+
+fn weighted_source_for_window(weights: &[usize], global_window: u64) -> Option<usize> {
+    let schedule = weighted_round_robin(weights);
+    if schedule.is_empty() { None } else {
+        Some(schedule[(global_window % schedule.len() as u64) as usize])
+    }
 }
 
 fn load_data(rust_file: Option<&str>) -> Option<Data> {
@@ -5156,8 +5179,36 @@ fn t_model() -> bool {
     shape && grad && w.loss.is_finite()
 }
 
+fn t_weighted_sampler() -> bool {
+    let weights = [20usize, 20, 8, 8, 8];
+    let schedule = weighted_round_robin(&weights);
+    if schedule.len() != 64 { return false; }
+    let mut counts = [0usize; 5];
+    for &source in &schedule {
+        if source >= counts.len() { return false; }
+        counts[source] += 1;
+    }
+    counts == weights
+        && (0..schedule.len() as u64).all(|step| {
+            weighted_source_for_window(&weights, step) == Some(schedule[step as usize])
+                && weighted_source_for_window(&weights, step + 64) == Some(schedule[step as usize])
+        })
+}
+
+fn t_sampler_small_and_memory() -> bool {
+    let weights = [20usize, 20, 8, 8, 8];
+    let effective: Vec<usize> = weights.iter().enumerate()
+        .map(|(i, &weight)| pretraining_weight(
+            if i < 2 { MIN_CORPUS } else { 16 * 1024 }, weight))
+        .chain(std::iter::once(1usize)) // connected memory.txt
+        .collect();
+    if effective != [20, 20, 1, 1, 1, 1] { return false; }
+    let schedule = weighted_round_robin(&effective);
+    schedule.len() == 44 && schedule.iter().any(|&source| source == 5)
+}
+
 fn self_test() -> bool {
-    let tests: [(&str, fn() -> bool); 22] = [
+    let tests: [(&str, fn() -> bool); 24] = [
         ("tokenizer", t_tokenizer), ("generation tokens", t_generation_tokens), ("pre-tokenizer bounds", t_pre_tokenizer),
         ("parameter count", t_parameter_count), ("50M->100M padding copy", t_padded_matrix_copy), ("morph", t_morph),
         ("rmsnorm", t_rmsnorm), ("rope", t_rope), ("softmax", t_softmax),
@@ -5169,6 +5220,8 @@ fn self_test() -> bool {
         ("checkpoint source filename guard", t_checkpoint_source_name_guard), ("FULL GGUF manifest", t_full_gguf_manifest),
         ("KV cache equivalence", t_kv_cache_equivalence),
         ("training quality review schedule", t_quality_review_schedule),
+        ("weighted sampler exact ratios and resume", t_weighted_sampler),
+        ("small corpus weight cap and memory weight", t_sampler_small_and_memory),
         ("attention forward+backward", t_attention),
     ];
     let mut all = true;
@@ -5212,6 +5265,8 @@ mod tests {
     #[test] fn full_gguf_tensor_manifest_covers_all_weights() { assert!(t_full_gguf_manifest()); }
     #[test] fn kv_cache_equivalence() { assert!(t_kv_cache_equivalence()); }
     #[test] fn training_quality_review_schedule() { assert!(t_quality_review_schedule()); }
+    #[test] fn weighted_sampler_exact_ratios_and_resume() { assert!(t_weighted_sampler()); }
+    #[test] fn sampler_small_corpus_and_memory_weight() { assert!(t_sampler_small_and_memory()); }
     #[test] fn attention() { assert!(t_attention()); }
     #[test] fn api_requires_loopback_host_and_rejects_origin() {
         assert!(local_request_headers_allowed("POST /health HTTP/1.1\r\nHost: 127.0.0.1:8000\r\n\r\n"));
