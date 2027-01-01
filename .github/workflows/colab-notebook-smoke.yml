@@ -36,6 +36,7 @@ jobs:
               "wiki_live_generated.txt",
               "knowledge_corpus.txt",
               "VERTYSHKA_REQUIRE_CUDA_KERNELS",
+              "VERTYSHKA_DISABLE_EARLY_STOP",
               "STOP_REQUESTED",
           )
           for token in required:
