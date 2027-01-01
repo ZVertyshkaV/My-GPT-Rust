@@ -2881,14 +2881,28 @@ fn backprop(p: &[f32], w: &mut Work) {
 // === ADAM ===
 /// Adam с clipping по глобальной норме. Возвращает исходную норму градиента (до clipping).
 /// Bias correction считается через f64/exp_m1: без u64 -> i32 переполнения в powi(t).
+/// Adam with global-norm clipping. If decay ranges are supplied, decoupled weight
+/// decay is fused into the same parameter pass (Adam update, then decay per element).
 fn adam(p: &mut [f32], g: &[f32], m: &mut [f32], v: &mut [f32], t: u64, lr: f32) -> f64 {
-    let workers = optimizer_threads(g.len());
+    adam_internal(p, g, m, v, t, lr, None, 1.0)
+}
+
+fn adam_with_decay(p: &mut [f32], g: &[f32], m: &mut [f32], v: &mut [f32],
+    t: u64, lr: f32, decay_factor: f32) -> f64 {
+    let ranges = decay_ranges();
+    adam_internal(p, g, m, v, t, lr, Some(&ranges), decay_factor)
+}
+
+fn adam_internal(p: &mut [f32], g: &[f32], m: &mut [f32], v: &mut [f32],
+    t: u64, lr: f32, decay_ranges: Option<&[(usize, usize)]>, decay_factor: f32) -> f64 {
+    let len = p.len().min(g.len()).min(m.len()).min(v.len());
+    let workers = optimizer_threads(len);
     let norm_sq = if workers <= 1 {
-        g.iter().map(|x| (*x as f64) * (*x as f64)).sum::<f64>()
+        g[..len].iter().map(|x| (*x as f64) * (*x as f64)).sum::<f64>()
     } else {
-        let chunk = (g.len() + workers - 1) / workers;
+        let chunk = (len + workers - 1) / workers;
         std::thread::scope(|scope| {
-            let handles: Vec<_> = g.chunks(chunk).map(|part| {
+            let handles: Vec<_> = g[..len].chunks(chunk).map(|part| {
                 scope.spawn(move || part.iter().map(|x| (*x as f64) * (*x as f64)).sum::<f64>())
             }).collect();
             handles.into_iter().map(|h| h.join().expect("Adam norm worker panicked")).sum::<f64>()
@@ -2899,36 +2913,56 @@ fn adam(p: &mut [f32], g: &[f32], m: &mut [f32], v: &mut [f32], t: u64, lr: f32)
     let step = (t.max(1)) as f64;
     let bc1 = (-(step * (BETA1 as f64).ln()).exp_m1()) as f32;
     let bc2 = (-(step * (BETA2 as f64).ln()).exp_m1()) as f32;
-    if workers <= 1 {
-        for i in 0..p.len() {
-            let gi = (g[i] as f64 * clip) as f32;
-            m[i] = BETA1 * m[i] + (1.0 - BETA1) * gi;
-            v[i] = BETA2 * v[i] + (1.0 - BETA2) * gi * gi;
-            p[i] -= lr * (m[i] / bc1) / ((v[i] / bc2).sqrt() + EPS);
+
+    let update_chunk = |pc: &mut [f32], mc: &mut [f32], vc: &mut [f32],
+                        gc: &[f32], base: usize| {
+        let mut range_index = 0usize;
+        if let Some(ranges) = decay_ranges {
+            while range_index < ranges.len() && ranges[range_index].1 <= base {
+                range_index += 1;
+            }
         }
+        for i in 0..pc.len() {
+            let global_index = base + i;
+            if let Some(ranges) = decay_ranges {
+                while range_index < ranges.len() && ranges[range_index].1 <= global_index {
+                    range_index += 1;
+                }
+            }
+            let gi = (gc[i] as f64 * clip) as f32;
+            mc[i] = BETA1 * mc[i] + (1.0 - BETA1) * gi;
+            vc[i] = BETA2 * vc[i] + (1.0 - BETA2) * gi * gi;
+            pc[i] -= lr * (mc[i] / bc1) / ((vc[i] / bc2).sqrt() + EPS);
+            if let Some(ranges) = decay_ranges {
+                if range_index < ranges.len()
+                    && ranges[range_index].0 <= global_index
+                    && global_index < ranges[range_index].1 {
+                    pc[i] *= decay_factor;
+                }
+            }
+        }
+    };
+
+    if workers <= 1 {
+        update_chunk(&mut p[..len], &mut m[..len], &mut v[..len], &g[..len], 0);
     } else {
-        let chunk = (p.len() + workers - 1) / workers;
+        let chunk = (len + workers - 1) / workers;
         std::thread::scope(|scope| {
-            for (((pc, mc), vc), gc) in p.chunks_mut(chunk)
-                .zip(m.chunks_mut(chunk))
-                .zip(v.chunks_mut(chunk))
-                .zip(g.chunks(chunk)) {
-                scope.spawn(move || {
-                    for i in 0..pc.len() {
-                        let gi = (gc[i] as f64 * clip) as f32;
-                        mc[i] = BETA1 * mc[i] + (1.0 - BETA1) * gi;
-                        vc[i] = BETA2 * vc[i] + (1.0 - BETA2) * gi * gi;
-                        pc[i] -= lr * (mc[i] / bc1) / ((vc[i] / bc2).sqrt() + EPS);
-                    }
-                });
+            for (chunk_id, (((pc, mc), vc), gc)) in p[..len].chunks_mut(chunk)
+                .zip(m[..len].chunks_mut(chunk))
+                .zip(v[..len].chunks_mut(chunk))
+                .zip(g[..len].chunks(chunk)).enumerate() {
+                let base = chunk_id * chunk;
+                let update = &update_chunk;
+                scope.spawn(move || update(pc, mc, vc, gc, base));
             }
         });
     }
     norm
 }
 
-/// Weight decay только для матриц: векторы норм не трогаются
-fn decay(p: &mut [f32], k: f32) {
+/// Parameter ranges subject to decoupled weight decay. Norm vectors are excluded.
+fn decay_ranges() -> Vec<(usize, usize)> {
     let mut ranges = Vec::with_capacity(2 + N_LAYER * 2);
     ranges.push((EMB, layout(0).norm1));
     for l in 0..N_LAYER {
@@ -2937,30 +2971,14 @@ fn decay(p: &mut [f32], k: f32) {
         ranges.push((o.gate, o.end));
     }
     ranges.push((HEAD, TOTAL));
+    ranges
+}
 
-    let workers = optimizer_threads(p.len());
-    if workers <= 1 {
-        for (a, b) in ranges { p[a..b].iter_mut().for_each(|x| *x *= k); }
-        return;
+/// Reference implementation retained for the optimizer equivalence test.
+fn decay(p: &mut [f32], k: f32) {
+    for (a, b) in decay_ranges() {
+        p[a..b].iter_mut().for_each(|x| *x *= k);
     }
-
-    let chunk = (p.len() + workers - 1) / workers;
-    std::thread::scope(|scope| {
-        for (chunk_id, part) in p.chunks_mut(chunk).enumerate() {
-            let base = chunk_id * chunk;
-            let ranges_ref = &ranges;
-            scope.spawn(move || {
-                let end = base + part.len();
-                for &(a, b) in ranges_ref {
-                    let lo = a.max(base);
-                    let hi = b.min(end);
-                    if lo < hi {
-                        part[lo - base..hi - base].iter_mut().for_each(|x| *x *= k);
-                    }
-                }
-            });
-        }
-    });
 }
 
 struct Model {
@@ -3465,8 +3483,8 @@ impl Model {
                 LR * (self.t as f32 / WARMUP).min(1.0) * cosine
             };
             let optimizer_started = Instant::now();
-            let grad_norm = adam(&mut self.p, &total, &mut self.m, &mut self.v, self.t, lr);
-            decay(&mut self.p, 1.0 - lr * WEIGHT_DECAY);
+            let grad_norm = adam_with_decay(&mut self.p, &total, &mut self.m, &mut self.v,
+                self.t, lr, 1.0 - lr * WEIGHT_DECAY);
             let optimizer_seconds = optimizer_started.elapsed().as_secs_f32();
             gpu::invalidate_weights();
             self.loss = loss;
@@ -5213,8 +5231,26 @@ fn t_sampler_small_and_memory() -> bool {
     schedule.len() == 44 && schedule.iter().any(|&source| source == 5)
 }
 
+fn t_adam_fused_decay() -> bool {
+    let (mut reference_p, mut reference_m, mut reference_v) =
+        (vec![0.5f32; 12], vec![0.01f32; 12], vec![0.02f32; 12]);
+    let (mut fused_p, mut fused_m, mut fused_v) =
+        (reference_p.clone(), reference_m.clone(), reference_v.clone());
+    let grad: Vec<f32> = (0..12).map(|i| (i as f32 - 5.0) * 0.03).collect();
+    let ranges = [(0usize, 3usize), (7, 12)];
+    let factor = 0.997;
+    let norm_a = adam(&mut reference_p, &grad, &mut reference_m, &mut reference_v, 17, 0.0003);
+    for &(a, b) in &ranges { reference_p[a..b].iter_mut().for_each(|x| *x *= factor); }
+    let norm_b = adam_internal(&mut fused_p, &grad, &mut fused_m, &mut fused_v,
+        17, 0.0003, Some(&ranges), factor);
+    (norm_a - norm_b).abs() < 1e-12
+        && reference_p.iter().zip(&fused_p).all(|(a,b)| a.to_bits() == b.to_bits())
+        && reference_m.iter().zip(&fused_m).all(|(a,b)| a.to_bits() == b.to_bits())
+        && reference_v.iter().zip(&fused_v).all(|(a,b)| a.to_bits() == b.to_bits())
+}
+
 fn self_test() -> bool {
-    let tests: [(&str, fn() -> bool); 24] = [
+    let tests: [(&str, fn() -> bool); 25] = [
         ("tokenizer", t_tokenizer), ("generation tokens", t_generation_tokens), ("pre-tokenizer bounds", t_pre_tokenizer),
         ("parameter count", t_parameter_count), ("50M->100M padding copy", t_padded_matrix_copy), ("morph", t_morph),
         ("rmsnorm", t_rmsnorm), ("rope", t_rope), ("softmax", t_softmax),
@@ -5228,6 +5264,7 @@ fn self_test() -> bool {
         ("training quality review schedule", t_quality_review_schedule),
         ("weighted sampler exact ratios and resume", t_weighted_sampler),
         ("small corpus weight cap and memory weight", t_sampler_small_and_memory),
+        ("Adam+weight-decay fused equivalence", t_adam_fused_decay),
         ("attention forward+backward", t_attention),
     ];
     let mut all = true;
@@ -5273,6 +5310,7 @@ mod tests {
     #[test] fn training_quality_review_schedule() { assert!(t_quality_review_schedule()); }
     #[test] fn weighted_sampler_exact_ratios_and_resume() { assert!(t_weighted_sampler()); }
     #[test] fn sampler_small_corpus_and_memory_weight() { assert!(t_sampler_small_and_memory()); }
+    #[test] fn adam_weight_decay_fused_equivalence() { assert!(t_adam_fused_decay()); }
     #[test] fn attention() { assert!(t_attention()); }
     #[test] fn api_requires_loopback_host_and_rejects_origin() {
         assert!(local_request_headers_allowed("POST /health HTTP/1.1\r\nHost: 127.0.0.1:8000\r\n\r\n"));
