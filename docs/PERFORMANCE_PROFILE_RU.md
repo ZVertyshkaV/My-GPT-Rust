@@ -124,3 +124,8 @@ Checkpoint текущего формата не содержит hash/parent ID.
 - Fused multi-op kernels и mixed precision не включались в основную архитектуру без численного сравнения.
 - Эксперименты window 32/128/256, Loop on/off и tied embeddings не переносились в production. Их следует проверять только на отдельной уменьшенной модели, по одному фактору, с фиксированными seeds и validation.
 - CUDA self-test, старое расхождение RoPE, численная эквивалентность KV-cache и benchmark на GTX 1650 считаются проверенными только после фактического запуска на соответствующем железе.
+
+
+## Строгий режим CUDA training
+
+Во время активного GPU gradient-accumulation любой fallback критических training kernels (linear forward/backward, RMSNorm, RoPE, attention, cross entropy или SwiGLU) помечает optimizer step как неуспешный. Этот шаг отменяется до Adam update вместо скрытого CPU-расчёта. CPU-only build и generation/evaluation вне training сохраняют reference fallback.

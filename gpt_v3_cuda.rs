@@ -787,6 +787,7 @@ mod gpu {
     pub fn record_linear_cpu_fallback() {}
     pub fn linear_backward_cpu_fallback_count() -> u64 { 0 }
     pub fn record_linear_backward_cpu_fallback() {}
+    pub fn record_required_cuda_fallback(_: &str) {}
     pub fn kernels_available() -> bool { false }
     pub fn strict_cuda() -> bool { false }
     pub fn clear_execution_failed() {}
@@ -1042,8 +1043,7 @@ mod gpu {
     }
 
     fn mark_cuda_failure(reason: &str) {
-        if strict_cuda() {
-            GPU_EXECUTION_FAILED.store(true, Ordering::Relaxed);
+        if strict_cuda() && !GPU_EXECUTION_FAILED.swap(true, Ordering::Relaxed) {
             eprintln!("\nCUDA strict mode: {}. Этот шаг будет отменён до Adam update.", reason);
         }
     }
@@ -1870,9 +1870,24 @@ mod gpu {
     pub fn stream_sync_count() -> u64 { STREAM_SYNCS.load(Ordering::Relaxed) }
     pub fn weight_upload_count() -> u64 { WEIGHT_UPLOADS.load(Ordering::Relaxed) }
     pub fn linear_cpu_fallback_count() -> u64 { LINEAR_CPU_FALLBACKS.load(Ordering::Relaxed) }
-    pub fn record_linear_cpu_fallback() { LINEAR_CPU_FALLBACKS.fetch_add(1, Ordering::Relaxed); }
+    pub fn record_linear_cpu_fallback() {
+        LINEAR_CPU_FALLBACKS.fetch_add(1, Ordering::Relaxed);
+        if gradient_accumulation_active() {
+            mark_cuda_failure("linear forward перешёл на CPU во время CUDA training step");
+        }
+    }
     pub fn linear_backward_cpu_fallback_count() -> u64 { LINEAR_BACKWARD_CPU_FALLBACKS.load(Ordering::Relaxed) }
-    pub fn record_linear_backward_cpu_fallback() { LINEAR_BACKWARD_CPU_FALLBACKS.fetch_add(1, Ordering::Relaxed); }
+    pub fn record_linear_backward_cpu_fallback() {
+        LINEAR_BACKWARD_CPU_FALLBACKS.fetch_add(1, Ordering::Relaxed);
+        if gradient_accumulation_active() {
+            mark_cuda_failure("linear backward перешёл на CPU во время CUDA training step");
+        }
+    }
+    pub fn record_required_cuda_fallback(operation: &str) {
+        if gradient_accumulation_active() {
+            mark_cuda_failure(&format!("{} перешёл на CPU во время CUDA training step", operation));
+        }
+    }
 
 
     /// Gather token embeddings directly from the persistent model buffer in VRAM.
@@ -2566,6 +2581,7 @@ fn rmsnorm(gamma: &[f32], x: &[f32], hat: &mut [f32], rstd: &mut [f32], y: &mut 
     let dim = gamma.len();
     if dim == 0 || x.len() % dim != 0 { return; }
     if gpu::rmsnorm(gamma, x, hat, rstd, y) { return; }
+    gpu::record_required_cuda_fallback("RMSNorm forward");
     let rows = x.len() / dim;
     if hat.len() < x.len() || y.len() < x.len() || rstd.len() < rows { return; }
     let workers = cpu_parallel_workers(rows.saturating_mul(dim), rows);
@@ -2607,6 +2623,7 @@ fn rmsnorm_back(gamma: &[f32], grad: &mut [f32], hat: &[f32], rstd: &[f32], dy: 
     let dim = gamma.len();
     if dim == 0 || dy.len() % dim != 0 { return; }
     if gpu::rmsnorm_back(gamma, grad, hat, rstd, dy, dx) { return; }
+    gpu::record_required_cuda_fallback("RMSNorm backward");
     let rows = dy.len() / dim;
     if grad.len() < dim || hat.len() < dy.len() || rstd.len() < rows || dx.len() < dy.len() { return; }
     let workers = cpu_parallel_workers(rows.saturating_mul(dim), rows);
@@ -2692,6 +2709,7 @@ fn rope(x: &mut [f32], table: &[(f32, f32)], sign: f32) {
 /// Поворачивает все головы во всех позициях (строка = heads * HD)
 fn rope_all(x: &mut [f32], table: &[(f32, f32)], heads: usize, sign: f32) {
     if gpu::rope(x, table, heads, HD, sign) { return; }
+    gpu::record_required_cuda_fallback("RoPE");
     let row_width = heads * HD;
     if row_width == 0 || x.len() % row_width != 0 { return; }
     let rows = x.len() / row_width;
@@ -2866,7 +2884,10 @@ impl Work {
 fn attention_forward(q: &[f32], k: &[f32], v: &[f32], att: &mut [f32], ao: &mut [f32],
     t: usize, layer: usize, scale: f32, scratch: &mut AttentionScratch) {
     ao.fill(0.0);
-    if is_local(layer) && gpu::local_attention_forward(q, k, v, att, ao, t, scale) { return; }
+    if is_local(layer) {
+        if gpu::local_attention_forward(q, k, v, att, ao, t, scale) { return; }
+        gpu::record_required_cuda_fallback("local attention forward");
+    }
     let pair_heads = N_HEAD / N_KV;
     let pair_tokens = pair_heads * t;
     scratch.ensure_forward(pair_tokens, t);
@@ -2894,6 +2915,9 @@ fn attention_forward(q: &[f32], k: &[f32], v: &[f32], att: &mut [f32], ao: &mut 
         // Global attention performs QK, causal softmax and PV in one CUDA stream.
         let gpu_done = !is_local(layer)
             && gpu::global_attention_forward(q_pair, kh, vh, probs, result, pair_tokens, t, scale);
+        if !is_local(layer) && !gpu_done {
+            gpu::record_required_cuda_fallback("global attention forward");
+        }
         if gpu_done {
             let width = attention_width(layer);
             let att_head_stride = BLOCK * width;
@@ -2992,7 +3016,10 @@ fn attention_forward(q: &[f32], k: &[f32], v: &[f32], att: &mut [f32], ao: &mut 
 fn attention_backward(q: &[f32], k: &[f32], v: &[f32], att: &[f32], dout: &[f32],
     dq: &mut [f32], dk: &mut [f32], dv: &mut [f32], t: usize, layer: usize, scale: f32,
     scratch: &mut AttentionScratch) {
-    if is_local(layer) && gpu::local_attention_backward(q, k, v, att, dout, dq, dk, dv, t, scale) { return; }
+    if is_local(layer) {
+        if gpu::local_attention_backward(q, k, v, att, dout, dq, dk, dv, t, scale) { return; }
+        gpu::record_required_cuda_fallback("local attention backward");
+    }
     let pair_heads = N_HEAD / N_KV;
     let pair_tokens = pair_heads * t;
     scratch.ensure_backward(pair_tokens, t);
@@ -3030,6 +3057,9 @@ fn attention_backward(q: &[f32], k: &[f32], v: &[f32], att: &[f32], dout: &[f32]
         let gpu_done = !is_local(layer)
             && gpu::global_attention_backward(q_pair, k_head, v_head, prob_pair, out_pair,
                 dq_pair, dk_group, dval, pair_tokens, t, scale);
+        if !is_local(layer) && !gpu_done {
+            gpu::record_required_cuda_fallback("global attention backward");
+        }
         if gpu_done {
             for pair in 0..pair_heads {
                 let h = kv * pair_heads + pair;
@@ -3194,6 +3224,7 @@ fn forward(p: &[f32], w: &mut Work) {
                 c.up[i * F..(i + 1) * F].copy_from_slice(&row[F..]);
             }
             if !gpu::swiglu_forward(&c.gate[..t * F], &c.up[..t * F], &mut c.act[..t * F], CLAMP) {
+                gpu::record_required_cuda_fallback("SwiGLU forward");
                 for i in 0..t * F {
                     let g = c.gate[i].clamp(-CLAMP, CLAMP);
                     c.act[i] = g * sigmoid(g) * c.up[i].clamp(-CLAMP, CLAMP);
@@ -3231,6 +3262,7 @@ fn cross_entropy(logits: &[f32], targets: &[usize], dl: &mut [f32], weight: f32)
 fn cross_entropy_masked(logits: &[f32], targets: &[usize], dl: &mut [f32], mask: &[f32], weight: f32) -> f32 {
     let t = targets.len();
     if let Some(loss) = gpu::cross_entropy_masked(logits, targets, dl, mask, weight) { return loss; }
+    gpu::record_required_cuda_fallback("cross entropy");
     dl.fill(0.0);
     let active: f32 = mask.iter().take(t).map(|&m| m.clamp(0.0, 1.0)).sum();
     if active <= 0.0 { return 0.0; }
@@ -3321,6 +3353,7 @@ fn backprop(p: &[f32], w: &mut Work) {
         linear_back(&p[o.down..o.down + D * F], &mut g[o.down..o.down + D * F], &c.act[..t * F], &w.dx[..n], &mut w.dact[..t * F], F, D);
         if !gpu::swiglu_backward(&w.dact[..t * F], &c.gate[..t * F], &c.up[..t * F],
             &mut w.dgate[..t * F], &mut w.dup[..t * F], CLAMP) {
+            gpu::record_required_cuda_fallback("SwiGLU backward");
             for i in 0..t * F {
                 let raw = c.gate[i];
                 let x = raw.clamp(-CLAMP, CLAMP);
