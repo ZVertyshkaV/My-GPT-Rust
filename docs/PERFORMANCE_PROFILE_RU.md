@@ -118,8 +118,8 @@ Checkpoint текущего формата не содержит hash/parent ID.
 ## Что пока не заявляется как оптимизированное
 
 - GPU Adam перенесён в CUDA backend, но реальный прирост скорости пока не подтверждён на GTX 1650/T4. Для 100M FULL два FP32 moment arrays требуют около 0.8 GB VRAM; вместе с градиентным буфером и текущими CUDA-буферами важна проверка свободной памяти.
-- Параметры скачиваются в host RAM после каждого шага для CPU embedding/RMSNorm/residual; backward и accumulation также ещё частично используют host RAM. Это промежуточный этап, а не полная GPU-resident модель.
-- Не удалены все stream synchronizations и host-device transfers. Следующий этап — перенос embeddings, normalization/residual, QKV split/merge и backward accumulation на постоянные device pointers.
+- После Adam на host синхронизируются только RMSNorm scale-векторы; embedding и крупные матрицы остаются актуальными в VRAM. Backward, residual и accumulation также ещё частично используют host RAM. Это промежуточный этап, а не полная GPU-resident модель.
+- Не удалены все stream synchronizations и host-device transfers. Следующий этап — перенос normalization/residual, QKV split/merge и backward accumulation на постоянные device pointers.
 - Fused multi-op kernels и mixed precision не включались в основную архитектуру без численного сравнения.
 - Эксперименты window 32/128/256, Loop on/off и tied embeddings не переносились в production. Их следует проверять только на отдельной уменьшенной модели, по одному фактору, с фиксированными seeds и validation.
 - CUDA self-test, старое расхождение RoPE, численная эквивалентность KV-cache и benchmark на GTX 1650 считаются проверенными только после фактического запуска на соответствующем железе.

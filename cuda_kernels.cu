@@ -420,6 +420,20 @@ __global__ void local_attention_dkv_kernel(const float* q, const float* dout,
     dv[idx]=sumv;
 }
 
+
+__global__ void embedding_lookup_kernel(const float* embeddings,
+    const int32_t* token_ids, float* output, int tokens, int vocab, int dim) {
+    size_t index = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    size_t total = (size_t)tokens * dim;
+    if (index >= total) return;
+    int row = (int)(index / dim);
+    int column = (int)(index % dim);
+    int token = token_ids[row];
+    output[index] = (token >= 0 && token < vocab)
+        ? embeddings[(size_t)token * dim + column]
+        : 0.0f;
+}
+
 __global__ void adam_norm_partial_kernel(const float* grad, double* partials,
     size_t n, int* finite_flag) {
     int tid = threadIdx.x;
@@ -528,6 +542,18 @@ extern "C" VERTYSHKA_EXPORT int vk_adam_update_device(
     adam_update_kernel<<<(unsigned)((n + 255) / 256), 256, 0, caller_stream>>>(
         device_params, device_grad, device_m, device_v, norm_stats, finite_flag,
         device_decay_ranges, n, range_count, lr, beta1, beta2, bc1, bc2, eps, decay_factor);
+    return (int)cudaGetLastError();
+}
+extern "C" VERTYSHKA_EXPORT int vk_embedding_lookup_device(
+    const float* device_embeddings, const int32_t* device_token_ids,
+    float* device_output, int tokens, int vocab, int dim, void* stream_ptr) {
+    if (!device_embeddings || !device_token_ids || !device_output ||
+        tokens <= 0 || vocab <= 0 || dim <= 0 || !stream_ptr)
+        return (int)cudaErrorInvalidValue;
+    cudaStream_t caller_stream = reinterpret_cast<cudaStream_t>(stream_ptr);
+    size_t total = (size_t)tokens * dim;
+    embedding_lookup_kernel<<<(unsigned)((total + 255) / 256), 256, 0, caller_stream>>>(
+        device_embeddings, device_token_ids, device_output, tokens, vocab, dim);
     return (int)cudaGetLastError();
 }
 

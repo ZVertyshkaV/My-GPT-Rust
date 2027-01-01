@@ -761,6 +761,7 @@ mod gpu {
     pub fn sync_weights(_: &[f32]) -> bool { false }
     pub fn invalidate_weights() {}
     pub fn invalidate_optimizer_state() {}
+    pub fn embedding_lookup(_: &[f32], _: &[usize], _: &mut [f32]) -> bool { false }
     pub fn sync_model_weights(_: &mut [f32]) -> Result<(), String> { Ok(()) }
     pub fn sync_optimizer_state(_: &mut [f32], _: &mut [f32]) -> Result<(), String> { Ok(()) }
     pub fn adam_with_decay(_: &mut [f32], _: &[f32], _: &mut [f32], _: &mut [f32],
@@ -904,6 +905,8 @@ mod gpu {
     type VkAdamUpdateDevice = unsafe extern "C" fn(
         *mut f32, *const f32, *mut f32, *mut f32, *mut f64, *mut f64, *mut i32,
         *const u64, usize, usize, i32, f32, f32, f32, f32, f32, f32, f32, H) -> i32;
+    type VkEmbeddingLookupDevice = unsafe extern "C" fn(
+        *const f32, *const i32, *mut f32, i32, i32, i32, H) -> i32;
 
     #[derive(Clone, Copy)]
     struct Kernels {
@@ -923,6 +926,7 @@ mod gpu {
         local_attention_forward: VkLocalAttentionForward,
         local_attention_backward: VkLocalAttentionBackward,
         adam_update_device: VkAdamUpdateDevice,
+        embedding_lookup_device: VkEmbeddingLookupDevice,
     }
     impl Kernels {
         unsafe fn load(module: H) -> Result<Self, String> {
@@ -943,6 +947,7 @@ mod gpu {
                 local_attention_forward: symbol(module, b"vk_local_attention_forward\0")?,
                 local_attention_backward: symbol(module, b"vk_local_attention_backward\0")?,
                 adam_update_device: symbol(module, b"vk_adam_update_device\0")?,
+                embedding_lookup_device: symbol(module, b"vk_embedding_lookup_device\0")?,
             })
         }
     }
@@ -1670,8 +1675,7 @@ mod gpu {
 
 
     fn host_consumed_weight_ranges() -> Vec<(usize, usize)> {
-        let mut ranges = Vec::with_capacity(2 + super::N_LAYER * 4);
-        ranges.push((super::EMB, super::layout(0).norm1));
+        let mut ranges = Vec::with_capacity(1 + super::N_LAYER * 4);
         for layer in 0..super::N_LAYER {
             let o = super::layout(layer);
             ranges.push((o.norm1, o.norm1 + super::D));
@@ -1754,6 +1758,63 @@ mod gpu {
     pub fn record_linear_cpu_fallback() { LINEAR_CPU_FALLBACKS.fetch_add(1, Ordering::Relaxed); }
     pub fn linear_backward_cpu_fallback_count() -> u64 { LINEAR_BACKWARD_CPU_FALLBACKS.load(Ordering::Relaxed) }
     pub fn record_linear_backward_cpu_fallback() { LINEAR_BACKWARD_CPU_FALLBACKS.fetch_add(1, Ordering::Relaxed); }
+
+
+    /// Gather token embeddings directly from the persistent model buffer in VRAM.
+    /// Only the token IDs travel H2D and the selected activation rows travel D2H.
+    pub fn embedding_lookup(p: &[f32], ids: &[usize], out: &mut [f32]) -> bool {
+        if ids.is_empty() || p.len() != super::TOTAL
+            || out.len() < ids.len().saturating_mul(super::D)
+            || ids.iter().any(|&id| id >= super::VOCAB) {
+            mark_cuda_failure("некорректные размеры/ID для CUDA embedding lookup");
+            return false;
+        }
+        let Some(workers) = get() else {
+            mark_cuda_failure("CUDA backend недоступен для embedding lookup");
+            return false;
+        };
+        let Some(lock) = workers.first() else {
+            mark_cuda_failure("CUDA worker отсутствует для embedding lookup");
+            return false;
+        };
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let g = &mut *guard;
+        if !g.weights_valid || g.host_weights_ptr != p.as_ptr() as usize {
+            mark_cuda_failure("embedding lookup не нашёл актуальные веса модели в VRAM");
+            return false;
+        }
+        let Some(kernels) = g.kernels else {
+            mark_cuda_failure("native CUDA kernels не загружены для embedding lookup");
+            return false;
+        };
+        let token_ids: Vec<i32> = ids.iter().map(|&id| id as i32).collect();
+        let token_bytes = token_ids.len() * std::mem::size_of::<i32>();
+        let output_len = ids.len() * super::D;
+        let output_bytes = output_len * std::mem::size_of::<f32>();
+        let result = unsafe {
+            status((g.cuda_memcpy_async)(g.a, token_ids.as_ptr().cast(), token_bytes,
+                CUDA_MEMCPY_HOST_TO_DEVICE, g.stream), "CUDA embedding token IDs H2D")
+                .and_then(|_| status((kernels.embedding_lookup_device)(
+                    (g.weights as *const f32).add(super::EMB),
+                    g.a.cast(), g.c.cast(), ids.len() as i32,
+                    super::VOCAB as i32, super::D as i32, g.stream),
+                    "vk_embedding_lookup_device"))
+                .and_then(|_| status((g.cuda_memcpy_async)(out.as_mut_ptr().cast(), g.c,
+                    output_bytes, CUDA_MEMCPY_DEVICE_TO_HOST, g.stream),
+                    "CUDA embedding rows D2H"))
+                .and_then(|_| status((g.cuda_stream_synchronize)(g.stream),
+                    "CUDA embedding lookup synchronize"))
+        };
+        if let Err(error) = result {
+            mark_cuda_failure(&format!("embedding lookup: {}", error));
+            eprintln!("CUDA embedding lookup error: {}", error);
+            return false;
+        }
+        H2D_BYTES.fetch_add(token_bytes as u64, Ordering::Relaxed);
+        D2H_BYTES.fetch_add(output_bytes as u64, Ordering::Relaxed);
+        STREAM_SYNCS.fetch_add(1, Ordering::Relaxed);
+        true
+    }
 
     /// Копирует весь checkpoint на устройство один раз после обновления Adam.
     /// Далее матричные слои читают веса напрямую из VRAM, не пересылая их при каждом GEMM.
@@ -2923,8 +2984,10 @@ fn forward(p: &[f32], w: &mut Work) {
     let _ = gpu::sync_weights(p);
     let t = w.idx.len();
     let n = t * D;
-    for (i, &id) in w.idx.iter().enumerate() {
-        w.x[i * D..(i + 1) * D].copy_from_slice(&p[EMB + id * D..EMB + (id + 1) * D]);
+    if !gpu::embedding_lookup(p, &w.idx, &mut w.x[..n]) {
+        for (i, &id) in w.idx.iter().enumerate() {
+            w.x[i * D..(i + 1) * D].copy_from_slice(&p[EMB + id * D..EMB + (id + 1) * D]);
+        }
     }
     let scale = 1.0 / (HD as f32).sqrt();
     for (pass, c) in w.layers.iter_mut().enumerate() {
@@ -3346,7 +3409,10 @@ fn prefill_kv(p: &[f32], tokens: &[usize], cache: &mut [KvLayer]) -> Vec<f32> {
 fn forward_token(p: &[f32], token: usize, position: usize,
     cache: &mut [KvLayer], rope_table: &[(f32, f32)]) -> Vec<f32> {
     let _ = gpu::sync_weights(p);
-    let mut x = p[EMB + token * D..EMB + (token + 1) * D].to_vec();
+    let mut x = vec![0.0f32; D];
+    if !gpu::embedding_lookup(p, &[token], &mut x) {
+        x.copy_from_slice(&p[EMB + token * D..EMB + (token + 1) * D]);
+    }
     let mut attn_state = vec![0.0f32; D];
     let scale = 1.0 / (HD as f32).sqrt();
 
