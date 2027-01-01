@@ -72,6 +72,67 @@ class CorpusAuditTests(unittest.TestCase):
 
 
 class CheckpointAndBenchmarkTests(unittest.TestCase):
+    def test_checkpoint_average_parameters_and_reset_optimizer_state(self) -> None:
+        import struct
+        import subprocess
+        import sys
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            ancestor = root / "ancestor.bin"
+            left = root / "left.bin"
+            right = root / "right.bin"
+            output = root / "averaged.bin"
+
+            def write_checkpoint(path: Path, step: int, p, m, v, loss: float) -> None:
+                header = f"v7f100 2 {step} {loss} fingerprint-test\\n"
+                payload = b"".join(struct.pack("<f", value) for array in (p, m, v) for value in array)
+                path.write_bytes(header.encode("ascii") + payload)
+
+            write_checkpoint(ancestor, 0, [0, 0], [0, 0], [0, 0], 5.0)
+            write_checkpoint(left, 10, [2, 4], [1, 2], [3, 4], 2.0)
+            write_checkpoint(right, 20, [4, 8], [5, 6], [7, 8], 1.8)
+            script = Path(__file__).resolve().parents[1] / "tools" / "average_checkpoints.py"
+            subprocess.run([
+                sys.executable, str(script), "--ancestor", str(ancestor),
+                "--left", str(left), "--right", str(right), "--output", str(output),
+                "--confirm-common-ancestor", "--validation-loss", "1.25",
+            ], check=True, capture_output=True, text=True)
+            parsed = read_header(output)
+            self.assertEqual(parsed.step, 0)
+            self.assertEqual(parsed.loss, 1.25)
+            raw = output.read_bytes()[parsed.body_offset:]
+            values = struct.unpack("<6f", raw)
+            self.assertEqual(values, (3.0, 6.0, 0.0, 0.0, 0.0, 0.0))
+
+    def test_checkpoint_average_refuses_optimizer_moment_average_at_different_steps(self) -> None:
+        import struct
+        import subprocess
+        import sys
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            ancestor, left, right, output = (root / name for name in
+                ("ancestor.bin", "left.bin", "right.bin", "output.bin"))
+
+            def write_checkpoint(path: Path, step: int) -> None:
+                header = f"v7f100 1 {step} 1.0 fp\\n"
+                path.write_bytes(header.encode("ascii") + struct.pack("<3f", 0.5, 0.1, 0.01))
+
+            write_checkpoint(ancestor, 0)
+            write_checkpoint(left, 10)
+            write_checkpoint(right, 11)
+            script = Path(__file__).resolve().parents[1] / "tools" / "average_checkpoints.py"
+            result = subprocess.run([
+                sys.executable, str(script), "--ancestor", str(ancestor),
+                "--left", str(left), "--right", str(right), "--output", str(output),
+                "--confirm-common-ancestor", "--optimizer-state", "average",
+                "--validation-loss", "1.0",
+            ], capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("exactly equal", result.stderr)
+            self.assertFalse(output.exists())
+
     def test_checkpoint_header_and_payload_size(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp) / "brain.bin"
