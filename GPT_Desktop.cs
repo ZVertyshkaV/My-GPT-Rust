@@ -1097,7 +1097,7 @@ namespace GPTDesktop
                 {
                     var sourceInfo = new FileInfo(dialog.FileName);
                     if (sourceInfo.Length <= 0) throw new InvalidDataException("Выбран пустой файл.");
-                    using (var reader = new StreamReader(dialog.FileName, new UTF8Encoding(false, true), true))
+                    using (var reader = new StreamReader(dialog.FileName, new UTF8Encoding(false, true), false))
                     {
                         char[] buffer = new char[8192];
                         bool hasText = false;
@@ -1115,7 +1115,7 @@ namespace GPTDesktop
                     {
                         if (MessageBox.Show("Заменить " + targetName + "? Старый файл будет сохранён рядом как резервная копия.",
                             "Подтверждение замены", MessageBoxButtons.YesNo, MessageBoxIcon.Warning) != DialogResult.Yes) return;
-                        string backup = destination + ".backup_" + DateTime.Now.ToString("yyyyMMdd_HHmmss", CultureInfo.InvariantCulture);
+                        string backup = destination + ".backup_" + DateTime.Now.ToString("yyyyMMdd_HHmmss_fff", CultureInfo.InvariantCulture);
                         File.Copy(dialog.FileName, temporary, true);
                         File.Replace(temporary, destination, backup);
                         AppendConsole("Корпус заменён атомарно; резервная копия: " + Path.GetFileName(backup), TextMuted);
