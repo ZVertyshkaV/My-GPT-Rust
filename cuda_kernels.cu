@@ -3,6 +3,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <mutex>
+#include <atomic>
+#include <vector>
+#include <algorithm>
 
 #if defined(_WIN32)
 #define VERTYSHKA_EXPORT __declspec(dllexport)
@@ -11,6 +14,24 @@
 #endif
 
 namespace {
+// Count explicit transfers made by this library. CUDA library internals are opaque.
+std::atomic<uint64_t> copy_h2d_bytes{0}, copy_d2h_bytes{0};
+std::atomic<uint64_t> copy_h2d_calls{0}, copy_d2h_calls{0}, sync_calls{0};
+cudaError_t tracked_copy(void* dst, const void* src, size_t bytes,
+                         cudaMemcpyKind kind, cudaStream_t stream) {
+    cudaError_t e = cudaMemcpyAsync(dst, src, bytes, kind, stream);
+    if (e == cudaSuccess) {
+        if (kind == cudaMemcpyHostToDevice) { copy_h2d_bytes += bytes; ++copy_h2d_calls; }
+        if (kind == cudaMemcpyDeviceToHost) { copy_d2h_bytes += bytes; ++copy_d2h_calls; }
+    }
+    return e;
+}
+cudaError_t tracked_sync(cudaStream_t stream) {
+    ++sync_calls;
+    return cudaStreamSynchronize(stream);
+}
+#define cudaMemcpyAsync tracked_copy
+#define cudaStreamSynchronize tracked_sync
 constexpr int THREADS = 256;
 constexpr int WARP = 32;
 constexpr int WARPS = THREADS / WARP;
@@ -421,6 +442,13 @@ __global__ void local_attention_dkv_kernel(const float* q, const float* dout,
 }
 } // namespace
 
+extern "C" VERTYSHKA_EXPORT void vk_transfer_stats(uint64_t* out) {
+    if (!out) return;
+    out[0] = copy_h2d_bytes.load(); out[1] = copy_d2h_bytes.load();
+    out[2] = copy_h2d_calls.load(); out[3] = copy_d2h_calls.load();
+    out[4] = sync_calls.load();
+}
+
 extern "C" VERTYSHKA_EXPORT int vk_rmsnorm(const float* x,const float* gamma,float* hat,
     float* rstd,float* y,int rows,int dim,float eps) {
     std::lock_guard<std::mutex> lock(gate);
@@ -635,6 +663,7 @@ size_t adam_partial_capacity = 0;
 size_t adam_stats_capacity = 0;
 size_t adam_ranges_capacity = 0;
 bool adam_initialized = false;
+std::vector<int> adam_cached_ranges;
 std::mutex adam_gate;
 
 int ensure_adam_buffer(void** ptr, size_t& capacity, size_t bytes) {
@@ -747,8 +776,14 @@ extern "C" VERTYSHKA_EXPORT int vk_adam_step(
     }
     if ((e = (int)cudaMemcpyAsync(adam_grad_buffer, host_grad, n * sizeof(float),
         cudaMemcpyHostToDevice, caller_stream))) return e;
-    if ((e = (int)cudaMemcpyAsync(adam_ranges_buffer, host_ranges,
-        (size_t)range_count * 2 * sizeof(int), cudaMemcpyHostToDevice, caller_stream))) return e;
+    // The decay layout is invariant across normal steps. Upload it only on change.
+    const size_t range_items = (size_t)range_count * 2;
+    if (adam_cached_ranges.size() != range_items ||
+        !std::equal(adam_cached_ranges.begin(), adam_cached_ranges.end(), host_ranges)) {
+        adam_cached_ranges.clear();
+        if ((e = (int)cudaMemcpyAsync(adam_ranges_buffer, host_ranges,
+            range_items * sizeof(int), cudaMemcpyHostToDevice, caller_stream))) return e;
+    }
 
     adam_norm_partial_kernel<<<(unsigned)partial_count, ADAM_THREADS, 0, caller_stream>>>(
         adam_grad_buffer, adam_partial_buffer, n);
@@ -774,6 +809,7 @@ extern "C" VERTYSHKA_EXPORT int vk_adam_step(
     if ((e = (int)cudaMemcpyAsync(host_norm, adam_stats_buffer, sizeof(float),
         cudaMemcpyDeviceToHost, caller_stream))) return e;
     if ((e = (int)cudaStreamSynchronize(caller_stream))) return e;
+    adam_cached_ranges.assign(host_ranges, host_ranges + range_items);
     adam_initialized = true;
     return 0;
 }
@@ -796,6 +832,7 @@ extern "C" VERTYSHKA_EXPORT int vk_adam_snapshot(
 extern "C" VERTYSHKA_EXPORT int vk_adam_reset() {
     std::lock_guard<std::mutex> lock(adam_gate);
     adam_initialized = false;
+    adam_cached_ranges.clear();
     return 0;
 }
 

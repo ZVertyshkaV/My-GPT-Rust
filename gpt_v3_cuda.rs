@@ -628,6 +628,8 @@ mod gpu {
     pub fn transfer_h2d_bytes() -> u64 { 0 }
     pub fn transfer_d2h_bytes() -> u64 { 0 }
     pub fn stream_sync_count() -> u64 { 0 }
+    pub fn native_transfer_stats() -> Option<[u64; 5]> { None }
+    pub fn memory_info() -> Option<(usize, usize)> { None }
     pub fn weight_upload_count() -> u64 { 0 }
     pub fn linear_cpu_fallback_count() -> u64 { 0 }
     pub fn record_linear_cpu_fallback() {}
@@ -674,6 +676,25 @@ mod gpu {
     type CudaSetDevice = unsafe extern "C" fn(i32) -> i32;
     type CudaStreamCreate = unsafe extern "C" fn(*mut H, u32) -> i32;
     type CudaStreamSynchronize = unsafe extern "C" fn(H) -> i32;
+    type CudaMemGetInfo = unsafe extern "C" fn(*mut usize, *mut usize) -> i32;
+    static REAL_COPY: OnceLock<CudaMemcpyAsync> = OnceLock::new();
+    static REAL_SYNC: OnceLock<CudaStreamSynchronize> = OnceLock::new();
+    static EXPLICIT_IO: [AtomicU64; 5] = [
+        AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0),
+        AtomicU64::new(0), AtomicU64::new(0),
+    ];
+    unsafe extern "C" fn tracked_copy(dst: H, src: *const c_void, n: usize, kind: i32, stream: H) -> i32 {
+        let result = (REAL_COPY.get().expect("CUDA copy initialized"))(dst, src, n, kind, stream);
+        if result == 0 {
+            if kind == 1 { EXPLICIT_IO[0].fetch_add(n as u64, Ordering::Relaxed); EXPLICIT_IO[2].fetch_add(1, Ordering::Relaxed); }
+            if kind == 2 { EXPLICIT_IO[1].fetch_add(n as u64, Ordering::Relaxed); EXPLICIT_IO[3].fetch_add(1, Ordering::Relaxed); }
+        }
+        result
+    }
+    unsafe extern "C" fn tracked_sync(stream: H) -> i32 {
+        EXPLICIT_IO[4].fetch_add(1, Ordering::Relaxed);
+        (REAL_SYNC.get().expect("CUDA sync initialized"))(stream)
+    }
     type CudaStreamDestroy = unsafe extern "C" fn(H) -> i32;
     type CublasCreate = unsafe extern "C" fn(*mut H) -> i32;
     type CublasSetStream = unsafe extern "C" fn(H, H) -> i32;
@@ -758,6 +779,7 @@ mod gpu {
         *const i32, i32, *const i32, i32, usize, f32, f32, f32, f32, f32, f32, f32, i32, H, *mut f32) -> i32;
     type VkAdamSnapshot = unsafe extern "C" fn(*mut f32, *mut f32, usize, H) -> i32;
     type VkAdamReset = unsafe extern "C" fn() -> i32;
+    type VkTransferStats = unsafe extern "C" fn(*mut u64);
     type VkLocalAttentionForward = unsafe extern "C" fn(*const f32, *const f32, *const f32, *mut f32, *mut f32, i32, i32, i32, i32, i32, i32, f32) -> i32;
     type VkLocalAttentionBackward = unsafe extern "C" fn(*const f32, *const f32, *const f32, *const f32, *const f32, *mut f32, *mut f32, *mut f32, i32, i32, i32, i32, i32, i32, f32) -> i32;
 
@@ -779,6 +801,7 @@ mod gpu {
         adam_step: VkAdamStep,
         adam_snapshot: VkAdamSnapshot,
         adam_reset: VkAdamReset,
+        transfer_stats: VkTransferStats,
         local_attention_forward: VkLocalAttentionForward,
         local_attention_backward: VkLocalAttentionBackward,
     }
@@ -801,6 +824,7 @@ mod gpu {
                 adam_step: symbol(module, b"vk_adam_step\0")?,
                 adam_snapshot: symbol(module, b"vk_adam_snapshot\0")?,
                 adam_reset: symbol(module, b"vk_adam_reset\0")?,
+                transfer_stats: symbol(module, b"vk_transfer_stats\0")?,
                 local_attention_forward: symbol(module, b"vk_local_attention_forward\0")?,
                 local_attention_backward: symbol(module, b"vk_local_attention_backward\0")?,
             })
@@ -813,6 +837,7 @@ mod gpu {
         _kernel_module: H,
         kernels: Option<Kernels>,
         cuda_free: CudaFree,
+        cuda_mem_get_info: CudaMemGetInfo,
         cuda_memcpy_async: CudaMemcpyAsync,
         cuda_set_device: CudaSetDevice,
         cuda_stream_synchronize: CudaStreamSynchronize,
@@ -929,11 +954,16 @@ mod gpu {
 
         let cuda_malloc = symbol::<CudaMalloc>(runtime_module, b"cudaMalloc\0")?;
         let cuda_free = symbol::<CudaFree>(runtime_module, b"cudaFree\0")?;
-        let cuda_memcpy_async = symbol::<CudaMemcpyAsync>(runtime_module, b"cudaMemcpyAsync\0")?;
+        let cuda_mem_get_info = symbol::<CudaMemGetInfo>(runtime_module, b"cudaMemGetInfo\0")?;
+        let real_copy = symbol::<CudaMemcpyAsync>(runtime_module, b"cudaMemcpyAsync\0")?;
+        let _ = REAL_COPY.set(real_copy);
+        let cuda_memcpy_async: CudaMemcpyAsync = tracked_copy;
         let cuda_get_device_count = symbol::<CudaGetDeviceCount>(runtime_module, b"cudaGetDeviceCount\0")?;
         let cuda_set_device = symbol::<CudaSetDevice>(runtime_module, b"cudaSetDevice\0")?;
         let cuda_stream_create = symbol::<CudaStreamCreate>(runtime_module, b"cudaStreamCreateWithFlags\0")?;
-        let cuda_stream_synchronize = symbol::<CudaStreamSynchronize>(runtime_module, b"cudaStreamSynchronize\0")?;
+        let real_sync = symbol::<CudaStreamSynchronize>(runtime_module, b"cudaStreamSynchronize\0")?;
+        let _ = REAL_SYNC.set(real_sync);
+        let cuda_stream_synchronize: CudaStreamSynchronize = tracked_sync;
         let cuda_stream_destroy = symbol::<CudaStreamDestroy>(runtime_module, b"cudaStreamDestroy\0")?;
         let cublas_create = symbol::<CublasCreate>(cublas_module, b"cublasCreate_v2\0")?;
         let cublas_set_stream = symbol::<CublasSetStream>(cublas_module, b"cublasSetStream_v2\0")?;
@@ -1059,7 +1089,7 @@ mod gpu {
             workers.push(Mutex::new(Gpu {
                 _runtime_module: runtime_module, _cublas_module: cublas_module,
                 _kernel_module: kernel_module, kernels,
-                cuda_free, cuda_memcpy_async, cuda_set_device,
+                cuda_free, cuda_mem_get_info, cuda_memcpy_async, cuda_set_device,
                 cuda_stream_synchronize, cuda_stream_destroy, cublas_destroy, cublas_sgemm,
                 cublas_gemm_ex, tensor_cores_enabled,
                 handle, stream, a, b, c, attn_probs, attn_scores, norm_rstd, weights,
@@ -1312,6 +1342,26 @@ mod gpu {
     pub fn transfer_h2d_bytes() -> u64 { H2D_BYTES.load(Ordering::Relaxed) }
     pub fn transfer_d2h_bytes() -> u64 { D2H_BYTES.load(Ordering::Relaxed) }
     pub fn stream_sync_count() -> u64 { STREAM_SYNCS.load(Ordering::Relaxed) }
+    /// Explicit copies and synchronizations inside the native CUDA library.
+    /// Does not include Rust-side copies or opaque cuBLAS internals.
+    pub fn native_transfer_stats() -> Option<[u64; 5]> {
+        let workers = get()?;
+        let g = workers.first()?.lock().unwrap_or_else(|e| e.into_inner());
+        let kernels = g.kernels?;
+        let mut stats = [0u64; 5];
+        unsafe { (kernels.transfer_stats)(stats.as_mut_ptr()); }
+        for i in 0..5 { stats[i] = stats[i].saturating_add(EXPLICIT_IO[i].load(Ordering::Relaxed)); }
+        Some(stats)
+    }
+    /// Device-wide memory, including other processes. Samples do not capture transient peaks.
+    pub fn memory_info() -> Option<(usize, usize)> {
+        let workers = get()?;
+        let g = workers.first()?.lock().unwrap_or_else(|e| e.into_inner());
+        let mut free = 0usize;
+        let mut total = 0usize;
+        let ok = unsafe { (g.cuda_set_device)(0) == 0 && (g.cuda_mem_get_info)(&mut free, &mut total) == 0 };
+        if ok { Some((free, total)) } else { None }
+    }
     pub fn weight_upload_count() -> u64 { WEIGHT_UPLOADS.load(Ordering::Relaxed) }
     pub fn linear_cpu_fallback_count() -> u64 { LINEAR_CPU_FALLBACKS.load(Ordering::Relaxed) }
     pub fn record_linear_cpu_fallback() { LINEAR_CPU_FALLBACKS.fetch_add(1, Ordering::Relaxed); }
@@ -3349,6 +3399,17 @@ impl Model {
         }
         let mut workers: Vec<Work> = (0..BATCH).map(|_| Work::new(true)).collect();
         let mut total = zeros(TOTAL);
+        let decay_ranges = weight_decay_ranges();
+        let mut sampled_vram_peak = 0usize;
+        let mut telemetry = (|| -> io::Result<BufWriter<File>> {
+            let file = std::fs::OpenOptions::new().create(true).append(true).open("gpu_telemetry.csv")?;
+            let empty = file.metadata()?.len() == 0;
+            let mut out = BufWriter::new(file);
+            if empty {
+                writeln!(out, "global_step,h2d_bytes,d2h_bytes,h2d_calls,d2h_calls,stream_sync_calls,step_wall_s,tokens_per_s,forward_wall_s,backward_wall_s,adam_wall_s,vram_used_bytes,vram_free_bytes,vram_sampled_peak_bytes")?;
+            }
+            Ok(out)
+        })().map_err(|e| eprintln!("GPU telemetry disabled: {e}")).ok();
         let mut clock = Instant::now();
         let diagnostic_interval = std::env::var("VERTYSHKA_DIAGNOSTICS_EVERY")
             .ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(1).max(1);
@@ -3387,6 +3448,7 @@ impl Model {
         // Exclude the initial validation/checkpoint preparation from step 1 timing.
         clock = Instant::now();
         for step in 1..=steps {
+            let io_before = gpu::native_transfer_stats();
             if let Ok(path) = std::env::var("VERTYSHKA_STOP_FILE") {
                 if !path.is_empty() && std::path::Path::new(&path).exists() {
                     STOP_TRAINING.store(true, Ordering::Relaxed);
@@ -3473,9 +3535,8 @@ impl Model {
             };
             let optimizer_started = Instant::now();
             let decay_factor = 1.0 - lr * WEIGHT_DECAY;
-            let ranges = weight_decay_ranges();
             let grad_norm = if let Some(norm) = gpu::adam_step(
-                &mut self.p, &total, &self.m, &self.v, next_t, lr, &ranges, decay_factor
+                &mut self.p, &total, &self.m, &self.v, next_t, lr, &decay_ranges, decay_factor
             ) {
                 norm
             } else if gpu::strict_cuda() {
@@ -3505,6 +3566,20 @@ impl Model {
             let linear_fallbacks = gpu::linear_cpu_fallback_count().saturating_sub(linear_fallback_before);
             let backprop_cpu_estimate = (backprop_seconds - gemm_seconds - kernel_seconds).max(0.0);
             let stages = &workers[0].stage_timings;
+            if let (Some(before), Some(after), Some(out)) =
+                (io_before, gpu::native_transfer_stats(), telemetry.as_mut()) {
+                let d: Vec<u64> = (0..5).map(|i| after[i].saturating_sub(before[i])).collect();
+                // Wall-clock stage timings may overlap; they are not CUDA event timings.
+                let memory = gpu::memory_info().map(|(free, total)| (total.saturating_sub(free), free));
+                let (used, free) = memory.unwrap_or((0, 0));
+                sampled_vram_peak = sampled_vram_peak.max(used);
+                let result = writeln!(out, "{},{},{},{},{},{},{:.6},{:.3},{:.6},{:.6},{:.6},{},{},{}",
+                    self.t, d[0], d[1], d[2], d[3], d[4], step_seconds,
+                    tokens_per_second, stages.forward, stages.backward, optimizer_seconds,
+                    used, free, sampled_vram_peak)
+                    .and_then(|_| out.flush());
+                if let Err(e) = result { eprintln!("GPU telemetry write failed: {e}"); telemetry = None; }
+            }
             eprintln!("step {}/{} (global {}) loss {:.4} grad_norm {:.3e}  {:.1} с/шаг  {:.0} токенов/с  backprop {:.2} с (forward {:.2}; attention fwd {:.2}; FFN {:.2}; backward {:.2}; attention bwd {:.2}; CE {:.2}; GEMM+sync {:.2}; CUDA kernels {:.2}; CPU/прочее ~{:.2}; {} GEMM)  Adam+decay {:.2} с  CPU threads={}",
                 step, steps, self.t, loss, grad_norm, step_seconds, tokens_per_second,
                 backprop_seconds, stages.forward, stages.attention_forward, stages.ffn_forward, stages.backward,
