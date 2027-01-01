@@ -1,9 +1,9 @@
 name: Colab notebook smoke test
 on:
   push:
-    branches: [colab-gpu-diagnostics]
+    branches: [main]
   pull_request:
-    branches: [colab-gpu-diagnostics]
+    branches: [main]
 permissions:
   contents: read
 jobs:
@@ -14,23 +14,41 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Validate PyTorch notebooks
+      - name: Validate single-cell native Colab training notebook
         run: |
           python - <<'PY'
+          import ast
           import json
           from pathlib import Path
-          for name in ('Vertyshka_AI_Colab.ipynb', 'TRAIN_PyTorch.ipynb'):
-              nb = json.loads(Path(name).read_text(encoding='utf-8'))
-              assert nb['nbformat'] == 4
-              source = ''
-              for cell in nb['cells']:
-                  if cell['cell_type'] == 'code':
-                      code = ''.join(cell['source'])
-                      compile(code, name, 'exec')
-                      source += code
-              assert 'train_torch.py' in source
-              assert '--tokenize' in source
-              assert '.before_torch' in source
-              assert 'colab-gpu-diagnostics' in source
-              print(name, 'OK')
+
+          path = Path("Vertyshka_AI_Colab.ipynb")
+          nb = json.loads(path.read_text(encoding="utf-8"))
+          assert nb["nbformat"] == 4
+          code_cells = [cell for cell in nb["cells"] if cell["cell_type"] == "code"]
+          assert len(code_cells) == 1, f"Expected exactly one code cell, found {len(code_cells)}"
+          source = "".join(code_cells[0]["source"])
+          ast.parse(source, filename=str(path))
+          required = (
+              "START — подготовить и обучать",
+              "--build-tokenizer",
+              "--cuda-self-test",
+              "--train-steps",
+              "wiki_live_generated.txt",
+              "knowledge_corpus.txt",
+              "VERTYSHKA_REQUIRE_CUDA_KERNELS",
+              "STOP_REQUESTED",
+          )
+          for token in required:
+              assert token in source, f"Notebook is missing required pipeline component: {token}"
+          assert "train_torch.py" not in source, "Colab must use native Rust/CUDA training, not legacy PyTorch."
+          assert "--tokenize" not in source, "Rust CLI does not implement the obsolete --tokenize flag."
+          sequence = source[source.index("def run_pipeline"):source.index("\ndef launch")]
+          order = (
+              sequence.index("build_cuda_and_rust("),
+              sequence.index("prepare_tokenizer_and_checkpoint("),
+              sequence.index("run_cuda_self_test("),
+              sequence.index("train_native("),
+          )
+          assert order == tuple(sorted(order)), f"Invalid START pipeline order: {order}"
+          print("Vertyshka_AI_Colab.ipynb: one code cell, syntax and START pipeline OK")
           PY
