@@ -4581,8 +4581,16 @@ fn t_kv_cache_equivalence() -> bool {
     }
     p[LNF..HEAD].fill(1.0);
 
-    let prompt = encode("hello test");
-    if prompt.len() < 2 || prompt.len() + 1 >= BLOCK { return false; }
+    // Longer than the local window: this exercises cache truncation after prefill
+    // and repeated incremental decoding, not just a one-token short-prompt path.
+    let prompt = vec![BYTE_BASE + b'x' as usize; WINDOW + 8];
+    let additions = [
+        BYTE_BASE + b'!' as usize,
+        BYTE_BASE + b'y' as usize,
+        BYTE_BASE + b'z' as usize,
+    ];
+    if prompt.len() < 2 || prompt.len() + additions.len() >= BLOCK { return false; }
+
     let mut full = Work::new(false);
     full.idx = prompt.clone();
     forward(&p, &mut full);
@@ -4595,18 +4603,46 @@ fn t_kv_cache_equivalence() -> bool {
         return false;
     }
 
-    let next = encode("!");
-    let Some(&next_token) = next.first() else { return false; };
-    let rope = rope_table(CTX);
-    let actual_next = forward_token(&p, next_token, prompt.len(), &mut cache, &rope);
+    for (pass, layer_cache) in cache.iter().enumerate() {
+        let layer = pass % N_LAYER;
+        let expected_len = if is_local(layer) { WINDOW } else { prompt.len() };
+        if layer_cache.k.len() != expected_len * KV
+            || layer_cache.v.len() != expected_len * KV {
+            return false;
+        }
+    }
 
-    let mut full_next = Work::new(false);
-    full_next.idx = prompt;
-    full_next.idx.push(next_token);
-    forward(&p, &mut full_next);
-    let t = full_next.idx.len();
-    let expected_next = &full_next.logits[(t - 1) * VOCAB..t * VOCAB];
-    expected_next.iter().zip(&actual_next).all(|(a, b)| (a - b).abs() < 2e-3)
+    let rope = rope_table(CTX);
+    let mut sequence = prompt;
+    for (step, &next_token) in additions.iter().enumerate() {
+        let actual = forward_token(&p, next_token, sequence.len(), &mut cache, &rope);
+        sequence.push(next_token);
+
+        let mut reference = Work::new(false);
+        reference.idx = sequence.clone();
+        forward(&p, &mut reference);
+        let t = reference.idx.len();
+        let expected = &reference.logits[(t - 1) * VOCAB..t * VOCAB];
+        if !expected.iter().zip(&actual).all(|(a, b)| (a - b).abs() < 2e-3) {
+            eprintln!("KV cache mismatch after decode step {}", step + 1);
+            return false;
+        }
+
+        for (pass, layer_cache) in cache.iter().enumerate() {
+            let layer = pass % N_LAYER;
+            let expected_len = if is_local(layer) {
+                sequence.len().min(WINDOW)
+            } else {
+                sequence.len()
+            };
+            if layer_cache.k.len() != expected_len * KV
+                || layer_cache.v.len() != expected_len * KV {
+                eprintln!("KV cache length mismatch at pass {}", pass);
+                return false;
+            }
+        }
+    }
+    true
 }
 
 fn t_masked_loss() -> bool {
