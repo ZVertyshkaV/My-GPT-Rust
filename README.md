@@ -14,6 +14,10 @@ python train_torch.py --dir . --ckpt brain_v7_100m.bin --sft sft.jsonl --to 5100
 Для SFT задайте `SFT_FILE` в Colab. SFT использует маску ответов assistant и
 создаёт резервную копию checkpoint. `--to` обозначает целевой глобальный шаг.
 Команда `train.py train N` добавляет N шагов к текущему checkpoint.
+В Colab `MAX_MINUTES` ограничивает время обучения с сохранением последнего
+шага. В CLI используйте `--max-minutes 30` и `--val-windows 1`.
+Логи показывают loss, окна и токены по корпусам. Validation выполняется
+при сохранениях, число окон задаётся `--val-windows`.
 Для остановки создайте `stop.flag` в рабочей папке.
 
 Windows GUI на Rust/CUDA пока сохраняет собственный путь обучения. Для PyTorch

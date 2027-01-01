@@ -160,7 +160,7 @@ def adam(segs, state, grads, t, lr):
         P[name].addcdiv_(M[name] / bc1, (Vv[name] / bc2).sqrt() + EPS, value=-lr)
         if decay:
             P[name].mul_(1.0 - lr * WD)
-    return norm_.item()
+    return norm_.detach()
 
 
 def schedule(weights):
@@ -246,7 +246,11 @@ def main():
     ap.add_argument("--to", type=int, default=50000)
     ap.add_argument("--save-every", type=int, default=200)
     ap.add_argument("--sft", help="JSONL с messages; loss только на assistant")
+    ap.add_argument("--max-minutes", type=float, default=0, help="Лимит времени обучения, 0 без лимита")
+    ap.add_argument("--val-windows", type=int, default=1, help="Окон на корпус при проверке")
     args = ap.parse_args()
+    if args.save_every < 1 or args.max_minutes < 0 or args.val_windows < 1:
+        ap.error("save-every и val-windows должны быть положительными, max-minutes неотрицательным")
     if not torch.cuda.is_available():
         raise SystemExit("CUDA не найдена: выбери GPU runtime")
     dev = torch.device("cuda")
@@ -272,21 +276,29 @@ def main():
         p.requires_grad_(True)
     plan = schedule(weights)
     t = int(head[2])
-    scaler = torch.amp.GradScaler("cuda")
+    # Keep the dynamic loss scale on the host to avoid a device sync per step.
+    loss_scale = 65536.0
+    scale_successes = 0
     stop = []
     signal.signal(signal.SIGINT, lambda *_: stop.append(1))
     loss_value = float(head[3])
+    last_loss = None
     last_saved = t
     skipped = 0
+    deadline = time.monotonic() + args.max_minutes * 60 if args.max_minutes else float("inf")
+    domain_names = ["sft"] if mask is not None else CORPORA + [
+        "auto_" + str(i) for i in range(max(0, len(train) - len(CORPORA)))]
+    domain_losses = {}
     print(f"старт: шаг {t}, цель {args.to}, веса корпусов {dict(zip(CORPORA, weights))}", flush=True)
-    while t < args.to and not stop and not os.path.exists("stop.flag"):
+    while t < args.to and not stop and not os.path.exists("stop.flag") and time.monotonic() < deadline:
         started = time.time()
         rng = np.random.default_rng(t * 1000 + skipped)
         for p in P.values():
             p.grad = None
         losses = []
         for micro in range(ACCUM):
-            data = train[plan[(t * ACCUM + micro) % len(plan)]]
+            domain = plan[(t * ACCUM + micro) % len(plan)]
+            data = train[domain]
             if mask is None:
                 start = rng.integers(len(data) - BLOCK)
                 target_mask = None
@@ -297,13 +309,18 @@ def main():
             idx, tgt = window(data, start, dev)
             with torch.autocast("cuda", dtype=torch.float16):
                 main_loss, full = loss_fn(P, layers, idx, tgt, target_mask)
-            scaler.scale(full / ACCUM).backward()
+            (full * (loss_scale / ACCUM)).backward()
             losses.append(main_loss.detach())
-        inv = 1.0 / scaler.get_scale()
-        grads = {n: p.grad * inv for n, p in P.items()}
-        finite = all(bool(torch.isfinite(g).all()) for g in grads.values())
+            domain_losses.setdefault(domain, []).append(main_loss.detach())
+        inv = 1.0 / loss_scale
+        grads = {n: p.grad for n, p in P.items()}
+        torch._foreach_mul_(list(grads.values()), inv)
+        # One host synchronization for the combined result.
+        finite = bool(torch.stack([torch.isfinite(g).all() for g in grads.values()]).all().item())
         if not finite:
-            scaler.update(scaler.get_scale() * 0.5)
+            domain_losses.clear()
+            loss_scale *= 0.5
+            scale_successes = 0
             skipped += 1
             if skipped > 20:
                 raise SystemExit("градиенты постоянно NaN/Inf, останавливаюсь без сохранения")
@@ -311,21 +328,33 @@ def main():
         skipped = 0
         lr = lr_at(t) if mask is None else 5e-5 * min((t - int(head[2]) + 1) / 50, 1.0)
         gn = adam(segs, state, grads, t + 1, lr)
-        scaler.update(scaler.get_scale())
+        scale_successes += 1
+        if scale_successes >= 2000:
+            loss_scale = min(loss_scale * 2, 16777216.0)
+            scale_successes = 0
         t += 1
-        loss_value = torch.stack(losses).mean().item()
-        if t % 10 == 0 or t - int(head[2]) <= 5:
+        last_loss = torch.stack(losses).mean()
+        report = t % 10 == 0 or t - int(head[2]) <= 5
+        saving = t % args.save_every == 0
+        if report or saving:
+            loss_value = last_loss.item()
+        if report:
             print(f"step {t} loss {loss_value:.4f} grad_norm {gn:.3f} {time.time() - started:.2f} с/шаг "
                   f"VRAM peak {torch.cuda.max_memory_allocated() / 2**30:.2f} ГБ", flush=True)
-        if t % args.save_every == 0:
+            for domain, values in sorted(domain_losses.items()):
+                avg = torch.stack(values).mean().item()
+                print(f"  {domain_names[domain]}: loss {avg:.4f}, окон {len(values)}, токенов {len(values)*BLOCK}", flush=True)
+            domain_losses.clear()
+        if saving:
             save(path, head, segs, state, t, loss_value)
             last_saved = t
             with torch.no_grad(), torch.autocast("cuda", dtype=torch.float16):
                 for name, data in val:
-                    starts = np.linspace(0, len(data) - BLOCK - 1, 4).astype(int)
+                    starts = np.linspace(0, len(data) - BLOCK - 1, args.val_windows).astype(int)
                     v = [loss_fn(P, layers, *window(data, s, dev))[0].item() for s in starts]
                     print(f"validation {name}: {sum(v) / len(v):.4f}", flush=True)
     if t != last_saved:
+        loss_value = last_loss.item()
         save(path, head, segs, state, t, loss_value)
     print(f"сохранено: {path}, шаг {t}")
 
