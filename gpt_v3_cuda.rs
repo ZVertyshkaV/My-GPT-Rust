@@ -634,6 +634,7 @@ mod gpu {
     pub fn adam_step(_: &mut [f32], _: &[f32], _: &[f32], _: &[f32], _: u64, _: f32,
         _: &[(usize, usize)], _: f32) -> Option<f64> { None }
     pub fn optimizer_moments_to_host(_: &mut [f32], _: &mut [f32]) -> Result<bool, String> { Ok(false) }
+    pub fn sync_model_to_host(_: &mut [f32]) -> Result<bool, String> { Ok(false) }
     pub fn reset_optimizer_state() {}
     pub fn kernels_available() -> bool { false }
     pub fn strict_cuda() -> bool { false }
@@ -754,7 +755,7 @@ mod gpu {
     type VkSwiGluForwardDevice = unsafe extern "C" fn(*const f32, *const f32, *mut f32, usize, f32, H) -> i32;
     type VkSwiGluBackward = unsafe extern "C" fn(*const f32, *const f32, *const f32, *mut f32, *mut f32, usize, f32) -> i32;
     type VkAdamStep = unsafe extern "C" fn(*mut f32, *mut f32, *const f32, *const f32, *const f32,
-        *const i32, i32, usize, f32, f32, f32, f32, f32, f32, f32, i32, H, *mut f32) -> i32;
+        *const i32, i32, *const i32, i32, usize, f32, f32, f32, f32, f32, f32, f32, i32, H, *mut f32) -> i32;
     type VkAdamSnapshot = unsafe extern "C" fn(*mut f32, *mut f32, usize, H) -> i32;
     type VkAdamReset = unsafe extern "C" fn() -> i32;
     type VkLocalAttentionForward = unsafe extern "C" fn(*const f32, *const f32, *const f32, *mut f32, *mut f32, i32, i32, i32, i32, i32, i32, f32) -> i32;
@@ -1349,6 +1350,30 @@ mod gpu {
             previous_end = end;
         }
 
+        // CPU kernels only read embeddings and normalization vectors directly from p.
+        // Matrix parameters are read through cached_weight_slice() from g.weights in VRAM.
+        let mut host_sync_ranges = Vec::with_capacity(2 + super::N_LAYER * 4);
+        host_sync_ranges.push((super::EMB, super::layout(0).norm1));
+        for layer in 0..super::N_LAYER {
+            let o = super::layout(layer);
+            host_sync_ranges.push((o.norm1, o.norm1 + super::D));
+            host_sync_ranges.push((o.qn, o.qn + super::HD));
+            host_sync_ranges.push((o.kn, o.kn + super::HD));
+            host_sync_ranges.push((o.norm2, o.norm2 + super::D));
+        }
+        host_sync_ranges.push((super::LNF, super::LNF + super::D));
+        let mut flat_sync_ranges = Vec::with_capacity(host_sync_ranges.len() * 2);
+        let mut synced_elements = 0usize;
+        for &(start, end) in &host_sync_ranges {
+            if start >= end || end > p.len() || start > i32::MAX as usize || end > i32::MAX as usize {
+                mark_cuda_failure("GPU Adam получил некорректные host-sync ranges");
+                return None;
+            }
+            flat_sync_ranges.push(start as i32);
+            flat_sync_ranges.push(end as i32);
+            synced_elements = synced_elements.saturating_add(end - start);
+        }
+
         let step = t.max(1) as f64;
         let bc1 = (-(step * (super::BETA1 as f64).ln()).exp_m1()) as f32;
         let bc2 = (-(step * (super::BETA2 as f64).ln()).exp_m1()) as f32;
@@ -1357,8 +1382,9 @@ mod gpu {
         let result = unsafe {
             status((kernels.adam_step)(
                 g.weights.cast(), p.as_mut_ptr(), grad.as_ptr(), m.as_ptr(), v.as_ptr(),
-                flat_ranges.as_ptr(), decay_ranges.len() as i32, p.len(),
-                lr, bc1, bc2, super::BETA1, super::BETA2, super::EPS, decay_factor,
+                flat_ranges.as_ptr(), decay_ranges.len() as i32,
+                flat_sync_ranges.as_ptr(), host_sync_ranges.len() as i32,
+                p.len(), lr, bc1, bc2, super::BETA1, super::BETA2, super::EPS, decay_factor,
                 reset, g.stream, &mut norm
             ), "CUDA fused Adam step")
         };
@@ -1376,9 +1402,36 @@ mod gpu {
         let grad_bytes = (grad.len() * 4) as u64;
         let init_bytes = if reset { (m.len() + v.len()) as u64 * 4 } else { 0 };
         H2D_BYTES.fetch_add(grad_bytes + init_bytes + (flat_ranges.len() * 4) as u64, Ordering::Relaxed);
-        D2H_BYTES.fetch_add((p.len() * 4 + 4) as u64, Ordering::Relaxed);
+        D2H_BYTES.fetch_add((synced_elements * 4 + 4) as u64, Ordering::Relaxed);
         STREAM_SYNCS.fetch_add(1, Ordering::Relaxed);
         Some(norm as f64)
+    }
+
+
+    /// Download the complete authoritative VRAM parameter vector only for checkpoint I/O.
+    pub fn sync_model_to_host(p: &mut [f32]) -> Result<bool, String> {
+        if p.len() != super::TOTAL {
+            return Err("неверный размер модели для VRAM checkpoint snapshot".to_string());
+        }
+        let Some(workers) = get() else { return Ok(false); };
+        let Some(lock) = workers.first() else { return Ok(false); };
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let g = &mut *guard;
+        if !g.weights_valid { return Ok(false); }
+        let result = unsafe {
+            status((g.cuda_memcpy_async)(p.as_mut_ptr().cast(), g.weights, p.len() * 4,
+                CUDA_MEMCPY_DEVICE_TO_HOST, g.stream), "CUDA model checkpoint D2H")
+                .and_then(|_| status((g.cuda_stream_synchronize)(g.stream), "CUDA model checkpoint synchronize"))
+        };
+        if let Err(e) = result {
+            mark_cuda_failure(&format!("model checkpoint snapshot: {}", e));
+            return Err(e);
+        }
+        D2H_BYTES.fetch_add((p.len() * 4) as u64, Ordering::Relaxed);
+        STREAM_SYNCS.fetch_add(1, Ordering::Relaxed);
+        g.host_weights_ptr = p.as_ptr() as usize;
+        g.host_weights_len = p.len();
+        Ok(true)
     }
 
     /// Checkpoint snapshot: optimizer moments are downloaded only when a checkpoint is written.
@@ -3591,6 +3644,8 @@ impl Model {
 
     fn save_impl(&mut self, path: &str, allow_older: bool, backup_existing: bool) -> io::Result<()> {
         // Optimizer moments live in VRAM during training. Synchronize only for checkpoint I/O.
+        gpu::sync_model_to_host(&mut self.p)
+            .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("CUDA model checkpoint sync: {}", e)))?;
         gpu::optimizer_moments_to_host(&mut self.m, &mut self.v)
             .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("CUDA Adam checkpoint sync: {}", e)))?;
 
