@@ -1099,11 +1099,16 @@ namespace GPTDesktop
                     if (sourceInfo.Length <= 0) throw new InvalidDataException("Выбран пустой файл.");
                     using (var reader = new StreamReader(dialog.FileName, new UTF8Encoding(false, true), true))
                     {
-                        char[] sample = new char[4096];
-                        int read = reader.Read(sample, 0, sample.Length);
-                        if (read == 0) throw new InvalidDataException("Файл не содержит текста.");
-                        for (int i = 0; i < read; i++)
-                            if (sample[i] == '\0') throw new InvalidDataException("Файл похож на бинарный, а не текстовый корпус.");
+                        char[] buffer = new char[8192];
+                        bool hasText = false;
+                        int read;
+                        while ((read = reader.Read(buffer, 0, buffer.Length)) > 0)
+                        {
+                            hasText = true;
+                            for (int i = 0; i < read; i++)
+                                if (buffer[i] == '\0') throw new InvalidDataException("Файл похож на бинарный, а не текстовый корпус.");
+                        }
+                        if (!hasText) throw new InvalidDataException("Файл не содержит текста.");
                     }
                     string destination = Path.Combine(baseDir, targetName);
                     if (File.Exists(destination))
@@ -1111,12 +1116,15 @@ namespace GPTDesktop
                         if (MessageBox.Show("Заменить " + targetName + "? Старый файл будет сохранён рядом как резервная копия.",
                             "Подтверждение замены", MessageBoxButtons.YesNo, MessageBoxIcon.Warning) != DialogResult.Yes) return;
                         string backup = destination + ".backup_" + DateTime.Now.ToString("yyyyMMdd_HHmmss", CultureInfo.InvariantCulture);
-                        File.Copy(destination, backup, false);
-                        AppendConsole("Резервная копия корпуса: " + Path.GetFileName(backup), TextMuted);
+                        File.Copy(dialog.FileName, temporary, true);
+                        File.Replace(temporary, destination, backup);
+                        AppendConsole("Корпус заменён атомарно; резервная копия: " + Path.GetFileName(backup), TextMuted);
                     }
-                    File.Copy(dialog.FileName, temporary, true);
-                    if (File.Exists(destination)) File.Delete(destination);
-                    File.Move(temporary, destination);
+                    else
+                    {
+                        File.Copy(dialog.FileName, temporary, true);
+                        File.Move(temporary, destination);
+                    }
                     AppendConsole("Импортирован корпус " + targetName + " (" + FormatBytes(new FileInfo(destination).Length) + ").", Green);
                     RefreshCorpusList();
                     RefreshFiles();
@@ -1207,6 +1215,9 @@ namespace GPTDesktop
             try
             {
                 Directory.CreateDirectory(WorkspaceRoot);
+                var workspaceDirectory = new DirectoryInfo(WorkspaceRoot);
+                if ((workspaceDirectory.Attributes & FileAttributes.ReparsePoint) != 0)
+                    throw new InvalidOperationException("Папка workspace не может быть ссылкой на другой каталог.");
                 workspaceFiles.Items.Clear();
                 foreach (string file in Directory.GetFiles(WorkspaceRoot, "*", SearchOption.TopDirectoryOnly))
                 {
@@ -1228,9 +1239,12 @@ namespace GPTDesktop
             if (workspaceFiles == null || workspaceFiles.SelectedItem == null) return null;
             string name = Convert.ToString(workspaceFiles.SelectedItem, CultureInfo.InvariantCulture);
             if (String.IsNullOrWhiteSpace(name) || name != Path.GetFileName(name)) return null;
+            var rootInfo = new DirectoryInfo(WorkspaceRoot);
+            if ((rootInfo.Attributes & FileAttributes.ReparsePoint) != 0) return null;
             string path = Path.GetFullPath(Path.Combine(WorkspaceRoot, name));
             string root = Path.GetFullPath(WorkspaceRoot) + Path.DirectorySeparatorChar;
             if (!path.StartsWith(root, StringComparison.OrdinalIgnoreCase)) return null;
+            if (File.Exists(path) && (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0) return null;
             return path;
         }
 
@@ -1260,6 +1274,11 @@ namespace GPTDesktop
         private void CreateWorkspaceFile()
         {
             Directory.CreateDirectory(WorkspaceRoot);
+            if ((new DirectoryInfo(WorkspaceRoot).Attributes & FileAttributes.ReparsePoint) != 0)
+            {
+                MessageBox.Show("Папка workspace не может быть ссылкой на другой каталог.", "Workspace", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
             using (var dialog = new SaveFileDialog())
             {
                 dialog.Title = "Создать файл внутри workspace";
@@ -1314,6 +1333,8 @@ namespace GPTDesktop
             try
             {
                 Directory.CreateDirectory(WorkspaceRoot);
+                if ((new DirectoryInfo(WorkspaceRoot).Attributes & FileAttributes.ReparsePoint) != 0)
+                    throw new InvalidOperationException("Папка workspace не может быть ссылкой на другой каталог.");
                 Process.Start("explorer.exe", "\"" + WorkspaceRoot + "\"");
             }
             catch (Exception ex)
@@ -1395,7 +1416,7 @@ namespace GPTDesktop
             var safety = MakeCard();
             safety.Height = 92;
             safety.Controls.Add(MakeLabel("Безопасность", 12F, FontStyle.Bold, TextMain));
-            var safetyText = MakeLabel("Workspace ограничен отдельной папкой. Приложение не выполняет произвольные PowerShell-команды и не меняет BIOS или настройки разгона GPU.",
+            var safetyText = MakeLabel("Файловые операции интерфейса ограничены отдельной папкой workspace. Произвольные PowerShell-команды не выполняются.",
                 9F, FontStyle.Regular, TextMuted);
             safetyText.Location = new Point(16, 42);
             safetyText.AutoSize = true;
@@ -2362,83 +2383,6 @@ namespace GPTDesktop
         {
             try { Process.Start("explorer.exe", "\"" + baseDir + "\""); }
             catch (Exception ex) { MessageBox.Show(ex.Message, "Папка проекта", MessageBoxButtons.OK, MessageBoxIcon.Error); }
-        }
-
-        private void StartProjectManager()
-        {
-            try
-            {
-                string manager = ResolveEmbeddedProjectManager();
-                string powershell = Path.Combine(
-                    Environment.GetFolderPath(Environment.SpecialFolder.System),
-                    @"WindowsPowerShell\v1.0\powershell.exe"
-                );
-                if (!File.Exists(powershell)) powershell = "powershell.exe";
-                var psi = new ProcessStartInfo();
-                psi.FileName = powershell;
-                psi.Arguments = "-NoLogo -NoProfile -ExecutionPolicy Bypass -STA -File \"" + manager + "\" -ProjectDirectory \"" + baseDir + "\"";
-                psi.WorkingDirectory = baseDir;
-                psi.UseShellExecute = true;
-                Process.Start(psi);
-            }
-            catch (Exception ex)
-            {
-                MessageBox.Show("Не удалось открыть инструменты проекта: " + ex.Message, "Инструменты проекта", MessageBoxButtons.OK, MessageBoxIcon.Error);
-            }
-        }
-
-        private string ResolveEmbeddedProjectManager()
-        {
-            Assembly assembly = Assembly.GetExecutingAssembly();
-            byte[] data;
-            using (Stream resource = assembly.GetManifestResourceStream("VertyshkaProjectManager"))
-            {
-                if (resource == null) throw new FileNotFoundException("В EXE отсутствует встроенный менеджер проекта.");
-                using (MemoryStream memory = new MemoryStream())
-                {
-                    resource.CopyTo(memory);
-                    data = memory.ToArray();
-                }
-            }
-            string hash;
-            using (SHA256 sha = SHA256.Create())
-            {
-                byte[] digest = sha.ComputeHash(data);
-                StringBuilder hex = new StringBuilder(digest.Length * 2);
-                foreach (byte value in digest) hex.Append(value.ToString("x2"));
-                hash = hex.ToString();
-            }
-            string root = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Vertyshka_AI", "project-tools", hash);
-            Directory.CreateDirectory(root);
-            string target = Path.Combine(root, "Project_Manager.ps1");
-            bool valid = false;
-            if (File.Exists(target))
-            {
-                try
-                {
-                    using (FileStream existing = File.OpenRead(target))
-                    using (SHA256 sha = SHA256.Create())
-                    {
-                        byte[] digest = sha.ComputeHash(existing);
-                        StringBuilder actual = new StringBuilder(digest.Length * 2);
-                        foreach (byte value in digest) actual.Append(value.ToString("x2"));
-                        valid = String.Equals(actual.ToString(), hash, StringComparison.OrdinalIgnoreCase);
-                    }
-                }
-                catch { valid = false; }
-            }
-            if (!valid)
-            {
-                string temporary = target + "." + Process.GetCurrentProcess().Id.ToString() + ".tmp";
-                try
-                {
-                    File.WriteAllBytes(temporary, data);
-                    if (File.Exists(target)) File.Replace(temporary, target, null);
-                    else File.Move(temporary, target);
-                }
-                finally { try { if (File.Exists(temporary)) File.Delete(temporary); } catch { } }
-            }
-            return target;
         }
 
         private int GetEmbeddedBuildNumber()
