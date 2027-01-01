@@ -70,6 +70,8 @@ Cache хранит отдельные K и V для каждого проход�
 
 **Полная схема слоёв, формулы, KV-cache, MTP, SFT, GPU/CPU split и ограничения:** [docs/ARCHITECTURE_RU.md](docs/ARCHITECTURE_RU.md).
 
+**Профилирование и диагностика CPU/GPU, запуск benchmark, проверка corpora и безопасное объединение checkpoint:** [docs/PERFORMANCE_PROFILE_RU.md](docs/PERFORMANCE_PROFILE_RU.md).
+
 ### Выбор профиля
 
 - **Colab:** по умолчанию FULL 100M; для прежней FULL 50M установить `VERTYSHKA_MODEL_SIZE=50m` до запуска ячейки.
