@@ -763,6 +763,8 @@ mod gpu {
     pub fn gemm_count() -> u64 { 0 }
     pub fn gemm_seconds() -> f32 { 0.0 }
     pub fn kernel_seconds() -> f32 { 0.0 }
+    pub fn pipeline_seconds() -> f32 { 0.0 }
+    pub fn pipeline_count() -> u64 { 0 }
     pub fn transfer_h2d_bytes() -> u64 { 0 }
     pub fn transfer_d2h_bytes() -> u64 { 0 }
     pub fn stream_sync_count() -> u64 { 0 }
@@ -977,7 +979,9 @@ mod gpu {
     static GEMM_COUNT: AtomicU64 = AtomicU64::new(0);
     static GEMM_NANOS: AtomicU64 = AtomicU64::new(0);
     static KERNEL_NANOS: AtomicU64 = AtomicU64::new(0);
-    // P0 telemetry: counters cover Rust/cuBLAS transfers; native-kernel staging is tracked separately in a later phase.
+    static PIPELINE_NANOS: AtomicU64 = AtomicU64::new(0);
+    static PIPELINE_COUNT: AtomicU64 = AtomicU64::new(0);
+    // Transfer counters include standalone native kernels and fused GPU pipelines.
     static H2D_BYTES: AtomicU64 = AtomicU64::new(0);
     static D2H_BYTES: AtomicU64 = AtomicU64::new(0);
     static STREAM_SYNCS: AtomicU64 = AtomicU64::new(0);
@@ -1257,6 +1261,24 @@ mod gpu {
     pub fn kernel_seconds() -> f32 {
         KERNEL_NANOS.load(Ordering::Relaxed) as f32 * 1e-9
     }
+    pub fn pipeline_seconds() -> f32 {
+        PIPELINE_NANOS.load(Ordering::Relaxed) as f32 * 1e-9
+    }
+    pub fn pipeline_count() -> u64 { PIPELINE_COUNT.load(Ordering::Relaxed) }
+
+    fn record_kernel_io(h2d_bytes: usize, d2h_bytes: usize) {
+        H2D_BYTES.fetch_add(h2d_bytes as u64, Ordering::Relaxed);
+        D2H_BYTES.fetch_add(d2h_bytes as u64, Ordering::Relaxed);
+        STREAM_SYNCS.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn record_pipeline_io(h2d_bytes: usize, d2h_bytes: usize, elapsed: std::time::Duration) {
+        H2D_BYTES.fetch_add(h2d_bytes as u64, Ordering::Relaxed);
+        D2H_BYTES.fetch_add(d2h_bytes as u64, Ordering::Relaxed);
+        STREAM_SYNCS.fetch_add(1, Ordering::Relaxed);
+        PIPELINE_NANOS.fetch_add(elapsed.as_nanos().min(u64::MAX as u128) as u64, Ordering::Relaxed);
+        PIPELINE_COUNT.fetch_add(1, Ordering::Relaxed);
+    }
 
     pub fn causal_softmax(scores: &mut [f32], rows: usize, seq: usize, scale: f32) -> bool {
         if rows == 0 || seq == 0 || scores.len() < rows.saturating_mul(seq) { return false; }
@@ -1265,7 +1287,10 @@ mod gpu {
         let ok = with_kernels(|k| unsafe {
             (k.causal_softmax)(out.as_mut_ptr(), rows as i32, seq as i32, scale) == 0
         });
-        if ok { scores[..n].copy_from_slice(&out); }
+        if ok {
+            scores[..n].copy_from_slice(&out);
+            record_kernel_io(n * 4, n * 4);
+        }
         ok
     }
 
@@ -1279,7 +1304,10 @@ mod gpu {
             (k.attention_softmax_backward)(prob.as_ptr(), dscore.as_ptr(), out.as_mut_ptr(),
                 rows as i32, seq as i32, scale) == 0
         });
-        if ok { ds[..n].copy_from_slice(&out); }
+        if ok {
+            ds[..n].copy_from_slice(&out);
+            record_kernel_io(3 * n * 4, n * 4);
+        }
         ok
     }
 
@@ -1288,10 +1316,12 @@ mod gpu {
         if dim == 0 || x.len() % dim != 0 { return false; }
         let rows = x.len() / dim;
         if hat.len() < x.len() || y.len() < x.len() || rstd.len() < rows { return false; }
-        with_kernels(|k| unsafe {
+        let ok = with_kernels(|k| unsafe {
             (k.rmsnorm)(x.as_ptr(), gamma.as_ptr(), hat.as_mut_ptr(), rstd.as_mut_ptr(),
                 y.as_mut_ptr(), rows as i32, dim as i32, super::NORM_EPS) == 0
-        })
+        });
+        if ok { record_kernel_io((x.len() + dim) * 4, (2 * x.len() + rows) * 4); }
+        ok
     }
 
     pub fn rmsnorm_back(gamma: &[f32], grad: &mut [f32], hat: &[f32], rstd: &[f32],
@@ -1309,6 +1339,7 @@ mod gpu {
         if ok {
             dx.copy_from_slice(&dx_out);
             grad[..dim].copy_from_slice(&grad_out);
+            record_kernel_io((2 * dim + 3 * dy.len() + rows) * 4, (dy.len() + dim) * 4);
         }
         ok
     }
@@ -1328,7 +1359,10 @@ mod gpu {
             (k.rope)(out.as_mut_ptr(), flat_table.as_ptr(), tokens as i32,
                 heads as i32, dim as i32, sign) == 0
         });
-        if ok { x.copy_from_slice(&out); }
+        if ok {
+            x.copy_from_slice(&out);
+            record_kernel_io((x.len() + flat_table.len()) * 4, x.len() * 4);
+        }
         ok
     }
 
@@ -1359,35 +1393,45 @@ mod gpu {
                 active, weight) == 0
         });
         if !ok || row_loss.iter().any(|v| !v.is_finite()) { return None; }
+        record_kernel_io((rows * vocab + 2 * rows) * 4, (rows * vocab + rows) * 4);
         let loss: f32 = row_loss.iter().sum();
         if !loss.is_finite() { None } else { Some(loss / active) }
     }
 
     pub fn swiglu_forward(gate: &[f32], up: &[f32], act: &mut [f32], clamp: f32) -> bool {
         let n = gate.len().min(up.len()).min(act.len());
-        with_kernels(|k| unsafe {
+        let ok = with_kernels(|k| unsafe {
             (k.swiglu_forward)(gate.as_ptr(), up.as_ptr(), act.as_mut_ptr(), n, clamp) == 0
-        })
+        });
+        if ok { record_kernel_io(2 * n * 4, n * 4); }
+        ok
     }
 
     pub fn swiglu_backward(dact: &[f32], gate: &[f32], up: &[f32],
         dgate: &mut [f32], dup: &mut [f32], clamp: f32) -> bool {
         let n = dact.len().min(gate.len()).min(up.len()).min(dgate.len()).min(dup.len());
-        with_kernels(|k| unsafe {
+        let ok = with_kernels(|k| unsafe {
             (k.swiglu_backward)(dact.as_ptr(), gate.as_ptr(), up.as_ptr(),
                 dgate.as_mut_ptr(), dup.as_mut_ptr(), n, clamp) == 0
-        })
+        });
+        if ok { record_kernel_io(3 * n * 4, 2 * n * 4); }
+        ok
     }
 
     pub fn local_attention_forward(q: &[f32], k: &[f32], v: &[f32], att: &mut [f32],
         ao: &mut [f32], t: usize, scale: f32) -> bool {
         if t == 0 || t > super::BLOCK { return false; }
-        with_kernels(|kernels| unsafe {
+        let qn = t * super::D;
+        let kvn = t * super::KV;
+        let an = super::N_HEAD * super::BLOCK * super::WINDOW;
+        let ok = with_kernels(|kernels| unsafe {
             (kernels.local_attention_forward)(q.as_ptr(), k.as_ptr(), v.as_ptr(),
                 att.as_mut_ptr(), ao.as_mut_ptr(), t as i32, super::N_HEAD as i32,
                 super::N_KV as i32, super::HD as i32, super::BLOCK as i32,
                 super::WINDOW as i32, scale) == 0
-        })
+        });
+        if ok { record_kernel_io((qn + 2 * kvn) * 4, (an + qn) * 4); }
+        ok
     }
 
     pub fn local_attention_backward(q: &[f32], k: &[f32], v: &[f32], att: &[f32],
@@ -1407,6 +1451,10 @@ mod gpu {
             dq.copy_from_slice(&dq_out);
             dk.copy_from_slice(&dk_out);
             dv.copy_from_slice(&dv_out);
+            let qn = t * super::D;
+            let kvn = t * super::KV;
+            let an = super::N_HEAD * super::BLOCK * super::WINDOW;
+            record_kernel_io((2 * qn + 2 * kvn + an) * 4, (qn + 2 * kvn) * 4);
         }
         ok
     }
@@ -1757,8 +1805,8 @@ mod gpu {
         }
         probabilities[..pn].copy_from_slice(&g.out2[..pn]);
         result[..on].copy_from_slice(&g.out[..on]);
+        record_pipeline_io((qn + 2 * kn) * 4, (pn + on) * 4, started.elapsed());
         GEMM_COUNT.fetch_add(2, Ordering::Relaxed);
-        GEMM_NANOS.fetch_add(started.elapsed().as_nanos().min(u64::MAX as u128) as u64, Ordering::Relaxed);
         true
     }
 
@@ -1836,8 +1884,9 @@ mod gpu {
         dq[..hidden].copy_from_slice(&g.out[..hidden]);
         dv[..head].copy_from_slice(&g.out2[..head]);
         dk[..head].copy_from_slice(&g.out2[head..head * 2]);
+        record_pipeline_io((matrix + 2 * hidden + 2 * head) * 4,
+            (hidden + 2 * head) * 4, started.elapsed());
         GEMM_COUNT.fetch_add(3, Ordering::Relaxed);
-        GEMM_NANOS.fetch_add(started.elapsed().as_nanos().min(u64::MAX as u128) as u64, Ordering::Relaxed);
         true
     }
 
@@ -1928,8 +1977,8 @@ mod gpu {
             eprintln!("CUDA FFN pipeline: {}", e);
             return false;
         }
+        record_pipeline_io(n * 4, (3 * nf + 4 * n + rows) * 4, started.elapsed());
         GEMM_COUNT.fetch_add(2, Ordering::Relaxed);
-        GEMM_NANOS.fetch_add(started.elapsed().as_nanos().min(u64::MAX as u128) as u64, Ordering::Relaxed);
         true
     }
 
@@ -3419,6 +3468,8 @@ impl Model {
             let gemm_seconds_before = gpu::gemm_seconds();
             let gemm_count_before = gpu::gemm_count();
             let kernel_seconds_before = gpu::kernel_seconds();
+            let pipeline_seconds_before = gpu::pipeline_seconds();
+            let pipeline_count_before = gpu::pipeline_count();
             let h2d_before = gpu::transfer_h2d_bytes();
             let d2h_before = gpu::transfer_d2h_bytes();
             let sync_before = gpu::stream_sync_count();
@@ -3498,19 +3549,21 @@ impl Model {
             let gemm_seconds = (gpu::gemm_seconds() - gemm_seconds_before).max(0.0);
             let gemm_calls = gpu::gemm_count().saturating_sub(gemm_count_before);
             let kernel_seconds = (gpu::kernel_seconds() - kernel_seconds_before).max(0.0);
+            let pipeline_seconds = (gpu::pipeline_seconds() - pipeline_seconds_before).max(0.0);
+            let pipeline_calls = gpu::pipeline_count().saturating_sub(pipeline_count_before);
             let h2d_mib = gpu::transfer_h2d_bytes().saturating_sub(h2d_before) as f64 / (1024.0 * 1024.0);
             let d2h_mib = gpu::transfer_d2h_bytes().saturating_sub(d2h_before) as f64 / (1024.0 * 1024.0);
             let stream_syncs = gpu::stream_sync_count().saturating_sub(sync_before);
             let weight_uploads = gpu::weight_upload_count().saturating_sub(uploads_before);
             let linear_fallbacks = gpu::linear_cpu_fallback_count().saturating_sub(linear_fallback_before);
             let linear_backward_fallbacks = gpu::linear_backward_cpu_fallback_count().saturating_sub(linear_backward_fallback_before);
-            let backprop_cpu_estimate = (backprop_seconds - gemm_seconds - kernel_seconds).max(0.0);
+            let backprop_cpu_estimate = (backprop_seconds - gemm_seconds - kernel_seconds - pipeline_seconds).max(0.0);
             let stages = &workers[0].stage_timings;
-            eprintln!("step {}/{} (global {}) loss {:.4} grad_norm {:.3e}  {:.1} с/шаг  {:.0} токенов/с  backprop {:.2} с (forward {:.2}; attention fwd {:.2}; FFN {:.2}; backward {:.2}; attention bwd {:.2}; CE {:.2}; GEMM+sync {:.2}; CUDA kernels {:.2}; CPU/прочее ~{:.2}; {} GEMM)  Adam+decay(fused) {:.2} с [accum {:.2}; finite {:.2}] CPU threads={}",
+            eprintln!("step {}/{} (global {}) loss {:.4} grad_norm {:.3e}  {:.1} с/шаг  {:.0} токенов/с  backprop {:.2} с (forward {:.2}; attention fwd {:.2}; FFN {:.2}; backward {:.2}; attention bwd {:.2}; CE {:.2}; GEMM+sync {:.2}; CUDA kernels/transfer wrappers {:.2}; fused GPU pipelines {:.2}/{}; CPU/прочее ~{:.2}; {} GEMM)  Adam+decay(fused) {:.2} с [accum {:.2}; finite {:.2}] CPU threads={}",
                 step, steps, self.t, loss, grad_norm, step_seconds, tokens_per_second,
                 backprop_seconds, stages.forward, stages.attention_forward, stages.ffn_forward, stages.backward,
                 stages.attention_backward, stages.cross_entropy, gemm_seconds, kernel_seconds,
-                backprop_cpu_estimate, gemm_calls, optimizer_seconds, accumulation_seconds,
+                pipeline_seconds, pipeline_calls, backprop_cpu_estimate, gemm_calls, optimizer_seconds, accumulation_seconds,
                 finite_check_seconds, optimizer_threads(TOTAL));
             if step == 1 || step % diagnostic_interval == 0 || step == steps {
                 eprintln!("GPU_IO: H2D {:.1} MiB | D2H {:.1} MiB | stream_sync {} | weight_uploads {} | linear_CPU_fallbacks fwd={} bwd={}",
