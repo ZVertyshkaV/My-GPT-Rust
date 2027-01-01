@@ -4024,12 +4024,12 @@ fn load_data(rust_file: Option<&str>) -> Option<Data> {
     if let Ok(mem) = fs::read_to_string(MEMORY) {
         if !mem.trim().is_empty() {
             let memory_tokens: Vec<u16> = encode(&mem).iter().map(|&i| i as u16).collect();
-            if memory_tokens.len() >= BLOCK + 1 {
-                train.push(memory_tokens);
+            if !memory_tokens.is_empty() {
+                // Short memory files are repeated to one training window and still get
+                // only one sampler slot per cycle, never a corpus-sized weight.
+                train.push(repeat_to_window(memory_tokens));
                 train_domains.push("memory".to_string());
                 train_weights.push(1);
-            } else {
-                println!("memory.txt пока слишком короткий для отдельного окна обучения; он сохранён, но пока не используется");
             }
         }
     }
