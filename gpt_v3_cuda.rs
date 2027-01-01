@@ -1954,7 +1954,7 @@ mod gpu {
     pub fn record_linear_cpu_fallback() {
         LINEAR_CPU_FALLBACKS.fetch_add(1, Ordering::Relaxed);
         if gradient_accumulation_active() {
-            mark_cuda_failure("linear forward перешёл на CPU во время CUDA training step");
+            mark_accumulation_failure("linear forward перешёл на CPU во время CUDA training step; host weights могут быть устаревшими");
         }
     }
     pub fn linear_backward_cpu_fallback_count() -> u64 { LINEAR_BACKWARD_CPU_FALLBACKS.load(Ordering::Relaxed) }
@@ -4190,12 +4190,15 @@ impl Model {
             let linear_backward_fallbacks = gpu::linear_backward_cpu_fallback_count().saturating_sub(linear_backward_fallback_before);
             let backprop_cpu_estimate = (backprop_seconds - gemm_seconds - kernel_seconds - pipeline_seconds).max(0.0);
             let stages = &workers[0].stage_timings;
-            eprintln!("step {}/{} (global {}) loss {:.4} grad_norm {:.3e}  {:.1} с/шаг  {:.0} токенов/с  backprop {:.2} с (forward {:.2}; attention fwd {:.2}; FFN {:.2}; backward {:.2}; attention bwd {:.2}; CE {:.2}; GEMM+sync {:.2}; CUDA kernels/transfer wrappers {:.2}; fused GPU pipelines {:.2}/{}; CPU/прочее ~{:.2}; {} GEMM)  Adam+decay(fused) {:.2} с [accum {:.2}; finite {:.2}] CPU threads={}",
+            eprintln!("step {}/{} (global {}) loss {:.4} grad_norm {:.3e}  {:.1} с/шаг  {:.0} токенов/с  backprop {:.2} с (forward {:.2}; attention fwd {:.2}; FFN {:.2}; backward {:.2}; attention bwd {:.2}; CE {:.2}; GEMM+sync {:.2}; CUDA kernels/transfer wrappers {:.2}; fused GPU pipelines {:.2}/{}; CPU/прочее ~{:.2}; {} GEMM)  Adam+decay({}) {:.2} с [dW+embedding accumulation {}; host_grad sparse {}; accum {:.2}; finite {:.2}] CPU threads={}",
                 step, steps, self.t, loss, grad_norm, step_seconds, tokens_per_second,
                 backprop_seconds, stages.forward, stages.attention_forward, stages.ffn_forward, stages.backward,
                 stages.attention_backward, stages.cross_entropy, gemm_seconds, kernel_seconds,
-                pipeline_seconds, pipeline_calls, backprop_cpu_estimate, gemm_calls, optimizer_seconds, accumulation_seconds,
-                finite_check_seconds, optimizer_threads(TOTAL));
+                pipeline_seconds, pipeline_calls, backprop_cpu_estimate, gemm_calls,
+                if gpu_adam { "CUDA" } else { "CPU" }, optimizer_seconds,
+                if gpu_gradient_accumulation { "CUDA" } else { "CPU" },
+                if gpu_gradient_accumulation { "RMSNorm-only" } else { "dense CPU" },
+                accumulation_seconds, finite_check_seconds, optimizer_threads(TOTAL));
             if step == 1 || step % diagnostic_interval == 0 || step == steps {
                 eprintln!("GPU_IO: H2D {:.1} MiB | D2H {:.1} MiB | stream_sync {} | weight_uploads {} | linear_CPU_fallbacks fwd={} bwd={}",
                     h2d_mib, d2h_mib, stream_syncs, weight_uploads, linear_fallbacks, linear_backward_fallbacks);
