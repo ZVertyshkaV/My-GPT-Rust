@@ -5096,8 +5096,12 @@ fn t_model() -> bool {
     let m = Model::new();
     let mut w = Work::new(true);
     let ids = encode("fn main() { привет мир, что такое спасибо }");
-    w.idx = ids[..ids.len() - 1].to_vec();
-    w.tgt = ids[1..].to_vec();
+    // The test tokenizer fixture intentionally has only a minimal merge table.
+    // Keep the synthetic sequence inside the configured context window.
+    let len = ids.len().min(BLOCK);
+    if len < 2 { return false; }
+    w.idx = ids[..len - 1].to_vec();
+    w.tgt = ids[1..len].to_vec();
     backprop(&m.p, &mut w);
     let shape = w.logits[..w.idx.len() * VOCAB].iter().all(|x| x.is_finite());
     let grad = w.grad[MTP..TOTAL].iter().any(|&g| g != 0.0);
