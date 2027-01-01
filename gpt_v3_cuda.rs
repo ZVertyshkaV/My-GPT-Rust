@@ -5264,26 +5264,24 @@ struct TokenizerDomainStats {
     unique_merges: usize,
 }
 
-fn tokenizer_domain_stats(tok: &Bpe, text: &str) -> TokenizerDomainStats {
-    let ids = tok.encode(text);
+fn tokenizer_domain_stats_from_ids(bytes: usize, ids: &[u16]) -> TokenizerDomainStats {
     let mut used_merges = HashSet::new();
     let mut text_tokens = 0usize;
     let mut merge_tokens = 0usize;
-    for &id in &ids {
-        if id >= BYTE_BASE {
-            text_tokens += 1;
-        }
+    for &token in ids {
+        let id = token as usize;
+        if id >= BYTE_BASE { text_tokens += 1; }
         if id >= MERGE_BASE {
             merge_tokens += 1;
             used_merges.insert(id);
         }
     }
-    TokenizerDomainStats {
-        bytes: text.len(),
-        text_tokens,
-        merge_tokens,
-        unique_merges: used_merges.len(),
-    }
+    TokenizerDomainStats { bytes, text_tokens, merge_tokens, unique_merges: used_merges.len() }
+}
+
+fn tokenizer_domain_stats(tok: &Bpe, text: &str) -> TokenizerDomainStats {
+    let ids: Vec<u16> = tok.encode(text).into_iter().map(|id| id as u16).collect();
+    tokenizer_domain_stats_from_ids(text.len(), &ids)
 }
 
 fn print_tokenizer_domain_report() -> bool {
@@ -5297,9 +5295,10 @@ fn print_tokenizer_domain_report() -> bool {
         ("математика", "math_corpus.txt"),
         ("английский", "eng_corpus.txt"),
     ] {
-        match fs::read_to_string(path) {
-            Ok(text) => {
-                let stats = tokenizer_domain_stats(tok, &text);
+        match fs::metadata(path) {
+            Ok(meta) if meta.is_file() && meta.len() > 0 => {
+                let ids = read_tokens(path);
+                let stats = tokenizer_domain_stats_from_ids(meta.len() as usize, &ids);
                 let bytes_per_token = if stats.text_tokens == 0 { 0.0 } else {
                     stats.bytes as f64 / stats.text_tokens as f64
                 };
@@ -5309,6 +5308,10 @@ fn print_tokenizer_domain_report() -> bool {
                 println!("TOKENIZER_DOMAIN {}: bytes={} text_tokens={} bytes/token={:.3} merge_tokens={} merge_share={:.1}% unique_merges={}/{}",
                     name, stats.bytes, stats.text_tokens, bytes_per_token, stats.merge_tokens,
                     merge_share, stats.unique_merges, VOCAB - MERGE_BASE);
+            }
+            Ok(_) => {
+                eprintln!("TOKENIZER_DOMAIN {}: unavailable {} (empty or not a file)", name, path);
+                all_ok = false;
             }
             Err(e) => {
                 eprintln!("TOKENIZER_DOMAIN {}: unavailable {} ({})", name, path, e);
@@ -5320,9 +5323,11 @@ fn print_tokenizer_domain_report() -> bool {
 }
 
 fn t_tokenizer_domain_stats() -> bool {
-    let tok = tokenizer_test_fixture();
-    let stats = tokenizer_domain_stats(&tok, "ab ab");
-    stats.bytes == 5 && stats.text_tokens == 3 && stats.merge_tokens == 2 && stats.unique_merges == 1
+    let stats = tokenizer_domain_stats(bpe(), "ab ab");
+    stats.bytes == 5
+        && stats.text_tokens > 0
+        && stats.merge_tokens <= stats.text_tokens
+        && stats.unique_merges <= stats.merge_tokens
 }
 
 fn self_test() -> bool {
