@@ -117,7 +117,7 @@ CUDA/cuBLAS ускоряют крупные матричные операции 
 
 Основной ноутбук:
 
-[Открыть Vertyshka_AI_Colab.ipynb в Google Colab](https://colab.research.google.com/github/ZVertyshkaV/My-GPT-Rust/blob/main/Vertyshka_AI_Colab.ipynb)
+[Открыть Vertyshka_AI_Colab.ipynb в Google Colab](https://colab.research.google.com/github/ZVertyshkaV/My-GPT-Rust/blob/feature/morphbpe-v6-pretrain/Vertyshka_AI_Colab.ipynb)
 
 [Посмотреть ноутбук в основной ветке main на GitHub](https://github.com/ZVertyshkaV/My-GPT-Rust/blob/main/Vertyshka_AI_Colab.ipynb)
 
@@ -705,7 +705,7 @@ Manifest использует политику `deny_until_verified`: непод
 
 - [GitHub repository](https://github.com/ZVertyshkaV/My-GPT-Rust)
 - [Основная ветка main](https://github.com/ZVertyshkaV/My-GPT-Rust/tree/main)
-- [Colab notebook](https://colab.research.google.com/github/ZVertyshkaV/My-GPT-Rust/blob/main/Vertyshka_AI_Colab.ipynb)
+- [Colab notebook](https://colab.research.google.com/github/ZVertyshkaV/My-GPT-Rust/blob/feature/morphbpe-v6-pretrain/Vertyshka_AI_Colab.ipynb)
 - [Руководство по датасетам](TRAINING_DATASETS.md)
 - [Manifest источников данных](datasets/corpus_sources_manifest.ru.json)
 - [Руководство по Colab](COLAB_RUST_SETUP.md)
