@@ -564,14 +564,14 @@ impl Bpe {
             writeln!(tf)?;
         }
         tf.into_inner().map_err(|e| e.into_error())?.sync_all()?;
-        fs::rename(tmp_t, TOKENS_FILE)?;
+        atomic_replace_path(&tmp_t, TOKENS_FILE)?;
         let tmp_m = format!("{}.tmp", MERGES_FILE);
         let mut vf = BufWriter::new(File::create(&tmp_m)?);
         for (i, (a, b)) in self.merges.iter().enumerate() {
             writeln!(vf, "{} {} {}", a, b, MERGE_BASE + i)?;
         }
         vf.into_inner().map_err(|e| e.into_error())?.sync_all()?;
-        fs::rename(tmp_m, MERGES_FILE)
+        atomic_replace_path(&tmp_m, MERGES_FILE)
     }
 
     /// BPE внутри одного слова: каждый раз применяется самое раннее слияние
