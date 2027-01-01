@@ -1,2 +1,2 @@
-
 knowledge_corpus.txt -text
+weights/*.bin filter=lfs diff=lfs merge=lfs -text
