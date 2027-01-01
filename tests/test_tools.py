@@ -85,7 +85,7 @@ class CheckpointAndBenchmarkTests(unittest.TestCase):
             output = root / "averaged.bin"
 
             def write_checkpoint(path: Path, step: int, p, m, v, loss: float) -> None:
-                header = f"v7f100 2 {step} {loss} fingerprint-test\n"
+                header = f"v7f100 2 {step} {loss} fingerprint-test" + chr(10)
                 payload = b"".join(struct.pack("<f", value) for array in (p, m, v) for value in array)
                 path.write_bytes(header.encode("ascii") + payload)
 
@@ -116,7 +116,7 @@ class CheckpointAndBenchmarkTests(unittest.TestCase):
                 ("ancestor.bin", "left.bin", "right.bin", "output.bin"))
 
             def write_checkpoint(path: Path, step: int) -> None:
-                header = f"v7f100 1 {step} 1.0 fp\n"
+                header = f"v7f100 1 {step} 1.0 fp" + chr(10)
                 path.write_bytes(header.encode("ascii") + struct.pack("<3f", 0.5, 0.1, 0.01))
 
             write_checkpoint(ancestor, 0)
