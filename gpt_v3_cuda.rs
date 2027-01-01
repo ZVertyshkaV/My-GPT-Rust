@@ -355,9 +355,57 @@ fn merge_pair(seq: &[usize], a: usize, b: usize, new: usize) -> Vec<usize> {
     out
 }
 
-/// Deterministic, evenly distributed corpus sample. Windows begin/end on line
-/// boundaries where possible, avoiding vocabulary pollution from arbitrary mid-line
-/// fragments and UTF-8 sequences cut at sample edges.
+/// Move a sample window to a nearby line boundary. The scan is deliberately bounded:
+/// corpora may contain very long lines, and sampling must not allocate/scan an entire
+/// multi-megabyte line for every window. If no newline is nearby, fall back to a UTF-8
+/// character boundary at the original offset.
+fn align_sample_start(reader: &mut io::BufReader<&mut File>, start: u64) -> io::Result<()> {
+    if start == 0 {
+        return Ok(());
+    }
+    reader.seek(io::SeekFrom::Start(start - 1))?;
+    let mut previous = [0u8; 1];
+    reader.read_exact(&mut previous)?;
+    if previous[0] == b'\n' {
+        return Ok(());
+    }
+
+    const MAX_LINE_ALIGN_SCAN: u64 = 16 * 1024;
+    let mut skipped = 0u64;
+    while skipped < MAX_LINE_ALIGN_SCAN {
+        let (consume, found_newline) = {
+            let buffer = reader.fill_buf()?;
+            if buffer.is_empty() {
+                return Ok(());
+            }
+            let limit = buffer.len().min((MAX_LINE_ALIGN_SCAN - skipped) as usize);
+            match buffer[..limit].iter().position(|&byte| byte == b'\n') {
+                Some(position) => (position + 1, true),
+                None => (limit, false),
+            }
+        };
+        reader.consume(consume);
+        skipped += consume as u64;
+        if found_newline {
+            return Ok(());
+        }
+    }
+
+    reader.seek(io::SeekFrom::Start(start))?;
+    loop {
+        let mut byte = [0u8; 1];
+        if reader.read(&mut byte)? == 0 {
+            return Ok(());
+        }
+        if byte[0] & 0b1100_0000 != 0b1000_0000 {
+            reader.seek(io::SeekFrom::Current(-1))?;
+            return Ok(());
+        }
+    }
+}
+
+/// Deterministic, evenly distributed corpus sample. Each 128 KiB window is selected
+/// across the complete file, with bounded line alignment and UTF-8-safe edges.
 fn sample_file(path: &str) -> Option<Vec<u8>> {
     const PART: u64 = 128 * 1024;
     let mut f = File::open(path).ok()?;
@@ -372,15 +420,7 @@ fn sample_file(path: &str) -> Option<Vec<u8>> {
         let span = len.saturating_sub(PART);
         let start = if parts <= 1 { 0 } else { i * span / (parts - 1) };
         let mut reader = io::BufReader::new(&mut f);
-        reader.seek(io::SeekFrom::Start(start.saturating_sub(if start > 0 { 1 } else { 0 }))).ok()?;
-        if start > 0 {
-            let mut previous = [0u8; 1];
-            reader.read_exact(&mut previous).ok()?;
-            if previous[0] != b'\n' {
-                let mut discard = Vec::new();
-                reader.read_until(b'\n', &mut discard).ok()?;
-            }
-        }
+        align_sample_start(&mut reader, start).ok()?;
         let mut chunk = Vec::with_capacity(PART as usize);
         reader.take(PART).read_to_end(&mut chunk).ok()?;
         if let Some(line_end) = chunk.iter().rposition(|&b| b == b'\n') {
