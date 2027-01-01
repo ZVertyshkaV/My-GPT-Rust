@@ -47,7 +47,8 @@ const MTP_WEIGHT: f32 = 0.3;
 const ROPE_BASE: f32 = 10000.0;
 const BATCH: usize = 1; // один Work: не дублируем многогигабайтные активации
 const ACCUM_STEPS: usize = 4; // четыре окна на один optimizer step, Work переиспользуется
-const MEMORY_EVERY: usize = 64; // memory.txt получает лишь 1/64 окон, если файл достаточно длинный
+const MEMORY_EVERY: usize = 64; // legacy diagnostic constant; weighted sampler is authoritative
+const PRETRAIN_DOMAIN_WEIGHTS: [usize; 5] = [20, 20, 8, 8, 8];
 const EARLY_STOP_PATIENCE: usize = 20; // проверки раз в 200 шагов
 const EARLY_STOP_MIN_DELTA: f32 = 0.001;
 const CHECKPOINT_EVERY: usize = 25; // periodic checkpoint for long Colab sessions
@@ -3922,10 +3923,34 @@ fn repeat_to_window(mut v: Vec<u16>) -> Vec<u16> {
 struct Data {
     train: Vec<Vec<u16>>,
     train_masks: Vec<Option<Vec<u8>>>, // Some(mask): 1 только на target-токенах assistant
+    train_domains: Vec<String>,
+    train_weights: Vec<usize>,
     sft_positions: Vec<u32>,
     val: Vec<(String, Vec<u16>)>,
     val_masks: Vec<Option<Vec<u8>>>,
     sft: bool,
+}
+
+fn weighted_round_robin(weights: &[usize]) -> Vec<usize> {
+    if weights.is_empty() { return Vec::new(); }
+    let normalized: Vec<usize> = weights.iter().map(|&w| w.max(1)).collect();
+    let total: usize = normalized.iter().sum();
+    let mut current = vec![0isize; normalized.len()];
+    let mut schedule = Vec::with_capacity(total);
+    for _ in 0..total {
+        let mut selected = 0usize;
+        for i in 0..normalized.len() {
+            current[i] += normalized[i] as isize;
+            if current[i] > current[selected] { selected = i; }
+        }
+        current[selected] -= total as isize;
+        schedule.push(selected);
+    }
+    schedule
+}
+
+fn pretraining_weight(bytes: u64, normal_weight: usize) -> usize {
+    if bytes < MIN_CORPUS { 1 } else { normal_weight.max(1) }
 }
 
 fn load_data(rust_file: Option<&str>) -> Option<Data> {
@@ -3957,38 +3982,47 @@ fn load_data(rust_file: Option<&str>) -> Option<Data> {
         }
     }
     let mut train: Vec<Vec<u16>> = Vec::with_capacity(sources.len() + 1);
+    let mut train_domains = Vec::with_capacity(sources.len() + 1);
+    let mut train_weights = Vec::with_capacity(sources.len() + 1);
     let mut val: Vec<(String, Vec<u16>)> = Vec::new();
-    for (label, path) in sources {
+    for (source_index, (label, path)) in sources.iter().enumerate() {
+        let bytes = fs::metadata(path).map(|meta| meta.len()).unwrap_or(0);
         let mut tokens = read_tokens(path);
         if tokens.is_empty() {
             println!("корпус {} не дал токенов: {}", label, path);
             return None;
         }
         let count = tokens.len();
-        let cut = count / 50;
-        if cut > BLOCK * 4 {
+        // Keep one full validation window when a corpus can still retain
+        // one full training window. Do not reserve a useless 2% fragment.
+        let cut = (count / 50).max(BLOCK + 1);
+        if cut > BLOCK && count.saturating_sub(cut) > BLOCK {
             let held_out = tokens.split_off(count - cut);
-            val.push((label.to_string(), held_out));
+            val.push(((*label).to_string(), held_out));
+            println!("Validation {}: {} токенов; train после split: {}", label, cut, count - cut);
         } else {
-            println!("validation для {} отключена: корпус пока слишком мал для независимого окна", label);
+            println!("validation для {} отключена: {} токенов недостаточно для двух независимых окон по {}; требуется больше {}",
+                label, count, BLOCK + 1, (BLOCK + 1) * 2);
         }
         println!("Корпус {}: {} train-токенов", label, tokens.len());
         train.push(repeat_to_window(tokens));
+        train_domains.push((*label).to_string());
+        train_weights.push(pretraining_weight(bytes, PRETRAIN_DOMAIN_WEIGHTS[source_index]));
     }
     if let Ok(mem) = fs::read_to_string(MEMORY) {
         if !mem.trim().is_empty() {
             let memory_tokens: Vec<u16> = encode(&mem).iter().map(|&i| i as u16).collect();
-            if memory_tokens.len() >= BLOCK + 1 {
-                train.push(memory_tokens);
-            } else {
-                println!("memory.txt пока слишком короткий для отдельного окна обучения; он сохранён, но пока не используется");
+            if !memory_tokens.is_empty() {
+                train.push(repeat_to_window(memory_tokens));
+                train_domains.push("memory".to_string());
+                train_weights.push(1);
             }
         }
     }
     let train_masks = vec![None; train.len()];
     let val_masks = vec![None; val.len()];
-    println!("Активны 5 доменов: Rust, русский, агент, математика, английский.");
-    Some(Data { train, train_masks, sft_positions: Vec::new(), val, val_masks, sft: false })
+    println!("Sampler domains/weights: {:?}", train_domains.iter().zip(&train_weights).collect::<Vec<_>>());
+    Some(Data { train, train_masks, train_domains, train_weights, sft_positions: Vec::new(), val, val_masks, sft: false })
 }
 
 /// Окно: вход d[start..start+BLOCK], цель сдвинута на 1
@@ -4294,6 +4328,8 @@ fn load_sft_data(path: &str) -> Option<Data> {
     Some(Data {
         train: vec![train_tokens],
         train_masks: vec![Some(train_mask)],
+        train_domains: vec!["SFT".to_string()],
+        train_weights: vec![1],
         sft_positions,
         val,
         val_masks,
