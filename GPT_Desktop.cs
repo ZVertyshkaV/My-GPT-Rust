@@ -1245,10 +1245,11 @@ namespace GPTDesktop
             candidates.AddRange(Directory.GetFiles(baseDir, CheckpointName + ".restore_backup_*"));
 
             int archivedCount = 0;
-            foreach (string candidate in candidates.Distinct(StringComparer.OrdinalIgnoreCase))
+            var seenPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (string candidate in candidates)
             {
                 string source = Path.IsPathRooted(candidate) ? candidate : Path.Combine(baseDir, candidate);
-                if (!File.Exists(source)) continue;
+                if (!seenPaths.Add(source) || !File.Exists(source)) continue;
                 string destination = source + ".legacy_no_morphbpe6_" + stamp;
                 int suffix = 1;
                 while (File.Exists(destination))
