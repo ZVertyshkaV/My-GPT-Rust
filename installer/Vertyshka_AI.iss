@@ -1,4 +1,4 @@
-#define AppVersion "1.0.2"
+#define AppVersion "1.0.3"
 #ifndef BuildNumber
   #define BuildNumber "0"
 #endif
@@ -49,8 +49,11 @@ Source: "..\dist\Vertyshka_AI-Windows-x64-100M\Start_Vertyshka_AI.ps1"; DestDir:
 Source: "..\dist\Vertyshka_AI-Windows-x64-100M\Import_Vertyshka_Weights.ps1"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\dist\Vertyshka_AI-Windows-x64-100M\README_DESKTOP_RU.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\dist\Vertyshka_AI-Windows-x64-100M\vertyshka-build-mode.txt"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\dist\Vertyshka_AI-Windows-x64-100M\rus_corpus.txt"; DestDir: "{app}"; Flags: onlyifdoesntexist
-Source: "..\dist\Vertyshka_AI-Windows-x64-100M\rust_corpus.txt"; DestDir: "{app}"; Flags: onlyifdoesntexist
+Source: "..\dist\Vertyshka_AI-Windows-x64-100M\rus_corpus.txt"; DestDir: "{app}"; Flags: onlyifdoesntexist uninsneveruninstall
+Source: "..\dist\Vertyshka_AI-Windows-x64-100M\rust_corpus.txt"; DestDir: "{app}"; Flags: onlyifdoesntexist uninsneveruninstall
+Source: "..\dist\Vertyshka_AI-Windows-x64-100M\agent_corpus.txt"; DestDir: "{app}"; Flags: onlyifdoesntexist uninsneveruninstall
+Source: "..\dist\Vertyshka_AI-Windows-x64-100M\math_corpus.txt"; DestDir: "{app}"; Flags: onlyifdoesntexist uninsneveruninstall
+Source: "..\dist\Vertyshka_AI-Windows-x64-100M\eng_corpus.txt"; DestDir: "{app}"; Flags: onlyifdoesntexist uninsneveruninstall
 Source: "..\dist\Vertyshka_AI-Windows-x64-100M\source-licenses\*"; DestDir: "{app}\source-licenses"; Flags: recursesubdirs createallsubdirs onlyifdoesntexist
 
 [Icons]

@@ -187,6 +187,15 @@ __global__ void cross_entropy_kernel(const float* logits, const int* targets,
     if (tid == 0) row_loss[row] = m * (mx + logf(sum) - src[target]);
 }
 
+
+__global__ void cross_entropy_reduce_loss_kernel(const float* row_loss,
+    double* total_loss, int rows, float active) {
+    if (blockIdx.x != 0 || threadIdx.x != 0) return;
+    double sum = 0.0;
+    for (int row = 0; row < rows; ++row) sum += (double)row_loss[row];
+    *total_loss = active > 0.0f ? sum / (double)active : 0.0;
+}
+
 __global__ void causal_softmax_kernel(float* scores, int rows, int seq, float scale) {
     int row = blockIdx.x;
     int tid = threadIdx.x;
@@ -419,7 +428,193 @@ __global__ void local_attention_dkv_kernel(const float* q, const float* dout,
     dk[idx]=sumk;
     dv[idx]=sumv;
 }
+
+
+
+__global__ void embedding_backward_kernel(const int32_t* token_ids,
+    const float* d_embedding, float* embedding_grad,
+    int tokens, int vocab, int dim, float scale) {
+    size_t index = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    size_t total = (size_t)tokens * dim;
+    if (index >= total) return;
+    int row = (int)(index / dim);
+    int column = (int)(index % dim);
+    int token = token_ids[row];
+    if (token >= 0 && token < vocab) {
+        atomicAdd(&embedding_grad[(size_t)token * dim + column],
+            d_embedding[index] * scale);
+    }
+}
+
+__global__ void embedding_lookup_kernel(const float* embeddings,
+    const int32_t* token_ids, float* output, int tokens, int vocab, int dim) {
+    size_t index = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    size_t total = (size_t)tokens * dim;
+    if (index >= total) return;
+    int row = (int)(index / dim);
+    int column = (int)(index % dim);
+    int token = token_ids[row];
+    output[index] = (token >= 0 && token < vocab)
+        ? embeddings[(size_t)token * dim + column]
+        : 0.0f;
+}
+
+
+__global__ void add_scaled_kernel(float* destination, const float* source,
+    size_t n, float scale) {
+    size_t index = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (index < n) destination[index] += source[index] * scale;
+}
+
+__global__ void adam_norm_partial_kernel(const float* grad, double* partials,
+    size_t n, int* finite_flag) {
+    int tid = threadIdx.x;
+    __shared__ double sums[THREADS];
+    double sum = 0.0;
+    size_t idx = (size_t)blockIdx.x * blockDim.x + tid;
+    size_t stride = (size_t)gridDim.x * blockDim.x;
+    for (; idx < n; idx += stride) {
+        float value = grad[idx];
+        if (!isfinite(value)) {
+            atomicExch(finite_flag, 1);
+            continue;
+        }
+        double x = (double)value;
+        sum += x * x;
+    }
+    sums[tid] = sum;
+    __syncthreads();
+    for (int step = blockDim.x / 2; step > 0; step >>= 1) {
+        if (tid < step) sums[tid] += sums[tid + step];
+        __syncthreads();
+    }
+    if (tid == 0) partials[blockIdx.x] = sums[0];
+}
+
+__global__ void adam_norm_finalize_kernel(const double* partials, size_t count,
+    double* stats, int* finite_flag) {
+    int tid = threadIdx.x;
+    __shared__ double sums[THREADS];
+    double sum = 0.0;
+    for (size_t i = tid; i < count; i += blockDim.x) sum += partials[i];
+    sums[tid] = sum;
+    __syncthreads();
+    for (int step = blockDim.x / 2; step > 0; step >>= 1) {
+        if (tid < step) sums[tid] += sums[tid + step];
+        __syncthreads();
+    }
+    if (tid == 0) {
+        double norm = sqrt(sums[0]);
+        if (!isfinite(norm)) {
+            atomicExch(finite_flag, 1);
+            stats[0] = 0.0;
+            stats[1] = 1.0;
+        } else {
+            stats[0] = norm;
+            stats[1] = norm > 1.0 ? 1.0 / norm : 1.0;
+        }
+    }
+}
+
+__device__ __forceinline__ bool adam_decay_contains(size_t index,
+    const uint64_t* ranges, int range_count) {
+    int lo = 0, hi = range_count;
+    while (lo < hi) {
+        int mid = lo + ((hi - lo) >> 1);
+        size_t begin = (size_t)ranges[(size_t)mid * 2];
+        size_t end = (size_t)ranges[(size_t)mid * 2 + 1];
+        if (index < begin) hi = mid;
+        else if (index >= end) lo = mid + 1;
+        else return true;
+    }
+    return false;
+}
+
+__global__ void adam_update_kernel(float* params, const float* grad,
+    float* moment1, float* moment2, const double* stats, const int* finite_flag,
+    const uint64_t* decay_ranges, size_t n, int range_count,
+    float lr, float beta1, float beta2, float bc1, float bc2,
+    float eps, float decay_factor) {
+    size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= n || *finite_flag != 0) return;
+    float g = (float)((double)grad[idx] * stats[1]);
+    float m = beta1 * moment1[idx] + (1.0f - beta1) * g;
+    float v = beta2 * moment2[idx] + (1.0f - beta2) * g * g;
+    moment1[idx] = m;
+    moment2[idx] = v;
+    params[idx] -= lr * (m / bc1) / (sqrtf(v / bc2) + eps);
+    if (decay_factor != 1.0f && adam_decay_contains(idx, decay_ranges, range_count))
+        params[idx] *= decay_factor;
+}
+
+
+
 } // namespace
+
+extern "C" VERTYSHKA_EXPORT int vk_adam_update_device(
+    float* device_params, const float* device_grad,
+    float* device_m, float* device_v, double* norm_partials,
+    double* norm_stats, int* finite_flag, const uint64_t* device_decay_ranges,
+    size_t n, size_t partial_count, int range_count,
+    float lr, float beta1, float beta2, float bc1, float bc2,
+    float eps, float decay_factor, void* stream_ptr) {
+    if (!device_params || !device_grad || !device_m || !device_v ||
+        !norm_partials || !norm_stats || !finite_flag || !device_decay_ranges ||
+        n == 0 || partial_count == 0 || range_count < 0 || !stream_ptr)
+        return (int)cudaErrorInvalidValue;
+    cudaStream_t caller_stream = reinterpret_cast<cudaStream_t>(stream_ptr);
+    adam_norm_partial_kernel<<<(unsigned)partial_count, THREADS, 0, caller_stream>>>(
+        device_grad, norm_partials, n, finite_flag);
+    cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) return (int)e;
+    adam_norm_finalize_kernel<<<1, THREADS, 0, caller_stream>>>(
+        norm_partials, partial_count, norm_stats, finite_flag);
+    e = cudaGetLastError();
+    if (e != cudaSuccess) return (int)e;
+    adam_update_kernel<<<(unsigned)((n + 255) / 256), 256, 0, caller_stream>>>(
+        device_params, device_grad, device_m, device_v, norm_stats, finite_flag,
+        device_decay_ranges, n, range_count, lr, beta1, beta2, bc1, bc2, eps, decay_factor);
+    return (int)cudaGetLastError();
+}
+
+
+extern "C" VERTYSHKA_EXPORT int vk_embedding_backward_device(
+    const int32_t* device_token_ids, const float* device_d_embedding,
+    float* device_embedding_grad, int tokens, int vocab, int dim,
+    float scale, void* stream_ptr) {
+    if (!device_token_ids || !device_d_embedding || !device_embedding_grad ||
+        tokens <= 0 || vocab <= 0 || dim <= 0 || !stream_ptr)
+        return (int)cudaErrorInvalidValue;
+    cudaStream_t caller_stream = reinterpret_cast<cudaStream_t>(stream_ptr);
+    size_t total = (size_t)tokens * dim;
+    embedding_backward_kernel<<<(unsigned)((total + 255) / 256), 256, 0, caller_stream>>>(
+        device_token_ids, device_d_embedding, device_embedding_grad,
+        tokens, vocab, dim, scale);
+    return (int)cudaGetLastError();
+}
+
+extern "C" VERTYSHKA_EXPORT int vk_add_scaled_device(
+    float* destination, const float* source, size_t n, float scale, void* stream_ptr) {
+    if (!destination || !source || n == 0 || !stream_ptr)
+        return (int)cudaErrorInvalidValue;
+    cudaStream_t caller_stream = reinterpret_cast<cudaStream_t>(stream_ptr);
+    add_scaled_kernel<<<(unsigned)((n + 255) / 256), 256, 0, caller_stream>>>(
+        destination, source, n, scale);
+    return (int)cudaGetLastError();
+}
+
+extern "C" VERTYSHKA_EXPORT int vk_embedding_lookup_device(
+    const float* device_embeddings, const int32_t* device_token_ids,
+    float* device_output, int tokens, int vocab, int dim, void* stream_ptr) {
+    if (!device_embeddings || !device_token_ids || !device_output ||
+        tokens <= 0 || vocab <= 0 || dim <= 0 || !stream_ptr)
+        return (int)cudaErrorInvalidValue;
+    cudaStream_t caller_stream = reinterpret_cast<cudaStream_t>(stream_ptr);
+    size_t total = (size_t)tokens * dim;
+    embedding_lookup_kernel<<<(unsigned)((total + 255) / 256), 256, 0, caller_stream>>>(
+        device_embeddings, device_token_ids, device_output, tokens, vocab, dim);
+    return (int)cudaGetLastError();
+}
 
 extern "C" VERTYSHKA_EXPORT int vk_rmsnorm(const float* x,const float* gamma,float* hat,
     float* rstd,float* y,int rows,int dim,float eps) {
@@ -617,3 +812,188 @@ extern "C" VERTYSHKA_EXPORT int vk_swiglu_forward_device(
 }
 
 extern "C" VERTYSHKA_EXPORT int vk_cuda_kernels_version() { return 1; }
+
+
+
+extern "C" VERTYSHKA_EXPORT int vk_cross_entropy_device(
+    const float* device_logits, const int32_t* device_targets,
+    const float* device_mask, float* device_dlogits, float* device_row_loss,
+    double* device_total_loss, int rows, int vocab, float active, float weight,
+    void* stream_ptr) {
+    if (!device_logits || !device_targets || !device_mask || !device_dlogits ||
+        !device_row_loss || !device_total_loss || rows <= 0 || vocab <= 0 ||
+        active < 0.0f || !stream_ptr)
+        return (int)cudaErrorInvalidValue;
+    cudaStream_t caller_stream = reinterpret_cast<cudaStream_t>(stream_ptr);
+    cross_entropy_kernel<<<rows,THREADS,0,caller_stream>>>(
+        device_logits, device_targets, device_mask, device_dlogits,
+        device_row_loss, rows, vocab, active, weight);
+    cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) return (int)e;
+    cross_entropy_reduce_loss_kernel<<<1,1,0,caller_stream>>>(
+        device_row_loss, device_total_loss, rows, active);
+    return (int)cudaGetLastError();
+}
+
+extern "C" VERTYSHKA_EXPORT int vk_optimizer_ops_self_test() {
+    cudaStream_t test_stream = nullptr;
+    int result = (int)cudaStreamCreateWithFlags(&test_stream, cudaStreamNonBlocking);
+    if (result != (int)cudaSuccess) return result;
+
+    float *d_params = nullptr, *d_grad = nullptr, *d_m = nullptr, *d_v = nullptr;
+    double *d_partials = nullptr, *d_stats = nullptr;
+    int *d_finite = nullptr;
+    uint64_t *d_ranges = nullptr;
+    int32_t *d_ids = nullptr;
+    float *d_dx = nullptr, *d_embedding_grad = nullptr, *d_ce_logits = nullptr, *d_ce_mask = nullptr;
+    auto cleanup = [&]() {
+        if (d_params) cudaFree(d_params);
+        if (d_grad) cudaFree(d_grad);
+        if (d_m) cudaFree(d_m);
+        if (d_v) cudaFree(d_v);
+        if (d_partials) cudaFree(d_partials);
+        if (d_stats) cudaFree(d_stats);
+        if (d_finite) cudaFree(d_finite);
+        if (d_ranges) cudaFree(d_ranges);
+        if (d_ids) cudaFree(d_ids);
+        if (d_dx) cudaFree(d_dx);
+        if (d_embedding_grad) cudaFree(d_embedding_grad);
+        if (d_ce_logits) cudaFree(d_ce_logits);
+        if (d_ce_mask) cudaFree(d_ce_mask);
+        cudaStreamDestroy(test_stream);
+    };
+    auto alloc = [&](void** ptr, size_t bytes) -> int {
+        return (int)cudaMalloc(ptr, bytes);
+    };
+    auto fail = [&](int code) {
+        cleanup();
+        return code == 0 ? (int)cudaErrorUnknown : code;
+    };
+
+    const float h_params[4] = {1.0f, -0.5f, 0.25f, 2.0f};
+    const float h_grad[4] = {0.1f, -0.2f, 0.3f, -0.4f};
+    const float h_zero[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    const uint64_t h_ranges[2] = {1, 3};
+    float out_params[4] = {}, out_m[4] = {}, out_v[4] = {};
+    double out_stats[2] = {};
+    int out_finite = -1;
+
+    if ((result=alloc((void**)&d_params,sizeof(h_params))) ||
+        (result=alloc((void**)&d_grad,sizeof(h_grad))) ||
+        (result=alloc((void**)&d_m,sizeof(h_zero))) ||
+        (result=alloc((void**)&d_v,sizeof(h_zero))) ||
+        (result=alloc((void**)&d_partials,sizeof(double))) ||
+        (result=alloc((void**)&d_stats,2*sizeof(double))) ||
+        (result=alloc((void**)&d_finite,sizeof(int))) ||
+        (result=alloc((void**)&d_ranges,sizeof(h_ranges)))) return fail(result);
+
+    if ((result=(int)cudaMemcpyAsync(d_params,h_params,sizeof(h_params),cudaMemcpyHostToDevice,test_stream)) ||
+        (result=(int)cudaMemcpyAsync(d_grad,h_grad,sizeof(h_grad),cudaMemcpyHostToDevice,test_stream)) ||
+        (result=(int)cudaMemcpyAsync(d_m,h_zero,sizeof(h_zero),cudaMemcpyHostToDevice,test_stream)) ||
+        (result=(int)cudaMemcpyAsync(d_v,h_zero,sizeof(h_zero),cudaMemcpyHostToDevice,test_stream)) ||
+        (result=(int)cudaMemcpyAsync(d_ranges,h_ranges,sizeof(h_ranges),cudaMemcpyHostToDevice,test_stream)) ||
+        (result=(int)cudaMemsetAsync(d_finite,0,sizeof(int),test_stream))) return fail(result);
+
+    result = vk_adam_update_device(d_params,d_grad,d_m,d_v,d_partials,d_stats,d_finite,
+        d_ranges,4,1,1,0.001f,0.9f,0.999f,0.1f,0.001f,1e-8f,0.999f,test_stream);
+    if (result != 0) return fail(result);
+    if ((result=(int)cudaMemcpyAsync(out_params,d_params,sizeof(out_params),cudaMemcpyDeviceToHost,test_stream)) ||
+        (result=(int)cudaMemcpyAsync(out_m,d_m,sizeof(out_m),cudaMemcpyDeviceToHost,test_stream)) ||
+        (result=(int)cudaMemcpyAsync(out_v,d_v,sizeof(out_v),cudaMemcpyDeviceToHost,test_stream)) ||
+        (result=(int)cudaMemcpyAsync(out_stats,d_stats,sizeof(out_stats),cudaMemcpyDeviceToHost,test_stream)) ||
+        (result=(int)cudaMemcpyAsync(&out_finite,d_finite,sizeof(int),cudaMemcpyDeviceToHost,test_stream)) ||
+        (result=(int)cudaStreamSynchronize(test_stream))) return fail(result);
+
+    double norm_sq=0.0;
+    for (int i=0;i<4;++i) norm_sq+=(double)h_grad[i]*(double)h_grad[i];
+    double expected_norm=sqrt(norm_sq);
+    if (out_finite != 0 || fabs(out_stats[0]-expected_norm)>1e-12 || fabs(out_stats[1]-1.0)>1e-12)
+        return fail((int)cudaErrorUnknown);
+    for (int i=0;i<4;++i) {
+        float g=h_grad[i];
+        float expected_m=0.9f*0.0f+0.1f*g;
+        float expected_v=0.999f*0.0f+0.001f*g*g;
+        float expected_p=h_params[i]-0.001f*(expected_m/0.1f)/(sqrtf(expected_v/0.001f)+1e-8f);
+        if (i>=1 && i<3) expected_p*=0.999f;
+        if (fabsf(out_m[i]-expected_m)>1e-7f ||
+            fabsf(out_v[i]-expected_v)>1e-7f ||
+            fabsf(out_params[i]-expected_p)>2e-6f)
+            return fail((int)cudaErrorUnknown);
+    }
+
+    const int32_t h_ids[3] = {1,1,2};
+    const float h_dx[6] = {0.1f,0.2f,0.3f,0.4f,0.5f,0.6f};
+    float out_embedding[8] = {};
+    if ((result=alloc((void**)&d_ids,sizeof(h_ids))) ||
+        (result=alloc((void**)&d_dx,sizeof(h_dx))) ||
+        (result=alloc((void**)&d_embedding_grad,sizeof(out_embedding)))) return fail(result);
+    if ((result=(int)cudaMemsetAsync(d_embedding_grad,0,sizeof(out_embedding),test_stream)) ||
+        (result=(int)cudaMemcpyAsync(d_ids,h_ids,sizeof(h_ids),cudaMemcpyHostToDevice,test_stream)) ||
+        (result=(int)cudaMemcpyAsync(d_dx,h_dx,sizeof(h_dx),cudaMemcpyHostToDevice,test_stream))) return fail(result);
+    result = vk_embedding_backward_device(d_ids,d_dx,d_embedding_grad,3,4,2,0.25f,test_stream);
+    if (result != 0) return fail(result);
+    if ((result=(int)cudaMemcpyAsync(out_embedding,d_embedding_grad,sizeof(out_embedding),cudaMemcpyDeviceToHost,test_stream)) ||
+        (result=(int)cudaStreamSynchronize(test_stream))) return fail(result);
+    const float expected_embedding[8] = {0.0f,0.0f,0.1f,0.15f,0.125f,0.15f,0.0f,0.0f};
+    for (int i=0;i<8;++i) {
+        if (fabsf(out_embedding[i]-expected_embedding[i])>2e-6f)
+            return fail((int)cudaErrorUnknown);
+    }
+
+
+    // Verify device-side masked cross entropy, weighted gradient and scalar loss.
+    const float h_ce_logits[8] = {0.2f,0.4f,-0.1f,0.3f, 0.1f,0.5f,-0.2f,0.8f};
+    const int32_t h_ce_targets[2] = {1,3};
+    const float h_ce_mask[2] = {0.5f,1.0f};
+    float out_ce_grad[8] = {};
+    double out_ce_loss = 0.0;
+    if ((result=alloc((void**)&d_ce_logits,sizeof(h_ce_logits))) ||
+        (result=alloc((void**)&d_ce_mask,sizeof(h_ce_mask)))) return fail(result);
+    if ((result=(int)cudaMemcpyAsync(d_ce_logits,h_ce_logits,sizeof(h_ce_logits),cudaMemcpyHostToDevice,test_stream)) ||
+        (result=(int)cudaMemcpyAsync(d_ids,h_ce_targets,sizeof(h_ce_targets),cudaMemcpyHostToDevice,test_stream)) ||
+        (result=(int)cudaMemcpyAsync(d_ce_mask,h_ce_mask,sizeof(h_ce_mask),cudaMemcpyHostToDevice,test_stream)) ||
+        (result=(int)cudaMemsetAsync(d_embedding_grad,0,sizeof(out_ce_grad),test_stream)) ||
+        (result=(int)cudaMemsetAsync(d_dx,0,2*sizeof(float),test_stream))) return fail(result);
+    result = vk_cross_entropy_device(d_ce_logits,d_ids,d_ce_mask,d_embedding_grad,d_dx,
+        d_stats,2,4,1.5f,0.7f,test_stream);
+    if (result != 0) return fail(result);
+    if ((result=(int)cudaMemcpyAsync(out_ce_grad,d_embedding_grad,sizeof(out_ce_grad),cudaMemcpyDeviceToHost,test_stream)) ||
+        (result=(int)cudaMemcpyAsync(&out_ce_loss,d_stats,sizeof(double),cudaMemcpyDeviceToHost,test_stream)) ||
+        (result=(int)cudaStreamSynchronize(test_stream))) return fail(result);
+
+    const float ce_weight = 0.7f;
+    const float active = 1.5f;
+    const int ce_targets[2] = {1,3};
+    const float ce_masks[2] = {0.5f,1.0f};
+    double expected_ce_loss = 0.0;
+    float expected_ce_grad[8] = {};
+    for (int row=0; row<2; ++row) {
+        const float* logits = h_ce_logits + row*4;
+        float maximum = logits[0];
+        for (int j=1;j<4;++j) maximum = fmaxf(maximum,logits[j]);
+        float sum = 0.0f;
+        for (int j=0;j<4;++j) sum += expf(logits[j]-maximum);
+        float row_loss = maximum + logf(sum) - logits[ce_targets[row]];
+        expected_ce_loss += (double)ce_masks[row] * row_loss;
+        for (int j=0;j<4;++j) {
+            float probability = expf(logits[j]-maximum)/sum;
+            expected_ce_grad[row*4+j] = ce_weight*ce_masks[row]/active *
+                (probability - (j==ce_targets[row] ? 1.0f : 0.0f));
+        }
+    }
+    expected_ce_loss /= active;
+    if (fabs(out_ce_loss-expected_ce_loss)>2e-6) return fail((int)cudaErrorUnknown);
+    for (int i=0;i<8;++i) {
+        if (fabsf(out_ce_grad[i]-expected_ce_grad[i])>2e-6f)
+            return fail((int)cudaErrorUnknown);
+    }
+
+    cleanup();
+    return 0;
+}
+
+
+
+
+
+

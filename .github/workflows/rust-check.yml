@@ -37,13 +37,15 @@ jobs:
               compile(path.read_text(encoding="utf-8"), str(path), "exec")
           for path in sorted(Path("tests").glob("*.py")):
               compile(path.read_text(encoding="utf-8"), str(path), "exec")
-          print(f"Validated {len(cells)} notebook Python code cell(s) and prepare_data.py")
+          for path in sorted(Path("tools").glob("*.py")):
+              compile(path.read_text(encoding="utf-8"), str(path), "exec")
+          print(f"Validated {len(cells)} notebook code cell(s), root Python scripts, tests and tools")
           PY
           python prepare_data.py --help >/dev/null
       - name: Compile native CUDA kernels (no GPU required)
         run: |
           docker run --rm -v "$PWD:/src" -w /src nvidia/cuda:12.4.1-devel-ubuntu22.04 \
-            bash -lc 'nvcc -O3 -std=c++14 -Xcompiler -fPIC -shared cuda_kernels.cu -o /tmp/libvert_cuda_kernels.so && nm -D --defined-only /tmp/libvert_cuda_kernels.so | grep -E "vk_(causal_softmax|attention_softmax_backward|rmsnorm|rmsnorm_back|rope|cross_entropy|swiglu_forward|swiglu_backward|local_attention_forward|local_attention_backward)$"'
+            bash -lc 'nvcc -O3 -std=c++14 -Xcompiler -fPIC -shared cuda_kernels.cu -o /tmp/libvert_cuda_kernels.so && nm -D --defined-only /tmp/libvert_cuda_kernels.so | grep -E "vk_(causal_softmax|attention_softmax_backward|rmsnorm|rmsnorm_back|rope|cross_entropy|swiglu_forward|swiglu_backward|local_attention_forward|local_attention_backward|adam_update_device|embedding_lookup_device|add_scaled_device|embedding_backward_device|optimizer_ops_self_test|cross_entropy_device)$"'
       - name: Run unit tests for POCKET, FULL 50M and FULL 100M
         run: |
           rustc -O --edition 2021 --test gpt_v3_cuda.rs -o gpt_tests_pocket
@@ -66,7 +68,9 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install numpy
           python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
-      - name: Compile all Python scripts
-        run: python -m py_compile auto.py gemini_data.py learn_links.py prepare_data.py train.py tests/test_train_resume.py tests/test_prepare_data_safety.py tests/test_learn_links_safety.py
+      - name: Compile all Python scripts and repository tools
+        run: python -m py_compile auto.py gemini_data.py learn_links.py prepare_data.py train.py tests/test_train_resume.py tests/test_prepare_data_safety.py tests/test_learn_links_safety.py tests/test_tools.py tools/benchmark_cuda.py tools/audit_corpora.py tools/average_checkpoints.py
+      - name: Test repository tools
+        run: python -m unittest -v tests.test_tools
       - name: Test PyTorch checkpoint resume and early-stop restore
         run: python -m unittest -v tests.test_train_resume tests.test_prepare_data_safety tests.test_learn_links_safety

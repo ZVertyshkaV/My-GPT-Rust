@@ -47,7 +47,7 @@ const MTP_WEIGHT: f32 = 0.3;
 const ROPE_BASE: f32 = 10000.0;
 const BATCH: usize = 1; // один Work: не дублируем многогигабайтные активации
 const ACCUM_STEPS: usize = 4; // четыре окна на один optimizer step, Work переиспользуется
-const MEMORY_EVERY: usize = 64; // memory.txt получает лишь 1/64 окон, если файл достаточно длинный
+const PRETRAIN_DOMAIN_WEIGHTS: [usize; 5] = [20, 20, 8, 8, 8];
 const EARLY_STOP_PATIENCE: usize = 20; // проверки раз в 200 шагов
 const EARLY_STOP_MIN_DELTA: f32 = 0.001;
 const CHECKPOINT_EVERY: usize = 25; // periodic checkpoint for long Colab sessions
@@ -760,15 +760,39 @@ mod gpu {
     pub fn set_worker(_: usize) {}
     pub fn sync_weights(_: &[f32]) -> bool { false }
     pub fn invalidate_weights() {}
+    pub fn invalidate_optimizer_state() {}
+    pub fn optimizer_ops_self_test() -> Result<(), String> { Ok(()) }
+    pub fn clear_host_grad(grad: &mut [f32]) { grad.fill(0.0); }
+    pub fn accumulate_host_grad(scale: f32, grad: &[f32], total: &mut [f32]) {
+        super::optimizer_axpy(scale, grad, total);
+    }
+    pub fn begin_gradient_accumulation() -> Result<bool, String> { Ok(false) }
+    pub fn embedding_accumulation_active() -> bool { false }
+    pub fn accumulate_embedding_gradient(_: &[usize], _: &[f32], _: f32) -> bool { false }
+    pub fn set_gradient_accumulation_source(_: *const f32) {}
+    pub fn cancel_gradient_accumulation() {}
+    pub fn embedding_lookup(_: &[f32], _: &[usize], _: &mut [f32]) -> bool { false }
+    pub fn sync_model_weights(_: &mut [f32]) -> Result<(), String> { Ok(()) }
+    pub fn sync_optimizer_state(_: &mut [f32], _: &mut [f32]) -> Result<(), String> { Ok(()) }
+    pub fn adam_with_decay(_: &mut [f32], _: &[f32], _: &mut [f32], _: &mut [f32],
+        _: u64, _: f32, _: f32) -> Result<Option<f64>, String> { Ok(None) }
+    pub fn optimizer_available() -> bool { false }
     pub fn gemm_count() -> u64 { 0 }
     pub fn gemm_seconds() -> f32 { 0.0 }
     pub fn kernel_seconds() -> f32 { 0.0 }
+    pub fn pipeline_seconds() -> f32 { 0.0 }
+    pub fn pipeline_count() -> u64 { 0 }
     pub fn transfer_h2d_bytes() -> u64 { 0 }
     pub fn transfer_d2h_bytes() -> u64 { 0 }
     pub fn stream_sync_count() -> u64 { 0 }
     pub fn weight_upload_count() -> u64 { 0 }
     pub fn linear_cpu_fallback_count() -> u64 { 0 }
+    pub fn linear_cross_entropy_backward(_: &[f32], _: &[f32], _: &[usize], _: &[f32],
+        _: f32, _: &mut [f32]) -> Option<f32> { None }
     pub fn record_linear_cpu_fallback() {}
+    pub fn linear_backward_cpu_fallback_count() -> u64 { 0 }
+    pub fn record_linear_backward_cpu_fallback() {}
+    pub fn record_required_cuda_fallback(_: &str) {}
     pub fn kernels_available() -> bool { false }
     pub fn strict_cuda() -> bool { false }
     pub fn clear_execution_failed() {}
@@ -803,6 +827,8 @@ mod gpu {
     type CudaMalloc = unsafe extern "C" fn(*mut H, usize) -> i32;
     type CudaFree = unsafe extern "C" fn(H) -> i32;
     type CudaMemcpyAsync = unsafe extern "C" fn(H, *const c_void, usize, i32, H) -> i32;
+    type CudaMemsetAsync = unsafe extern "C" fn(H, i32, usize, H) -> i32;
+    type CudaMemGetInfo = unsafe extern "C" fn(*mut usize, *mut usize) -> i32;
     type CudaGetDeviceCount = unsafe extern "C" fn(*mut i32) -> i32;
     type CudaSetDevice = unsafe extern "C" fn(i32) -> i32;
     type CudaStreamCreate = unsafe extern "C" fn(*mut H, u32) -> i32;
@@ -889,6 +915,18 @@ mod gpu {
     type VkSwiGluBackward = unsafe extern "C" fn(*const f32, *const f32, *const f32, *mut f32, *mut f32, usize, f32) -> i32;
     type VkLocalAttentionForward = unsafe extern "C" fn(*const f32, *const f32, *const f32, *mut f32, *mut f32, i32, i32, i32, i32, i32, i32, f32) -> i32;
     type VkLocalAttentionBackward = unsafe extern "C" fn(*const f32, *const f32, *const f32, *const f32, *const f32, *mut f32, *mut f32, *mut f32, i32, i32, i32, i32, i32, i32, f32) -> i32;
+    type VkAdamUpdateDevice = unsafe extern "C" fn(
+        *mut f32, *const f32, *mut f32, *mut f32, *mut f64, *mut f64, *mut i32,
+        *const u64, usize, usize, i32, f32, f32, f32, f32, f32, f32, f32, H) -> i32;
+    type VkEmbeddingLookupDevice = unsafe extern "C" fn(
+        *const f32, *const i32, *mut f32, i32, i32, i32, H) -> i32;
+    type VkAddScaledDevice = unsafe extern "C" fn(*mut f32, *const f32, usize, f32, H) -> i32;
+    type VkEmbeddingBackwardDevice = unsafe extern "C" fn(
+        *const i32, *const f32, *mut f32, i32, i32, i32, f32, H) -> i32;
+    type VkOptimizerOpsSelfTest = unsafe extern "C" fn() -> i32;
+    type VkCrossEntropyDevice = unsafe extern "C" fn(
+        *const f32, *const i32, *const f32, *mut f32, *mut f32, *mut f64,
+        i32, i32, f32, f32, H) -> i32;
 
     #[derive(Clone, Copy)]
     struct Kernels {
@@ -907,6 +945,12 @@ mod gpu {
         swiglu_backward: VkSwiGluBackward,
         local_attention_forward: VkLocalAttentionForward,
         local_attention_backward: VkLocalAttentionBackward,
+        adam_update_device: VkAdamUpdateDevice,
+        embedding_lookup_device: VkEmbeddingLookupDevice,
+        add_scaled_device: VkAddScaledDevice,
+        embedding_backward_device: VkEmbeddingBackwardDevice,
+        optimizer_ops_self_test: VkOptimizerOpsSelfTest,
+        cross_entropy_device: VkCrossEntropyDevice,
     }
     impl Kernels {
         unsafe fn load(module: H) -> Result<Self, String> {
@@ -926,6 +970,12 @@ mod gpu {
                 swiglu_backward: symbol(module, b"vk_swiglu_backward\0")?,
                 local_attention_forward: symbol(module, b"vk_local_attention_forward\0")?,
                 local_attention_backward: symbol(module, b"vk_local_attention_backward\0")?,
+                adam_update_device: symbol(module, b"vk_adam_update_device\0")?,
+                embedding_lookup_device: symbol(module, b"vk_embedding_lookup_device\0")?,
+                add_scaled_device: symbol(module, b"vk_add_scaled_device\0")?,
+                embedding_backward_device: symbol(module, b"vk_embedding_backward_device\0")?,
+                optimizer_ops_self_test: symbol(module, b"vk_optimizer_ops_self_test\0")?,
+                cross_entropy_device: symbol(module, b"vk_cross_entropy_device\0")?,
             })
         }
     }
@@ -936,7 +986,10 @@ mod gpu {
         _kernel_module: H,
         kernels: Option<Kernels>,
         cuda_free: CudaFree,
+        cuda_malloc: CudaMalloc,
         cuda_memcpy_async: CudaMemcpyAsync,
+        cuda_memset_async: CudaMemsetAsync,
+        cuda_mem_get_info: CudaMemGetInfo,
         cuda_set_device: CudaSetDevice,
         cuda_stream_synchronize: CudaStreamSynchronize,
         cuda_stream_destroy: CudaStreamDestroy,
@@ -956,6 +1009,19 @@ mod gpu {
         host_weights_ptr: usize,
         host_weights_len: usize,
         weights_valid: bool,
+        host_weights_fully_synced: bool,
+        adam_m: H,
+        adam_v: H,
+        adam_grad: H,
+        adam_partials: H,
+        adam_stats: H,
+        adam_finite: H,
+        adam_decay_ranges: H,
+        adam_partial_count: usize,
+        adam_state_valid: bool,
+        adam_host_state_valid: bool,
+        adam_grad_accum_active: bool,
+        adam_grad_host_ptr: usize,
         out: Vec<f32>,
         out2: Vec<f32>,
         name: String,
@@ -975,12 +1041,15 @@ mod gpu {
     static GEMM_COUNT: AtomicU64 = AtomicU64::new(0);
     static GEMM_NANOS: AtomicU64 = AtomicU64::new(0);
     static KERNEL_NANOS: AtomicU64 = AtomicU64::new(0);
-    // P0 telemetry: counters cover Rust/cuBLAS transfers; native-kernel staging is tracked separately in a later phase.
+    static PIPELINE_NANOS: AtomicU64 = AtomicU64::new(0);
+    static PIPELINE_COUNT: AtomicU64 = AtomicU64::new(0);
+    // Transfer counters include standalone native kernels and fused GPU pipelines.
     static H2D_BYTES: AtomicU64 = AtomicU64::new(0);
     static D2H_BYTES: AtomicU64 = AtomicU64::new(0);
     static STREAM_SYNCS: AtomicU64 = AtomicU64::new(0);
     static WEIGHT_UPLOADS: AtomicU64 = AtomicU64::new(0);
     static LINEAR_CPU_FALLBACKS: AtomicU64 = AtomicU64::new(0);
+    static LINEAR_BACKWARD_CPU_FALLBACKS: AtomicU64 = AtomicU64::new(0);
     static GPU_EXECUTION_FAILED: AtomicBool = AtomicBool::new(false);
 
     pub fn strict_cuda() -> bool {
@@ -991,8 +1060,7 @@ mod gpu {
     }
 
     fn mark_cuda_failure(reason: &str) {
-        if strict_cuda() {
-            GPU_EXECUTION_FAILED.store(true, Ordering::Relaxed);
+        if strict_cuda() && !GPU_EXECUTION_FAILED.swap(true, Ordering::Relaxed) {
             eprintln!("\nCUDA strict mode: {}. Этот шаг будет отменён до Adam update.", reason);
         }
     }
@@ -1012,11 +1080,16 @@ mod gpu {
         Ok(std::mem::transmute_copy(&p))
     }
 
-    unsafe fn alloc(f: CudaMalloc, len: usize, label: &str) -> Result<H, String> {
+    unsafe fn alloc_bytes(f: CudaMalloc, bytes: usize, label: &str) -> Result<H, String> {
         let mut p = null_mut();
-        status(f(&mut p, len.checked_mul(4).ok_or("переполнение размера CUDA-буфера")?), "cudaMalloc")?;
+        status(f(&mut p, bytes), "cudaMalloc")?;
         if p.is_null() { return Err(format!("cudaMalloc вернул пустой буфер {}", label)); }
         Ok(p)
+    }
+
+    unsafe fn alloc(f: CudaMalloc, len: usize, label: &str) -> Result<H, String> {
+        let bytes = len.checked_mul(4).ok_or("переполнение размера CUDA-буфера")?;
+        alloc_bytes(f, bytes, label)
     }
 
     unsafe fn init() -> Result<Vec<Mutex<Gpu>>, String> {
@@ -1052,6 +1125,8 @@ mod gpu {
         let cuda_malloc = symbol::<CudaMalloc>(runtime_module, b"cudaMalloc\0")?;
         let cuda_free = symbol::<CudaFree>(runtime_module, b"cudaFree\0")?;
         let cuda_memcpy_async = symbol::<CudaMemcpyAsync>(runtime_module, b"cudaMemcpyAsync\0")?;
+        let cuda_memset_async = symbol::<CudaMemsetAsync>(runtime_module, b"cudaMemsetAsync\0")?;
+        let cuda_mem_get_info = symbol::<CudaMemGetInfo>(runtime_module, b"cudaMemGetInfo\0")?;
         let cuda_get_device_count = symbol::<CudaGetDeviceCount>(runtime_module, b"cudaGetDeviceCount\0")?;
         let cuda_set_device = symbol::<CudaSetDevice>(runtime_module, b"cudaSetDevice\0")?;
         let cuda_stream_create = symbol::<CudaStreamCreate>(runtime_module, b"cudaStreamCreateWithFlags\0")?;
@@ -1181,11 +1256,17 @@ mod gpu {
             workers.push(Mutex::new(Gpu {
                 _runtime_module: runtime_module, _cublas_module: cublas_module,
                 _kernel_module: kernel_module, kernels,
-                cuda_free, cuda_memcpy_async, cuda_set_device,
+                cuda_free, cuda_malloc, cuda_memcpy_async, cuda_memset_async, cuda_mem_get_info, cuda_set_device,
                 cuda_stream_synchronize, cuda_stream_destroy, cublas_destroy, cublas_sgemm,
                 cublas_gemm_ex, tensor_cores_enabled,
                 handle, stream, a, b, c, attn_probs, attn_scores, norm_rstd, weights,
                 host_weights_ptr: 0, host_weights_len: 0, weights_valid: false,
+                host_weights_fully_synced: true,
+                adam_m: null_mut(), adam_v: null_mut(), adam_grad: null_mut(),
+                adam_partials: null_mut(), adam_stats: null_mut(), adam_finite: null_mut(),
+                adam_decay_ranges: null_mut(), adam_partial_count: 0, adam_state_valid: false,
+                adam_host_state_valid: true,
+                adam_grad_accum_active: false, adam_grad_host_ptr: 0,
                 out: vec![0.0; MAX],
                 out2: vec![0.0; MAX],
                 name: format!("NVIDIA CUDA/cuBLAS {} ({} устройств; {}; native CUDA kernels {})",
@@ -1251,8 +1332,36 @@ mod gpu {
             .unwrap_or(false)
     }
 
+    pub fn optimizer_ops_self_test() -> Result<(), String> {
+        let mut code = -1i32;
+        let ok = with_kernels(|kernels| {
+            code = unsafe { (kernels.optimizer_ops_self_test)() };
+            code == 0
+        });
+        if ok { Ok(()) }
+        else { Err(format!("CUDA Adam/embedding kernel self-test вернул код {}", code)) }
+    }
+
     pub fn kernel_seconds() -> f32 {
         KERNEL_NANOS.load(Ordering::Relaxed) as f32 * 1e-9
+    }
+    pub fn pipeline_seconds() -> f32 {
+        PIPELINE_NANOS.load(Ordering::Relaxed) as f32 * 1e-9
+    }
+    pub fn pipeline_count() -> u64 { PIPELINE_COUNT.load(Ordering::Relaxed) }
+
+    fn record_kernel_io(h2d_bytes: usize, d2h_bytes: usize) {
+        H2D_BYTES.fetch_add(h2d_bytes as u64, Ordering::Relaxed);
+        D2H_BYTES.fetch_add(d2h_bytes as u64, Ordering::Relaxed);
+        STREAM_SYNCS.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn record_pipeline_io(h2d_bytes: usize, d2h_bytes: usize, elapsed: std::time::Duration) {
+        H2D_BYTES.fetch_add(h2d_bytes as u64, Ordering::Relaxed);
+        D2H_BYTES.fetch_add(d2h_bytes as u64, Ordering::Relaxed);
+        STREAM_SYNCS.fetch_add(1, Ordering::Relaxed);
+        PIPELINE_NANOS.fetch_add(elapsed.as_nanos().min(u64::MAX as u128) as u64, Ordering::Relaxed);
+        PIPELINE_COUNT.fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn causal_softmax(scores: &mut [f32], rows: usize, seq: usize, scale: f32) -> bool {
@@ -1262,7 +1371,10 @@ mod gpu {
         let ok = with_kernels(|k| unsafe {
             (k.causal_softmax)(out.as_mut_ptr(), rows as i32, seq as i32, scale) == 0
         });
-        if ok { scores[..n].copy_from_slice(&out); }
+        if ok {
+            scores[..n].copy_from_slice(&out);
+            record_kernel_io(n * 4, n * 4);
+        }
         ok
     }
 
@@ -1276,7 +1388,10 @@ mod gpu {
             (k.attention_softmax_backward)(prob.as_ptr(), dscore.as_ptr(), out.as_mut_ptr(),
                 rows as i32, seq as i32, scale) == 0
         });
-        if ok { ds[..n].copy_from_slice(&out); }
+        if ok {
+            ds[..n].copy_from_slice(&out);
+            record_kernel_io(3 * n * 4, n * 4);
+        }
         ok
     }
 
@@ -1285,10 +1400,12 @@ mod gpu {
         if dim == 0 || x.len() % dim != 0 { return false; }
         let rows = x.len() / dim;
         if hat.len() < x.len() || y.len() < x.len() || rstd.len() < rows { return false; }
-        with_kernels(|k| unsafe {
+        let ok = with_kernels(|k| unsafe {
             (k.rmsnorm)(x.as_ptr(), gamma.as_ptr(), hat.as_mut_ptr(), rstd.as_mut_ptr(),
                 y.as_mut_ptr(), rows as i32, dim as i32, super::NORM_EPS) == 0
-        })
+        });
+        if ok { record_kernel_io((x.len() + dim) * 4, (2 * x.len() + rows) * 4); }
+        ok
     }
 
     pub fn rmsnorm_back(gamma: &[f32], grad: &mut [f32], hat: &[f32], rstd: &[f32],
@@ -1306,6 +1423,7 @@ mod gpu {
         if ok {
             dx.copy_from_slice(&dx_out);
             grad[..dim].copy_from_slice(&grad_out);
+            record_kernel_io((2 * dim + 3 * dy.len() + rows) * 4, (dy.len() + dim) * 4);
         }
         ok
     }
@@ -1325,7 +1443,10 @@ mod gpu {
             (k.rope)(out.as_mut_ptr(), flat_table.as_ptr(), tokens as i32,
                 heads as i32, dim as i32, sign) == 0
         });
-        if ok { x.copy_from_slice(&out); }
+        if ok {
+            x.copy_from_slice(&out);
+            record_kernel_io((x.len() + flat_table.len()) * 4, x.len() * 4);
+        }
         ok
     }
 
@@ -1356,35 +1477,45 @@ mod gpu {
                 active, weight) == 0
         });
         if !ok || row_loss.iter().any(|v| !v.is_finite()) { return None; }
+        record_kernel_io((rows * vocab + 2 * rows) * 4, (rows * vocab + rows) * 4);
         let loss: f32 = row_loss.iter().sum();
         if !loss.is_finite() { None } else { Some(loss / active) }
     }
 
     pub fn swiglu_forward(gate: &[f32], up: &[f32], act: &mut [f32], clamp: f32) -> bool {
         let n = gate.len().min(up.len()).min(act.len());
-        with_kernels(|k| unsafe {
+        let ok = with_kernels(|k| unsafe {
             (k.swiglu_forward)(gate.as_ptr(), up.as_ptr(), act.as_mut_ptr(), n, clamp) == 0
-        })
+        });
+        if ok { record_kernel_io(2 * n * 4, n * 4); }
+        ok
     }
 
     pub fn swiglu_backward(dact: &[f32], gate: &[f32], up: &[f32],
         dgate: &mut [f32], dup: &mut [f32], clamp: f32) -> bool {
         let n = dact.len().min(gate.len()).min(up.len()).min(dgate.len()).min(dup.len());
-        with_kernels(|k| unsafe {
+        let ok = with_kernels(|k| unsafe {
             (k.swiglu_backward)(dact.as_ptr(), gate.as_ptr(), up.as_ptr(),
                 dgate.as_mut_ptr(), dup.as_mut_ptr(), n, clamp) == 0
-        })
+        });
+        if ok { record_kernel_io(3 * n * 4, 2 * n * 4); }
+        ok
     }
 
     pub fn local_attention_forward(q: &[f32], k: &[f32], v: &[f32], att: &mut [f32],
         ao: &mut [f32], t: usize, scale: f32) -> bool {
         if t == 0 || t > super::BLOCK { return false; }
-        with_kernels(|kernels| unsafe {
+        let qn = t * super::D;
+        let kvn = t * super::KV;
+        let an = super::N_HEAD * super::BLOCK * super::WINDOW;
+        let ok = with_kernels(|kernels| unsafe {
             (kernels.local_attention_forward)(q.as_ptr(), k.as_ptr(), v.as_ptr(),
                 att.as_mut_ptr(), ao.as_mut_ptr(), t as i32, super::N_HEAD as i32,
                 super::N_KV as i32, super::HD as i32, super::BLOCK as i32,
                 super::WINDOW as i32, scale) == 0
-        })
+        });
+        if ok { record_kernel_io((qn + 2 * kvn) * 4, (an + qn) * 4); }
+        ok
     }
 
     pub fn local_attention_backward(q: &[f32], k: &[f32], v: &[f32], att: &[f32],
@@ -1404,6 +1535,10 @@ mod gpu {
             dq.copy_from_slice(&dq_out);
             dk.copy_from_slice(&dk_out);
             dv.copy_from_slice(&dv_out);
+            let qn = t * super::D;
+            let kvn = t * super::KV;
+            let an = super::N_HEAD * super::BLOCK * super::WINDOW;
+            record_kernel_io((2 * qn + 2 * kvn + an) * 4, (qn + 2 * kvn) * 4);
         }
         ok
     }
@@ -1423,6 +1558,495 @@ mod gpu {
         get().and_then(|workers| workers.first().map(|g| g.lock().unwrap_or_else(|e| e.into_inner()).name.clone()))
     }
 
+
+    fn ensure_adam_buffers(g: &mut Gpu) -> Result<(), String> {
+        if !g.adam_m.is_null() {
+            if !g.adam_v.is_null() && !g.adam_grad.is_null() && !g.adam_partials.is_null()
+                && !g.adam_stats.is_null() && !g.adam_finite.is_null() && !g.adam_decay_ranges.is_null() {
+                return Ok(());
+            }
+            return Err("CUDA Adam buffers находятся в неполном состоянии".to_string());
+        }
+        let n = super::TOTAL;
+        let partial_count = (n + 1023) / 1024;
+        let ranges_count = super::decay_ranges().len();
+        let range_slots = (2 + super::N_LAYER * 2).max(ranges_count);
+        let required = n.checked_mul(12)
+            .and_then(|v| v.checked_add(partial_count.checked_mul(8)?))
+            .and_then(|v| v.checked_add(2 * 8 + 4 + range_slots * 2 * 8))
+            .and_then(|v| v.checked_add(256 * 1024 * 1024))
+            .ok_or("переполнение расчёта памяти CUDA Adam")?;
+        let mut free_bytes = 0usize;
+        let mut total_bytes = 0usize;
+        unsafe {
+            status((g.cuda_mem_get_info)(&mut free_bytes, &mut total_bytes), "cudaMemGetInfo")?;
+        }
+        if free_bytes < required {
+            return Err(format!(
+                "Недостаточно VRAM для GPU Adam: требуется примерно {:.2} GiB с резервом 256 MiB, свободно {:.2} GiB из {:.2} GiB. CPU fallback не выполняется.",
+                required as f64 / 1073741824.0,
+                free_bytes as f64 / 1073741824.0,
+                total_bytes as f64 / 1073741824.0
+            ));
+        }
+        let mut made: Vec<H> = Vec::with_capacity(7);
+        macro_rules! track_alloc {
+            ($expr:expr) => {{
+                match $expr {
+                    Ok(ptr) => { made.push(ptr); ptr }
+                    Err(error) => {
+                        for allocated in made.drain(..) {
+                            unsafe { let _ = (g.cuda_free)(allocated); }
+                        }
+                        return Err(error);
+                    }
+                }
+            }};
+        }
+        let m = track_alloc!(unsafe { alloc(g.cuda_malloc, n, "Adam m") });
+        let v = track_alloc!(unsafe { alloc(g.cuda_malloc, n, "Adam v") });
+        let grad = track_alloc!(unsafe { alloc(g.cuda_malloc, n, "Adam gradient") });
+        let partials = track_alloc!(unsafe { alloc_bytes(g.cuda_malloc, partial_count * 8, "Adam norm partials") });
+        let stats = track_alloc!(unsafe { alloc_bytes(g.cuda_malloc, 2 * 8, "Adam norm statistics") });
+        let finite = track_alloc!(unsafe { alloc_bytes(g.cuda_malloc, 4, "Adam finite flag") });
+        let ranges = track_alloc!(unsafe { alloc_bytes(g.cuda_malloc, range_slots * 2 * 8, "Adam decay ranges") });
+        g.adam_m = m; g.adam_v = v; g.adam_grad = grad; g.adam_partials = partials;
+        g.adam_stats = stats; g.adam_finite = finite; g.adam_decay_ranges = ranges;
+        g.adam_partial_count = partial_count;
+        g.adam_state_valid = false;
+        g.adam_host_state_valid = true;
+        Ok(())
+    }
+
+
+    /// Start one optimizer-step accumulation window. Matrix dW contributions are
+    /// accumulated directly into the persistent device gradient buffer across all microbatches.
+    pub fn begin_gradient_accumulation() -> Result<bool, String> {
+        let Some(workers) = get() else {
+            if strict_cuda() { return Err("CUDA backend недоступен для gradient accumulation".to_string()); }
+            return Ok(false);
+        };
+        let Some(lock) = workers.first() else {
+            if strict_cuda() { return Err("CUDA worker отсутствует для gradient accumulation".to_string()); }
+            return Ok(false);
+        };
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let g = &mut *guard;
+        if g.kernels.is_none() {
+            if strict_cuda() { return Err("native CUDA kernels не загружены для gradient accumulation".to_string()); }
+            return Ok(false);
+        }
+        ensure_adam_buffers(g)?;
+        unsafe {
+            status((g.cuda_memset_async)(g.adam_grad, 0, super::TOTAL * 4, g.stream),
+                "CUDA gradient accumulation reset")?;
+        }
+        g.adam_grad_accum_active = true;
+        g.adam_grad_host_ptr = 0;
+        Ok(true)
+    }
+
+    /// Set the host gradient base for the Work currently running backprop.
+    pub fn set_gradient_accumulation_source(host_grad: *const f32) {
+        if host_grad.is_null() { return; }
+        if let Some(workers) = get() {
+            if let Some(lock) = workers.first() {
+                let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+                if g.adam_grad_accum_active {
+                    g.adam_grad_host_ptr = host_grad as usize;
+                }
+            }
+        }
+    }
+
+    pub fn cancel_gradient_accumulation() {
+        if let Some(workers) = get() {
+            if let Some(lock) = workers.first() {
+                let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+                g.adam_grad_accum_active = false;
+                g.adam_grad_host_ptr = 0;
+            }
+        }
+    }
+
+    fn mark_accumulation_failure(reason: &str) {
+        if !GPU_EXECUTION_FAILED.swap(true, Ordering::Relaxed) {
+            eprintln!("\nCUDA gradient accumulation error: {}. Optimizer step отменён.", reason);
+        }
+    }
+
+    pub fn embedding_accumulation_active() -> bool {
+        gradient_accumulation_active()
+    }
+
+    /// Scatter-add dEmbedding gradients directly into the persistent device gradient buffer.
+    /// This avoids materializing/sending the 25 MB embedding-gradient table from host.
+    pub fn accumulate_embedding_gradient(ids: &[usize], dx: &[f32], scale: f32) -> bool {
+        if !gradient_accumulation_active() { return false; }
+        if ids.is_empty() || dx.len() != ids.len().saturating_mul(super::D)
+            || ids.iter().any(|&id| id >= super::VOCAB) {
+            mark_accumulation_failure("неверные размеры/ID для embedding backward");
+            return false;
+        }
+        let Some(workers) = get() else {
+            mark_accumulation_failure("CUDA backend недоступен для embedding backward");
+            return false;
+        };
+        let Some(lock) = workers.first() else {
+            mark_accumulation_failure("CUDA worker отсутствует для embedding backward");
+            return false;
+        };
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let g = &mut *guard;
+        let Some(kernels) = g.kernels else {
+            mark_accumulation_failure("native CUDA embedding backward kernel не загружен");
+            return false;
+        };
+        if g.adam_grad.is_null() || !g.adam_grad_accum_active {
+            mark_accumulation_failure("GPU gradient buffer не активен для embedding backward");
+            return false;
+        }
+        let token_ids: Vec<i32> = ids.iter().map(|&id| id as i32).collect();
+        let token_bytes = token_ids.len() * std::mem::size_of::<i32>();
+        let dx_bytes = dx.len() * std::mem::size_of::<f32>();
+        let result = unsafe {
+            status((g.cuda_memcpy_async)(g.a, token_ids.as_ptr().cast(), token_bytes,
+                CUDA_MEMCPY_HOST_TO_DEVICE, g.stream), "embedding backward IDs H2D")
+                .and_then(|_| status((g.cuda_memcpy_async)(g.b, dx.as_ptr().cast(), dx_bytes,
+                    CUDA_MEMCPY_HOST_TO_DEVICE, g.stream), "embedding backward dX H2D"))
+                .and_then(|_| status((kernels.embedding_backward_device)(
+                    g.a.cast(), g.b.cast(), (g.adam_grad as *mut f32).add(super::EMB),
+                    ids.len() as i32, super::VOCAB as i32, super::D as i32, scale, g.stream),
+                    "vk_embedding_backward_device"))
+                .and_then(|_| status((g.cuda_stream_synchronize)(g.stream),
+                    "embedding backward synchronize"))
+        };
+        if let Err(error) = result {
+            mark_accumulation_failure(&format!("embedding backward kernel: {}", error));
+            return false;
+        }
+        H2D_BYTES.fetch_add((token_bytes + dx_bytes) as u64, Ordering::Relaxed);
+        STREAM_SYNCS.fetch_add(1, Ordering::Relaxed);
+        true
+    }
+
+    fn gradient_accumulation_active() -> bool {
+        get().and_then(|workers| workers.first()).map_or(false, |lock| {
+            lock.lock().unwrap_or_else(|e| e.into_inner()).adam_grad_accum_active
+        })
+    }
+
+    pub fn clear_host_grad(grad: &mut [f32]) {
+        if grad.len() == super::TOTAL && gradient_accumulation_active() {
+            for (start, end) in super::host_gradient_ranges() {
+                grad[start..end].fill(0.0);
+            }
+        } else {
+            grad.fill(0.0);
+        }
+    }
+
+    pub fn accumulate_host_grad(scale: f32, grad: &[f32], total: &mut [f32]) {
+        if grad.len() == super::TOTAL && total.len() == super::TOTAL
+            && gradient_accumulation_active() {
+            for (start, end) in super::host_gradient_ranges() {
+                super::optimizer_axpy(scale, &grad[start..end], &mut total[start..end]);
+            }
+        } else {
+            super::optimizer_axpy(scale, grad, total);
+        }
+    }
+
+
+    /// Fused LM-head training: projection -> masked CE -> dW/dX stays on one CUDA stream.
+    /// No logits/dLogits are copied through host RAM; only dX and scalar loss return to CPU.
+    pub fn linear_cross_entropy_backward(p: &[f32], x: &[f32], targets: &[usize],
+        mask: &[f32], weight: f32, dx: &mut [f32]) -> Option<f32> {
+        if !gradient_accumulation_active() { return None; }
+        let rows = targets.len();
+        let dx_len = rows.saturating_mul(super::D);
+        let logits_len = rows.saturating_mul(super::VOCAB);
+        if rows == 0 || rows > super::BLOCK || p.len() != super::TOTAL
+            || x.len() < dx_len || dx.len() < dx_len || mask.len() < rows || logits_len > MAX {
+            mark_accumulation_failure("неверные размеры для fused LM-head/cross-entropy");
+            return Some(f32::NAN);
+        }
+        let Some(workers) = get() else {
+            mark_accumulation_failure("CUDA backend недоступен для fused LM-head");
+            return Some(f32::NAN);
+        };
+        let Some(lock) = workers.first() else {
+            mark_accumulation_failure("CUDA worker отсутствует для fused LM-head");
+            return Some(f32::NAN);
+        };
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let g = &mut *guard;
+        if !g.weights_valid || g.host_weights_ptr != p.as_ptr() as usize
+            || !g.adam_grad_accum_active || g.adam_grad.is_null() || g.adam_stats.is_null() {
+            mark_accumulation_failure("LM-head weights/optimizer buffer неактуальны в VRAM");
+            return Some(f32::NAN);
+        }
+        let Some(kernels) = g.kernels else {
+            mark_accumulation_failure("native CUDA kernels отсутствуют для fused LM-head");
+            return Some(f32::NAN);
+        };
+        let head_device = unsafe { (g.weights as *mut u8).add(super::HEAD * 4) as H };
+        let mut target_ids = Vec::<i32>::with_capacity(rows);
+        let mut masks = Vec::<f32>::with_capacity(rows);
+        for i in 0..rows {
+            let valid = targets[i] < super::VOCAB;
+            target_ids.push(if valid { targets[i] as i32 } else { 0 });
+            masks.push(if valid { mask[i].clamp(0.0, 1.0) } else { 0.0 });
+        }
+        let active: f32 = masks.iter().sum();
+        if active <= 0.0 { return Some(0.0); }
+
+        let x_bytes = dx_len * 4;
+        let target_bytes = rows * 4;
+        let mask_bytes = rows * 4;
+        let mut loss = 0.0f64;
+        let started = std::time::Instant::now();
+        let result = unsafe {
+            (|| -> Result<(), String> {
+                status((g.cuda_memcpy_async)(g.a, x.as_ptr().cast(), x_bytes,
+                    CUDA_MEMCPY_HOST_TO_DEVICE, g.stream), "LM-head input H2D")?;
+                launch_gemm(g, Op::Abt, g.a, head_device, g.c,
+                    rows, super::VOCAB, super::D)?;
+                status((g.cuda_memcpy_async)(g.norm_rstd.cast(), target_ids.as_ptr().cast(),
+                    target_bytes, CUDA_MEMCPY_HOST_TO_DEVICE, g.stream), "LM-head targets H2D")?;
+                status((g.cuda_memcpy_async)(g.attn_scores, masks.as_ptr().cast(),
+                    mask_bytes, CUDA_MEMCPY_HOST_TO_DEVICE, g.stream), "LM-head mask H2D")?;
+                status((kernels.cross_entropy_device)(
+                    g.c.cast(), g.norm_rstd.cast(), g.attn_scores.cast(), g.b.cast(),
+                    g.attn_probs.cast(), g.adam_stats.cast(), rows as i32,
+                    super::VOCAB as i32, active, weight, g.stream),
+                    "vk_cross_entropy_device")?;
+                launch_gemm(g, Op::Atb, g.b, g.a, g.c,
+                    super::VOCAB, super::D, rows)?;
+                status((kernels.add_scaled_device)(
+                    (g.adam_grad as *mut f32).add(super::HEAD), g.c.cast(),
+                    super::VOCAB * super::D,
+                    1.0 / (super::BATCH * super::ACCUM_STEPS) as f32, g.stream),
+                    "LM-head dW GPU accumulation")?;
+                launch_gemm(g, Op::Ab, g.b, head_device, g.c,
+                    rows, super::D, super::VOCAB)?;
+                status((g.cuda_memcpy_async)(g.out.as_mut_ptr().cast(), g.c,
+                    x_bytes, CUDA_MEMCPY_DEVICE_TO_HOST, g.stream), "LM-head dX D2H")?;
+                status((g.cuda_memcpy_async)((&mut loss as *mut f64).cast(), g.adam_stats,
+                    std::mem::size_of::<f64>(), CUDA_MEMCPY_DEVICE_TO_HOST, g.stream),
+                    "LM-head loss D2H")?;
+                status((g.cuda_stream_synchronize)(g.stream), "LM-head pipeline synchronize")?;
+                Ok(())
+            })()
+        };
+        if let Err(error) = result {
+            mark_accumulation_failure(&format!("fused LM-head pipeline: {}", error));
+            return Some(f32::NAN);
+        }
+        for (dst, &value) in dx[..dx_len].iter_mut().zip(g.out[..dx_len].iter()) {
+            *dst += value;
+        }
+        GEMM_COUNT.fetch_add(3, Ordering::Relaxed);
+        GEMM_NANOS.fetch_add(started.elapsed().as_nanos().min(u64::MAX as u128) as u64, Ordering::Relaxed);
+        H2D_BYTES.fetch_add((x_bytes + target_bytes + mask_bytes) as u64, Ordering::Relaxed);
+        D2H_BYTES.fetch_add((x_bytes + 8) as u64, Ordering::Relaxed);
+        STREAM_SYNCS.fetch_add(1, Ordering::Relaxed);
+        if !loss.is_finite() {
+            mark_accumulation_failure("LM-head cross entropy вернул NaN/Inf");
+            return Some(f32::NAN);
+        }
+        Some(loss as f32)
+    }
+
+    pub fn optimizer_available() -> bool {
+        get().and_then(|workers| workers.first()).map_or(false, |lock| {
+            let g = lock.lock().unwrap_or_else(|e| e.into_inner());
+            g.kernels.is_some()
+        })
+    }
+
+    /// Keep model parameters and Adam moments on the same CUDA device between steps.
+    /// Matrix dW is accumulated in VRAM; only embedding and normalization host gradients
+    /// are merged from RAM. Updated norm scales return to host because RMSNorm still uses slices.
+    pub fn adam_with_decay(p: &mut [f32], grad: &[f32], m: &mut [f32], v: &mut [f32],
+        t: u64, lr: f32, decay_factor: f32) -> Result<Option<f64>, String> {
+        if p.len() != super::TOTAL || grad.len() < super::TOTAL
+            || m.len() != super::TOTAL || v.len() != super::TOTAL {
+            return Err("CUDA Adam получил несовместимые размеры массивов".to_string());
+        }
+        if !sync_weights(p) {
+            if strict_cuda() { return Err("не удалось синхронизировать параметры модели с CUDA перед Adam".to_string()); }
+            return Ok(None);
+        }
+        let Some(workers) = get() else {
+            if strict_cuda() { return Err("CUDA backend недоступен для GPU Adam".to_string()); }
+            return Ok(None);
+        };
+        let Some(lock) = workers.first() else {
+            if strict_cuda() { return Err("CUDA worker отсутствует для GPU Adam".to_string()); }
+            return Ok(None);
+        };
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let g = &mut *guard;
+        let Some(kernels) = g.kernels else {
+            if strict_cuda() { return Err("native CUDA kernels не загружены: GPU Adam недоступен".to_string()); }
+            return Ok(None);
+        };
+        if !g.weights_valid || g.host_weights_ptr != p.as_ptr() as usize {
+            return Err("GPU weights buffer не соответствует текущему checkpoint".to_string());
+        }
+        ensure_adam_buffers(g)?;
+        let ranges = super::decay_ranges();
+        let mut packed_ranges = Vec::<u64>::with_capacity(ranges.len() * 2);
+        for (start, end) in &ranges {
+            packed_ranges.push(*start as u64);
+            packed_ranges.push(*end as u64);
+        }
+        let step = (t.max(1)) as f64;
+        let bc1 = (-(step * (super::BETA1 as f64).ln()).exp_m1()) as f32;
+        let bc2 = (-(step * (super::BETA2 as f64).ln()).exp_m1()) as f32;
+        let mut stats = [0.0f64; 2];
+        let mut finite_flag = 0i32;
+        let mut active_d2h_bytes = 0usize;
+        let host_ranges = super::host_gradient_ranges();
+        let host_gradient_bytes = if g.adam_grad_accum_active {
+            host_ranges.iter().map(|(start, end)| (end - start) * 4).sum::<usize>()
+        } else {
+            super::TOTAL * 4
+        };
+        let mut h2d = host_gradient_bytes + packed_ranges.len() * 8;
+        unsafe {
+            if !g.adam_state_valid {
+                status((g.cuda_memcpy_async)(g.adam_m, m.as_ptr().cast(), super::TOTAL * 4,
+                    CUDA_MEMCPY_HOST_TO_DEVICE, g.stream), "CUDA Adam m initialization")?;
+                status((g.cuda_memcpy_async)(g.adam_v, v.as_ptr().cast(), super::TOTAL * 4,
+                    CUDA_MEMCPY_HOST_TO_DEVICE, g.stream), "CUDA Adam v initialization")?;
+                h2d += super::TOTAL * 8;
+            }
+            if g.adam_grad_accum_active {
+                for (start, end) in &host_ranges {
+                    let mut offset = *start;
+                    while offset < *end {
+                        let count = (*end - offset).min(MAX);
+                        status((g.cuda_memcpy_async)(g.c, grad[offset..offset + count].as_ptr().cast(),
+                            count * 4, CUDA_MEMCPY_HOST_TO_DEVICE, g.stream),
+                            "CUDA sparse host gradient chunk H2D")?;
+                        status((kernels.add_scaled_device)(
+                            (g.adam_grad as *mut f32).add(offset), g.c.cast(), count, 1.0, g.stream),
+                            "vk_add_scaled_device sparse host gradient merge")?;
+                        offset += count;
+                    }
+                }
+            } else {
+                status((g.cuda_memcpy_async)(g.adam_grad, grad.as_ptr().cast(), super::TOTAL * 4,
+                    CUDA_MEMCPY_HOST_TO_DEVICE, g.stream), "CUDA Adam gradient upload")?;
+            }
+            status((g.cuda_memcpy_async)(g.adam_decay_ranges, packed_ranges.as_ptr().cast(),
+                packed_ranges.len() * 8, CUDA_MEMCPY_HOST_TO_DEVICE, g.stream), "CUDA Adam decay ranges upload")?;
+            status((g.cuda_memset_async)(g.adam_finite, 0, 4, g.stream), "CUDA Adam finite flag reset")?;
+            status((kernels.adam_update_device)(
+                g.weights.cast(), g.adam_grad.cast(), g.adam_m.cast(), g.adam_v.cast(),
+                g.adam_partials.cast(), g.adam_stats.cast(), g.adam_finite.cast(),
+                g.adam_decay_ranges.cast(), super::TOTAL, g.adam_partial_count,
+                ranges.len() as i32, lr, super::BETA1, super::BETA2, bc1, bc2,
+                super::EPS, decay_factor, g.stream), "vk_adam_update_device")?;
+            for (start, end) in host_consumed_weight_ranges() {
+                let bytes = (end - start) * 4;
+                let source = (g.weights as *mut f32).add(start);
+                status((g.cuda_memcpy_async)(p[start..end].as_mut_ptr().cast(), source.cast(), bytes,
+                    CUDA_MEMCPY_DEVICE_TO_HOST, g.stream), "CUDA Adam active weights download")?;
+                active_d2h_bytes += bytes;
+            }
+            status((g.cuda_memcpy_async)(stats.as_mut_ptr().cast(), g.adam_stats,
+                2 * 8, CUDA_MEMCPY_DEVICE_TO_HOST, g.stream), "CUDA Adam norm download")?;
+            status((g.cuda_memcpy_async)((&mut finite_flag as *mut i32).cast(), g.adam_finite,
+                4, CUDA_MEMCPY_DEVICE_TO_HOST, g.stream), "CUDA Adam finite status download")?;
+            status((g.cuda_stream_synchronize)(g.stream), "CUDA Adam update synchronize")?;
+        }
+        g.adam_state_valid = true;
+        g.adam_host_state_valid = false;
+        g.host_weights_fully_synced = false;
+        g.adam_grad_accum_active = false;
+        g.adam_grad_host_ptr = 0;
+        H2D_BYTES.fetch_add(h2d as u64, Ordering::Relaxed);
+        D2H_BYTES.fetch_add((active_d2h_bytes + 20) as u64, Ordering::Relaxed);
+        STREAM_SYNCS.fetch_add(1, Ordering::Relaxed);
+        if finite_flag != 0 || !stats[0].is_finite() {
+            return Err("CUDA Adam обнаружил NaN/Inf в градиентах или глобальной норме; обновление пропущено".to_string());
+        }
+        Ok(Some(stats[0]))
+    }
+
+
+    fn host_consumed_weight_ranges() -> Vec<(usize, usize)> {
+        let mut ranges = Vec::with_capacity(1 + super::N_LAYER * 4);
+        for layer in 0..super::N_LAYER {
+            let o = super::layout(layer);
+            ranges.push((o.norm1, o.norm1 + super::D));
+            ranges.push((o.qn, o.qn + super::HD));
+            ranges.push((o.kn, o.kn + super::HD));
+            ranges.push((o.norm2, o.norm2 + super::D));
+        }
+        ranges.push((super::LNF, super::LNF + super::D));
+        ranges
+    }
+
+    /// Download the complete model only for checkpoint serialization.
+    pub fn sync_model_weights(p: &mut [f32]) -> Result<(), String> {
+        if p.len() != super::TOTAL {
+            return Err("неверный размер модели для checkpoint sync".to_string());
+        }
+        let Some(workers) = get() else { return Ok(()); };
+        let Some(lock) = workers.first() else { return Ok(()); };
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let g = &mut *guard;
+        if !g.weights_valid || g.host_weights_ptr != p.as_ptr() as usize || g.host_weights_fully_synced {
+            return Ok(());
+        }
+        unsafe {
+            status((g.cuda_memcpy_async)(p.as_mut_ptr().cast(), g.weights, super::TOTAL * 4,
+                CUDA_MEMCPY_DEVICE_TO_HOST, g.stream), "CUDA full model checkpoint download")?;
+            status((g.cuda_stream_synchronize)(g.stream), "CUDA full model checkpoint synchronize")?;
+        }
+        g.host_weights_fully_synced = true;
+        D2H_BYTES.fetch_add((super::TOTAL * 4) as u64, Ordering::Relaxed);
+        STREAM_SYNCS.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Moments are copied to host only when a checkpoint is serialized.
+    pub fn sync_optimizer_state(m: &mut [f32], v: &mut [f32]) -> Result<(), String> {
+        if m.len() != super::TOTAL || v.len() != super::TOTAL {
+            return Err("неверный размер host Adam moments для checkpoint".to_string());
+        }
+        let Some(workers) = get() else { return Ok(()); };
+        let Some(lock) = workers.first() else { return Ok(()); };
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let g = &mut *guard;
+        if !g.adam_state_valid || g.adam_host_state_valid { return Ok(()); }
+        unsafe {
+            status((g.cuda_memcpy_async)(m.as_mut_ptr().cast(), g.adam_m, super::TOTAL * 4,
+                CUDA_MEMCPY_DEVICE_TO_HOST, g.stream), "CUDA Adam m checkpoint download")?;
+            status((g.cuda_memcpy_async)(v.as_mut_ptr().cast(), g.adam_v, super::TOTAL * 4,
+                CUDA_MEMCPY_DEVICE_TO_HOST, g.stream), "CUDA Adam v checkpoint download")?;
+            status((g.cuda_stream_synchronize)(g.stream), "CUDA Adam checkpoint synchronize")?;
+        }
+        g.adam_host_state_valid = true;
+        D2H_BYTES.fetch_add((super::TOTAL * 8) as u64, Ordering::Relaxed);
+        STREAM_SYNCS.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
+    pub fn invalidate_optimizer_state() {
+        if let Some(workers) = get() {
+            if let Some(lock) = workers.first() {
+                let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+                g.adam_state_valid = false;
+                g.adam_host_state_valid = true;
+            }
+        }
+    }
+
     pub fn gemm_count() -> u64 {
         GEMM_COUNT.load(Ordering::Relaxed)
     }
@@ -1435,7 +2059,81 @@ mod gpu {
     pub fn stream_sync_count() -> u64 { STREAM_SYNCS.load(Ordering::Relaxed) }
     pub fn weight_upload_count() -> u64 { WEIGHT_UPLOADS.load(Ordering::Relaxed) }
     pub fn linear_cpu_fallback_count() -> u64 { LINEAR_CPU_FALLBACKS.load(Ordering::Relaxed) }
-    pub fn record_linear_cpu_fallback() { LINEAR_CPU_FALLBACKS.fetch_add(1, Ordering::Relaxed); }
+    pub fn record_linear_cpu_fallback() {
+        LINEAR_CPU_FALLBACKS.fetch_add(1, Ordering::Relaxed);
+        if gradient_accumulation_active() {
+            mark_accumulation_failure("linear forward перешёл на CPU во время CUDA training step; host weights могут быть устаревшими");
+        }
+    }
+    pub fn linear_backward_cpu_fallback_count() -> u64 { LINEAR_BACKWARD_CPU_FALLBACKS.load(Ordering::Relaxed) }
+    pub fn record_linear_backward_cpu_fallback() {
+        LINEAR_BACKWARD_CPU_FALLBACKS.fetch_add(1, Ordering::Relaxed);
+        if gradient_accumulation_active() {
+            mark_accumulation_failure("linear backward перешёл на CPU во время CUDA training step");
+        }
+    }
+    pub fn record_required_cuda_fallback(operation: &str) {
+        if gradient_accumulation_active() {
+            mark_cuda_failure(&format!("{} перешёл на CPU во время CUDA training step", operation));
+        }
+    }
+
+
+    /// Gather token embeddings directly from the persistent model buffer in VRAM.
+    /// Only the token IDs travel H2D and the selected activation rows travel D2H.
+    pub fn embedding_lookup(p: &[f32], ids: &[usize], out: &mut [f32]) -> bool {
+        if ids.is_empty() || p.len() != super::TOTAL
+            || out.len() < ids.len().saturating_mul(super::D)
+            || ids.iter().any(|&id| id >= super::VOCAB) {
+            mark_cuda_failure("некорректные размеры/ID для CUDA embedding lookup");
+            return false;
+        }
+        let Some(workers) = get() else {
+            mark_cuda_failure("CUDA backend недоступен для embedding lookup");
+            return false;
+        };
+        let Some(lock) = workers.first() else {
+            mark_cuda_failure("CUDA worker отсутствует для embedding lookup");
+            return false;
+        };
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let g = &mut *guard;
+        if !g.weights_valid || g.host_weights_ptr != p.as_ptr() as usize {
+            mark_cuda_failure("embedding lookup не нашёл актуальные веса модели в VRAM");
+            return false;
+        }
+        let Some(kernels) = g.kernels else {
+            mark_cuda_failure("native CUDA kernels не загружены для embedding lookup");
+            return false;
+        };
+        let token_ids: Vec<i32> = ids.iter().map(|&id| id as i32).collect();
+        let token_bytes = token_ids.len() * std::mem::size_of::<i32>();
+        let output_len = ids.len() * super::D;
+        let output_bytes = output_len * std::mem::size_of::<f32>();
+        let result = unsafe {
+            status((g.cuda_memcpy_async)(g.a, token_ids.as_ptr().cast(), token_bytes,
+                CUDA_MEMCPY_HOST_TO_DEVICE, g.stream), "CUDA embedding token IDs H2D")
+                .and_then(|_| status((kernels.embedding_lookup_device)(
+                    (g.weights as *const f32).add(super::EMB),
+                    g.a.cast(), g.c.cast(), ids.len() as i32,
+                    super::VOCAB as i32, super::D as i32, g.stream),
+                    "vk_embedding_lookup_device"))
+                .and_then(|_| status((g.cuda_memcpy_async)(out.as_mut_ptr().cast(), g.c,
+                    output_bytes, CUDA_MEMCPY_DEVICE_TO_HOST, g.stream),
+                    "CUDA embedding rows D2H"))
+                .and_then(|_| status((g.cuda_stream_synchronize)(g.stream),
+                    "CUDA embedding lookup synchronize"))
+        };
+        if let Err(error) = result {
+            mark_cuda_failure(&format!("embedding lookup: {}", error));
+            eprintln!("CUDA embedding lookup error: {}", error);
+            return false;
+        }
+        H2D_BYTES.fetch_add(token_bytes as u64, Ordering::Relaxed);
+        D2H_BYTES.fetch_add(output_bytes as u64, Ordering::Relaxed);
+        STREAM_SYNCS.fetch_add(1, Ordering::Relaxed);
+        true
+    }
 
     /// Копирует весь checkpoint на устройство один раз после обновления Adam.
     /// Далее матричные слои читают веса напрямую из VRAM, не пересылая их при каждом GEMM.
@@ -1466,6 +2164,7 @@ mod gpu {
         g.host_weights_ptr = ptr;
         g.host_weights_len = p.len();
         g.weights_valid = true;
+        g.host_weights_fully_synced = true;
         true
     }
 
@@ -1486,6 +2185,7 @@ mod gpu {
             if let Some(lock) = workers.first() {
                 let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
                 g.weights_valid = false;
+                g.host_weights_fully_synced = true;
             }
         }
     }
@@ -1655,6 +2355,21 @@ mod gpu {
             mark_cuda_failure("linear backward не нашёл актуальную копию весов в VRAM");
             return false;
         };
+        let gpu_grad_offset = if g.adam_grad_accum_active {
+            let start = gw.as_ptr() as usize;
+            let base = g.adam_grad_host_ptr;
+            let bytes = w_need.saturating_mul(4);
+            match start.checked_sub(base) {
+                Some(offset) if base != 0 && offset % 4 == 0
+                    && offset.checked_add(bytes).map_or(false, |end| end <= super::TOTAL * 4) =>
+                    Some(offset / 4),
+                _ => {
+                    mark_cuda_failure("linear backward не смог сопоставить host dW с device gradient buffer");
+                    return false;
+                }
+            }
+        } else { None };
+        let grad_scale = 1.0f32 / (super::BATCH * super::ACCUM_STEPS) as f32;
 
         let gemm_started = std::time::Instant::now();
         let result = unsafe {
@@ -1664,13 +2379,21 @@ mod gpu {
                 status((g.cuda_memcpy_async)(g.b, x.as_ptr().cast(), x_need * 4,
                     CUDA_MEMCPY_HOST_TO_DEVICE, g.stream), "cudaMemcpyAsync X H2D")?;
 
-                // dW = dY^T X. Copy C to a host staging vector before C is reused.
+                // dW = dY^T X. When accumulating a training step, add it directly
+                // to the persistent device gradient before reusing C for dX.
                 let first_output = g.c;
                 let x_device = g.b;
                 let a_device = g.a;
                 launch_gemm(g, Op::Atb, a_device, x_device, first_output, out, inp, t)?;
-                status((g.cuda_memcpy_async)(g.out2.as_mut_ptr().cast(), first_output,
-                    w_need * 4, CUDA_MEMCPY_DEVICE_TO_HOST, g.stream), "cudaMemcpyAsync dW D2H")?;
+                if let Some(offset) = gpu_grad_offset {
+                    let kernels = g.kernels.ok_or("native CUDA add kernel is unavailable")?;
+                    status((kernels.add_scaled_device)(
+                        (g.adam_grad as *mut f32).add(offset), first_output.cast(),
+                        w_need, grad_scale, g.stream), "vk_add_scaled_device dW accumulation")?;
+                } else {
+                    status((g.cuda_memcpy_async)(g.out2.as_mut_ptr().cast(), first_output,
+                        w_need * 4, CUDA_MEMCPY_DEVICE_TO_HOST, g.stream), "cudaMemcpyAsync dW D2H")?;
+                }
 
                 // dX = dY W. The weight matrix comes from the persistent model buffer.
                 let second_output = g.c;
@@ -1688,9 +2411,12 @@ mod gpu {
             return false;
         }
         H2D_BYTES.fetch_add(((dy_need + x_need) * 4) as u64, Ordering::Relaxed);
-        D2H_BYTES.fetch_add(((w_need + dx_need) * 4) as u64, Ordering::Relaxed);
+        let d2h_bytes = (dx_need + if gpu_grad_offset.is_some() { 0 } else { w_need }) * 4;
+        D2H_BYTES.fetch_add(d2h_bytes as u64, Ordering::Relaxed);
         STREAM_SYNCS.fetch_add(1, Ordering::Relaxed);
-        for (dst, &value) in gw.iter_mut().zip(g.out2[..w_need].iter()) { *dst += value; }
+        if gpu_grad_offset.is_none() {
+            for (dst, &value) in gw.iter_mut().zip(g.out2[..w_need].iter()) { *dst += value; }
+        }
         for (dst, &value) in dx.iter_mut().zip(g.out[..dx_need].iter()) { *dst += value; }
         GEMM_COUNT.fetch_add(2, Ordering::Relaxed);
         GEMM_NANOS.fetch_add(gemm_started.elapsed().as_nanos().min(u64::MAX as u128) as u64, Ordering::Relaxed);
@@ -1730,7 +2456,6 @@ mod gpu {
                 let kernel_started = std::time::Instant::now();
                 status((kernels.causal_softmax_device)(g.c.cast(), rows as i32, t as i32, scale, g.stream),
                     "device causal softmax")?;
-                KERNEL_NANOS.fetch_add(kernel_started.elapsed().as_nanos().min(u64::MAX as u128) as u64, Ordering::Relaxed);
 
                 // Q has been consumed by QK. Reuse its allocation for PV output.
                 status((g.cuda_memcpy_async)(b_device, v.as_ptr().cast(), kn * 4,
@@ -1752,8 +2477,8 @@ mod gpu {
         }
         probabilities[..pn].copy_from_slice(&g.out2[..pn]);
         result[..on].copy_from_slice(&g.out[..on]);
+        record_pipeline_io((qn + 2 * kn) * 4, (pn + on) * 4, started.elapsed());
         GEMM_COUNT.fetch_add(2, Ordering::Relaxed);
-        GEMM_NANOS.fetch_add(started.elapsed().as_nanos().min(u64::MAX as u128) as u64, Ordering::Relaxed);
         true
     }
 
@@ -1831,8 +2556,9 @@ mod gpu {
         dq[..hidden].copy_from_slice(&g.out[..hidden]);
         dv[..head].copy_from_slice(&g.out2[..head]);
         dk[..head].copy_from_slice(&g.out2[head..head * 2]);
+        record_pipeline_io((matrix + 2 * hidden + 2 * head) * 4,
+            (hidden + 2 * head) * 4, started.elapsed());
         GEMM_COUNT.fetch_add(3, Ordering::Relaxed);
-        GEMM_NANOS.fetch_add(started.elapsed().as_nanos().min(u64::MAX as u128) as u64, Ordering::Relaxed);
         true
     }
 
@@ -1923,8 +2649,8 @@ mod gpu {
             eprintln!("CUDA FFN pipeline: {}", e);
             return false;
         }
+        record_pipeline_io(n * 4, (3 * nf + 3 * n + rows) * 4, started.elapsed());
         GEMM_COUNT.fetch_add(2, Ordering::Relaxed);
-        GEMM_NANOS.fetch_add(started.elapsed().as_nanos().min(u64::MAX as u128) as u64, Ordering::Relaxed);
         true
     }
 
@@ -1986,6 +2712,7 @@ fn linear_back(w: &[f32], gw: &mut [f32], x: &[f32], dy: &[f32], dx: &mut [f32],
     if inp == 0 || out == 0 || x.len() % inp != 0 { return; }
     let t = x.len() / inp;
     if gpu::linear_back(w, gw, x, dy, dx, inp, out) { return; }
+    gpu::record_linear_backward_cpu_fallback();
     if t == 0 || x.len() < t * inp || dy.len() < t * out
         || gw.len() < out * inp || dx.len() < t * inp || w.len() < out * inp {
         return;
@@ -2043,6 +2770,7 @@ fn rmsnorm(gamma: &[f32], x: &[f32], hat: &mut [f32], rstd: &mut [f32], y: &mut 
     let dim = gamma.len();
     if dim == 0 || x.len() % dim != 0 { return; }
     if gpu::rmsnorm(gamma, x, hat, rstd, y) { return; }
+    gpu::record_required_cuda_fallback("RMSNorm forward");
     let rows = x.len() / dim;
     if hat.len() < x.len() || y.len() < x.len() || rstd.len() < rows { return; }
     let workers = cpu_parallel_workers(rows.saturating_mul(dim), rows);
@@ -2084,6 +2812,7 @@ fn rmsnorm_back(gamma: &[f32], grad: &mut [f32], hat: &[f32], rstd: &[f32], dy: 
     let dim = gamma.len();
     if dim == 0 || dy.len() % dim != 0 { return; }
     if gpu::rmsnorm_back(gamma, grad, hat, rstd, dy, dx) { return; }
+    gpu::record_required_cuda_fallback("RMSNorm backward");
     let rows = dy.len() / dim;
     if grad.len() < dim || hat.len() < dy.len() || rstd.len() < rows || dx.len() < dy.len() { return; }
     let workers = cpu_parallel_workers(rows.saturating_mul(dim), rows);
@@ -2169,6 +2898,7 @@ fn rope(x: &mut [f32], table: &[(f32, f32)], sign: f32) {
 /// Поворачивает все головы во всех позициях (строка = heads * HD)
 fn rope_all(x: &mut [f32], table: &[(f32, f32)], heads: usize, sign: f32) {
     if gpu::rope(x, table, heads, HD, sign) { return; }
+    gpu::record_required_cuda_fallback("RoPE");
     let row_width = heads * HD;
     if row_width == 0 || x.len() % row_width != 0 { return; }
     let rows = x.len() / row_width;
@@ -2343,7 +3073,10 @@ impl Work {
 fn attention_forward(q: &[f32], k: &[f32], v: &[f32], att: &mut [f32], ao: &mut [f32],
     t: usize, layer: usize, scale: f32, scratch: &mut AttentionScratch) {
     ao.fill(0.0);
-    if is_local(layer) && gpu::local_attention_forward(q, k, v, att, ao, t, scale) { return; }
+    if is_local(layer) {
+        if gpu::local_attention_forward(q, k, v, att, ao, t, scale) { return; }
+        gpu::record_required_cuda_fallback("local attention forward");
+    }
     let pair_heads = N_HEAD / N_KV;
     let pair_tokens = pair_heads * t;
     scratch.ensure_forward(pair_tokens, t);
@@ -2371,6 +3104,9 @@ fn attention_forward(q: &[f32], k: &[f32], v: &[f32], att: &mut [f32], ao: &mut 
         // Global attention performs QK, causal softmax and PV in one CUDA stream.
         let gpu_done = !is_local(layer)
             && gpu::global_attention_forward(q_pair, kh, vh, probs, result, pair_tokens, t, scale);
+        if !is_local(layer) && !gpu_done {
+            gpu::record_required_cuda_fallback("global attention forward");
+        }
         if gpu_done {
             let width = attention_width(layer);
             let att_head_stride = BLOCK * width;
@@ -2469,7 +3205,10 @@ fn attention_forward(q: &[f32], k: &[f32], v: &[f32], att: &mut [f32], ao: &mut 
 fn attention_backward(q: &[f32], k: &[f32], v: &[f32], att: &[f32], dout: &[f32],
     dq: &mut [f32], dk: &mut [f32], dv: &mut [f32], t: usize, layer: usize, scale: f32,
     scratch: &mut AttentionScratch) {
-    if is_local(layer) && gpu::local_attention_backward(q, k, v, att, dout, dq, dk, dv, t, scale) { return; }
+    if is_local(layer) {
+        if gpu::local_attention_backward(q, k, v, att, dout, dq, dk, dv, t, scale) { return; }
+        gpu::record_required_cuda_fallback("local attention backward");
+    }
     let pair_heads = N_HEAD / N_KV;
     let pair_tokens = pair_heads * t;
     scratch.ensure_backward(pair_tokens, t);
@@ -2507,6 +3246,9 @@ fn attention_backward(q: &[f32], k: &[f32], v: &[f32], att: &[f32], dout: &[f32]
         let gpu_done = !is_local(layer)
             && gpu::global_attention_backward(q_pair, k_head, v_head, prob_pair, out_pair,
                 dq_pair, dk_group, dval, pair_tokens, t, scale);
+        if !is_local(layer) && !gpu_done {
+            gpu::record_required_cuda_fallback("global attention backward");
+        }
         if gpu_done {
             for pair in 0..pair_heads {
                 let h = kv * pair_heads + pair;
@@ -2602,8 +3344,10 @@ fn forward(p: &[f32], w: &mut Work) {
     let _ = gpu::sync_weights(p);
     let t = w.idx.len();
     let n = t * D;
-    for (i, &id) in w.idx.iter().enumerate() {
-        w.x[i * D..(i + 1) * D].copy_from_slice(&p[EMB + id * D..EMB + (id + 1) * D]);
+    if !gpu::embedding_lookup(p, &w.idx, &mut w.x[..n]) {
+        for (i, &id) in w.idx.iter().enumerate() {
+            w.x[i * D..(i + 1) * D].copy_from_slice(&p[EMB + id * D..EMB + (id + 1) * D]);
+        }
     }
     let scale = 1.0 / (HD as f32).sqrt();
     for (pass, c) in w.layers.iter_mut().enumerate() {
@@ -2669,6 +3413,7 @@ fn forward(p: &[f32], w: &mut Work) {
                 c.up[i * F..(i + 1) * F].copy_from_slice(&row[F..]);
             }
             if !gpu::swiglu_forward(&c.gate[..t * F], &c.up[..t * F], &mut c.act[..t * F], CLAMP) {
+                gpu::record_required_cuda_fallback("SwiGLU forward");
                 for i in 0..t * F {
                     let g = c.gate[i].clamp(-CLAMP, CLAMP);
                     c.act[i] = g * sigmoid(g) * c.up[i].clamp(-CLAMP, CLAMP);
@@ -2680,7 +3425,9 @@ fn forward(p: &[f32], w: &mut Work) {
         w.stage_timings.ffn_forward += ffn_started.elapsed().as_secs_f64();
     }
     rmsnorm(&p[LNF..LNF + D], &w.x[..n], &mut w.hat, &mut w.rstd, &mut w.lnf);
-    linear(&p[HEAD..HEAD + VOCAB * D], &w.lnf[..n], &mut w.logits[..t * VOCAB], D, VOCAB);
+    if !gpu::embedding_accumulation_active() {
+        linear(&p[HEAD..HEAD + VOCAB * D], &w.lnf[..n], &mut w.logits[..t * VOCAB], D, VOCAB);
+    }
     w.stage_timings.forward += forward_started.elapsed().as_secs_f64();
 }
 
@@ -2706,6 +3453,7 @@ fn cross_entropy(logits: &[f32], targets: &[usize], dl: &mut [f32], weight: f32)
 fn cross_entropy_masked(logits: &[f32], targets: &[usize], dl: &mut [f32], mask: &[f32], weight: f32) -> f32 {
     let t = targets.len();
     if let Some(loss) = gpu::cross_entropy_masked(logits, targets, dl, mask, weight) { return loss; }
+    gpu::record_required_cuda_fallback("cross entropy");
     dl.fill(0.0);
     let active: f32 = mask.iter().take(t).map(|&m| m.clamp(0.0, 1.0)).sum();
     if active <= 0.0 { return 0.0; }
@@ -2759,7 +3507,7 @@ fn backprop(p: &[f32], w: &mut Work) {
     let backward_started = Instant::now();
     let t = w.idx.len();
     let n = t * D;
-    w.grad.fill(0.0);
+    gpu::clear_host_grad(&mut w.grad);
     w.dy[..n].fill(0.0);
     let head = &p[HEAD..HEAD + VOCAB * D];
     let mtp_w = &p[MTP..MTP + D * D];
@@ -2768,18 +3516,31 @@ fn backprop(p: &[f32], w: &mut Work) {
     if t > 1 {
         let m = t - 1;
         linear(mtp_w, &w.lnf[..m * D], &mut w.mtp_h[..m * D], D, D);
-        linear(head, &w.mtp_h[..m * D], &mut w.mtp[..m * VOCAB], D, VOCAB);
-        let ce_started = Instant::now();
-        cross_entropy_masked(&w.mtp[..m * VOCAB], &w.tgt[1..t], &mut w.dlogits[..m * VOCAB], &w.mask[1..t], MTP_WEIGHT);
-        w.stage_timings.cross_entropy += ce_started.elapsed().as_secs_f64();
         w.dh[..m * D].fill(0.0);
-        linear_back(head, &mut w.grad[HEAD..HEAD + VOCAB * D], &w.mtp_h[..m * D], &w.dlogits[..m * VOCAB], &mut w.dh[..m * D], D, VOCAB);
+        let ce_started = Instant::now();
+        if gpu::linear_cross_entropy_backward(p, &w.mtp_h[..m * D], &w.tgt[1..t],
+            &w.mask[1..t], MTP_WEIGHT, &mut w.dh[..m * D]).is_none() {
+            linear(head, &w.mtp_h[..m * D], &mut w.mtp[..m * VOCAB], D, VOCAB);
+            cross_entropy_masked(&w.mtp[..m * VOCAB], &w.tgt[1..t],
+                &mut w.dlogits[..m * VOCAB], &w.mask[1..t], MTP_WEIGHT);
+            linear_back(head, &mut w.grad[HEAD..HEAD + VOCAB * D], &w.mtp_h[..m * D],
+                &w.dlogits[..m * VOCAB], &mut w.dh[..m * D], D, VOCAB);
+        }
+        w.stage_timings.cross_entropy += ce_started.elapsed().as_secs_f64();
         linear_back(mtp_w, &mut w.grad[MTP..MTP + D * D], &w.lnf[..m * D], &w.dh[..m * D], &mut w.dy[..m * D], D, D);
     }
     let ce_started = Instant::now();
-    w.loss = cross_entropy_masked(&w.logits[..t * VOCAB], &w.tgt, &mut w.dlogits[..t * VOCAB], &w.mask[..t], 1.0);
+    if let Some(loss) = gpu::linear_cross_entropy_backward(p, &w.lnf[..n],
+        &w.tgt, &w.mask[..t], 1.0, &mut w.dy[..n]) {
+        w.loss = loss;
+    } else {
+        // Non-CUDA/reference path already computed the LM head at the end of forward().
+        w.loss = cross_entropy_masked(&w.logits[..t * VOCAB], &w.tgt,
+            &mut w.dlogits[..t * VOCAB], &w.mask[..t], 1.0);
+        linear_back(head, &mut w.grad[HEAD..HEAD + VOCAB * D], &w.lnf[..n],
+            &w.dlogits[..t * VOCAB], &mut w.dy[..n], D, VOCAB);
+    }
     w.stage_timings.cross_entropy += ce_started.elapsed().as_secs_f64();
-    linear_back(head, &mut w.grad[HEAD..HEAD + VOCAB * D], &w.lnf[..n], &w.dlogits[..t * VOCAB], &mut w.dy[..n], D, VOCAB);
     w.dx[..n].fill(0.0);
     rmsnorm_back(&p[LNF..LNF + D], &mut w.grad[LNF..LNF + D], &w.hat[..n], &w.rstd, &w.dy[..n], &mut w.dx[..n]);
     w.carry[..n].fill(0.0);
@@ -2796,6 +3557,7 @@ fn backprop(p: &[f32], w: &mut Work) {
         linear_back(&p[o.down..o.down + D * F], &mut g[o.down..o.down + D * F], &c.act[..t * F], &w.dx[..n], &mut w.dact[..t * F], F, D);
         if !gpu::swiglu_backward(&w.dact[..t * F], &c.gate[..t * F], &c.up[..t * F],
             &mut w.dgate[..t * F], &mut w.dup[..t * F], CLAMP) {
+            gpu::record_required_cuda_fallback("SwiGLU backward");
             for i in 0..t * F {
                 let raw = c.gate[i];
                 let x = raw.clamp(-CLAMP, CLAMP);
@@ -2865,23 +3627,56 @@ fn backprop(p: &[f32], w: &mut Work) {
             &c.n1[..n], &w.logits[..t * qkv_out], &mut w.dy[..n], D, qkv_out);
         rmsnorm_back(&p[o.norm1..o.norm1 + D], &mut g[o.norm1..o.norm1 + D], &c.hat1[..n], &c.rstd1, &w.dy[..n], &mut w.dx[..n]);
     }
-    for (i, &id) in w.idx.iter().enumerate() {
-        axpy(1.0, &w.dx[i * D..(i + 1) * D], &mut w.grad[EMB + id * D..EMB + (id + 1) * D]);
+    if gpu::embedding_accumulation_active() {
+        let scale = 1.0 / (BATCH * ACCUM_STEPS) as f32;
+        let _ = gpu::accumulate_embedding_gradient(&w.idx, &w.dx[..n], scale);
+    } else {
+        for (i, &id) in w.idx.iter().enumerate() {
+            axpy(1.0, &w.dx[i * D..(i + 1) * D], &mut w.grad[EMB + id * D..EMB + (id + 1) * D]);
+        }
     }
     w.stage_timings.backward += backward_started.elapsed().as_secs_f64();
+}
+
+
+fn host_gradient_ranges() -> Vec<(usize, usize)> {
+    let mut ranges = Vec::with_capacity(1 + N_LAYER * 4);
+    for layer in 0..N_LAYER {
+        let o = layout(layer);
+        ranges.push((o.norm1, o.norm1 + D));
+        ranges.push((o.qn, o.qn + HD));
+        ranges.push((o.kn, o.kn + HD));
+        ranges.push((o.norm2, o.norm2 + D));
+    }
+    ranges.push((LNF, LNF + D));
+    ranges
 }
 
 // === ADAM ===
 /// Adam с clipping по глобальной норме. Возвращает исходную норму градиента (до clipping).
 /// Bias correction считается через f64/exp_m1: без u64 -> i32 переполнения в powi(t).
+/// Adam with global-norm clipping. If decay ranges are supplied, decoupled weight
+/// decay is fused into the same parameter pass (Adam update, then decay per element).
 fn adam(p: &mut [f32], g: &[f32], m: &mut [f32], v: &mut [f32], t: u64, lr: f32) -> f64 {
-    let workers = optimizer_threads(g.len());
+    adam_internal(p, g, m, v, t, lr, None, 1.0)
+}
+
+fn adam_with_decay(p: &mut [f32], g: &[f32], m: &mut [f32], v: &mut [f32],
+    t: u64, lr: f32, decay_factor: f32) -> f64 {
+    let ranges = decay_ranges();
+    adam_internal(p, g, m, v, t, lr, Some(&ranges), decay_factor)
+}
+
+fn adam_internal(p: &mut [f32], g: &[f32], m: &mut [f32], v: &mut [f32],
+    t: u64, lr: f32, decay_ranges: Option<&[(usize, usize)]>, decay_factor: f32) -> f64 {
+    let len = p.len().min(g.len()).min(m.len()).min(v.len());
+    let workers = optimizer_threads(len);
     let norm_sq = if workers <= 1 {
-        g.iter().map(|x| (*x as f64) * (*x as f64)).sum::<f64>()
+        g[..len].iter().map(|x| (*x as f64) * (*x as f64)).sum::<f64>()
     } else {
-        let chunk = (g.len() + workers - 1) / workers;
+        let chunk = (len + workers - 1) / workers;
         std::thread::scope(|scope| {
-            let handles: Vec<_> = g.chunks(chunk).map(|part| {
+            let handles: Vec<_> = g[..len].chunks(chunk).map(|part| {
                 scope.spawn(move || part.iter().map(|x| (*x as f64) * (*x as f64)).sum::<f64>())
             }).collect();
             handles.into_iter().map(|h| h.join().expect("Adam norm worker panicked")).sum::<f64>()
@@ -2892,36 +3687,56 @@ fn adam(p: &mut [f32], g: &[f32], m: &mut [f32], v: &mut [f32], t: u64, lr: f32)
     let step = (t.max(1)) as f64;
     let bc1 = (-(step * (BETA1 as f64).ln()).exp_m1()) as f32;
     let bc2 = (-(step * (BETA2 as f64).ln()).exp_m1()) as f32;
-    if workers <= 1 {
-        for i in 0..p.len() {
-            let gi = (g[i] as f64 * clip) as f32;
-            m[i] = BETA1 * m[i] + (1.0 - BETA1) * gi;
-            v[i] = BETA2 * v[i] + (1.0 - BETA2) * gi * gi;
-            p[i] -= lr * (m[i] / bc1) / ((v[i] / bc2).sqrt() + EPS);
+
+    let update_chunk = |pc: &mut [f32], mc: &mut [f32], vc: &mut [f32],
+                        gc: &[f32], base: usize| {
+        let mut range_index = 0usize;
+        if let Some(ranges) = decay_ranges {
+            while range_index < ranges.len() && ranges[range_index].1 <= base {
+                range_index += 1;
+            }
         }
+        for i in 0..pc.len() {
+            let global_index = base + i;
+            if let Some(ranges) = decay_ranges {
+                while range_index < ranges.len() && ranges[range_index].1 <= global_index {
+                    range_index += 1;
+                }
+            }
+            let gi = (gc[i] as f64 * clip) as f32;
+            mc[i] = BETA1 * mc[i] + (1.0 - BETA1) * gi;
+            vc[i] = BETA2 * vc[i] + (1.0 - BETA2) * gi * gi;
+            pc[i] -= lr * (mc[i] / bc1) / ((vc[i] / bc2).sqrt() + EPS);
+            if let Some(ranges) = decay_ranges {
+                if range_index < ranges.len()
+                    && ranges[range_index].0 <= global_index
+                    && global_index < ranges[range_index].1 {
+                    pc[i] *= decay_factor;
+                }
+            }
+        }
+    };
+
+    if workers <= 1 {
+        update_chunk(&mut p[..len], &mut m[..len], &mut v[..len], &g[..len], 0);
     } else {
-        let chunk = (p.len() + workers - 1) / workers;
+        let chunk = (len + workers - 1) / workers;
         std::thread::scope(|scope| {
-            for (((pc, mc), vc), gc) in p.chunks_mut(chunk)
-                .zip(m.chunks_mut(chunk))
-                .zip(v.chunks_mut(chunk))
-                .zip(g.chunks(chunk)) {
-                scope.spawn(move || {
-                    for i in 0..pc.len() {
-                        let gi = (gc[i] as f64 * clip) as f32;
-                        mc[i] = BETA1 * mc[i] + (1.0 - BETA1) * gi;
-                        vc[i] = BETA2 * vc[i] + (1.0 - BETA2) * gi * gi;
-                        pc[i] -= lr * (mc[i] / bc1) / ((vc[i] / bc2).sqrt() + EPS);
-                    }
-                });
+            for (chunk_id, (((pc, mc), vc), gc)) in p[..len].chunks_mut(chunk)
+                .zip(m[..len].chunks_mut(chunk))
+                .zip(v[..len].chunks_mut(chunk))
+                .zip(g[..len].chunks(chunk)).enumerate() {
+                let base = chunk_id * chunk;
+                let update = &update_chunk;
+                scope.spawn(move || update(pc, mc, vc, gc, base));
             }
         });
     }
     norm
 }
 
-/// Weight decay только для матриц: векторы норм не трогаются
-fn decay(p: &mut [f32], k: f32) {
+/// Parameter ranges subject to decoupled weight decay. Norm vectors are excluded.
+fn decay_ranges() -> Vec<(usize, usize)> {
     let mut ranges = Vec::with_capacity(2 + N_LAYER * 2);
     ranges.push((EMB, layout(0).norm1));
     for l in 0..N_LAYER {
@@ -2930,30 +3745,14 @@ fn decay(p: &mut [f32], k: f32) {
         ranges.push((o.gate, o.end));
     }
     ranges.push((HEAD, TOTAL));
+    ranges
+}
 
-    let workers = optimizer_threads(p.len());
-    if workers <= 1 {
-        for (a, b) in ranges { p[a..b].iter_mut().for_each(|x| *x *= k); }
-        return;
+/// Reference implementation retained for the optimizer equivalence test.
+fn decay(p: &mut [f32], k: f32) {
+    for (a, b) in decay_ranges() {
+        p[a..b].iter_mut().for_each(|x| *x *= k);
     }
-
-    let chunk = (p.len() + workers - 1) / workers;
-    std::thread::scope(|scope| {
-        for (chunk_id, part) in p.chunks_mut(chunk).enumerate() {
-            let base = chunk_id * chunk;
-            let ranges_ref = &ranges;
-            scope.spawn(move || {
-                let end = base + part.len();
-                for &(a, b) in ranges_ref {
-                    let lo = a.max(base);
-                    let hi = b.min(end);
-                    if lo < hi {
-                        part[lo - base..hi - base].iter_mut().for_each(|x| *x *= k);
-                    }
-                }
-            });
-        }
-    });
 }
 
 struct Model {
@@ -3007,7 +3806,10 @@ fn prefill_kv(p: &[f32], tokens: &[usize], cache: &mut [KvLayer]) -> Vec<f32> {
 fn forward_token(p: &[f32], token: usize, position: usize,
     cache: &mut [KvLayer], rope_table: &[(f32, f32)]) -> Vec<f32> {
     let _ = gpu::sync_weights(p);
-    let mut x = p[EMB + token * D..EMB + (token + 1) * D].to_vec();
+    let mut x = vec![0.0f32; D];
+    if !gpu::embedding_lookup(p, &[token], &mut x) {
+        x.copy_from_slice(&p[EMB + token * D..EMB + (token + 1) * D]);
+    }
     let mut attn_state = vec![0.0f32; D];
     let scale = 1.0 / (HD as f32).sqrt();
 
@@ -3328,6 +4130,12 @@ impl Model {
         let mut workers: Vec<Work> = (0..BATCH).map(|_| Work::new(true)).collect();
         let mut total = zeros(TOTAL);
         let mut clock = Instant::now();
+        let source_schedule = if set.sft { Vec::new() } else { weighted_round_robin(&set.train_weights) };
+        if !set.sft && (source_schedule.is_empty() || set.train_domains.len() != data.len()
+            || set.train_weights.len() != data.len()) {
+            eprintln!("ошибка sampler: список доменов/весов не соответствует загруженным корпусам");
+            return false;
+        }
         let diagnostic_interval = std::env::var("VERTYSHKA_DIAGNOSTICS_EVERY")
             .ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(1).max(1);
         let best_path = if set.sft {
@@ -3379,32 +4187,44 @@ impl Model {
             }
             // Sampling depends on the global step, so resuming does not replay the initial windows.
             let mut sample_rng = Rng(self.t.wrapping_add(0x9e3779b97f4a7c15).max(1));
-            let mut turn = ((self.t % MEMORY_EVERY as u64) as usize * BATCH * ACCUM_STEPS) % MEMORY_EVERY;
-            total.fill(0.0);
+            let global_window_base = self.t.saturating_mul((BATCH * ACCUM_STEPS) as u64);
+            let mut sampled_windows = vec![0usize; data.len()];
+            let mut sampled_tokens = vec![0usize; data.len()];
+            let gpu_gradient_accumulation = match gpu::begin_gradient_accumulation() {
+                Ok(enabled) => enabled,
+                Err(error) => {
+                    eprintln!("\nНе удалось начать GPU gradient accumulation: {}. Обучение остановлено до изменения весов.", error);
+                    return false;
+                }
+            };
+            gpu::clear_host_grad(&mut total);
             let mut loss = 0.0;
             let mut backprop_seconds = 0.0f32;
+            let mut accumulation_seconds = 0.0f32;
             let gemm_seconds_before = gpu::gemm_seconds();
             let gemm_count_before = gpu::gemm_count();
             let kernel_seconds_before = gpu::kernel_seconds();
+            let pipeline_seconds_before = gpu::pipeline_seconds();
+            let pipeline_count_before = gpu::pipeline_count();
             let h2d_before = gpu::transfer_h2d_bytes();
             let d2h_before = gpu::transfer_d2h_bytes();
             let sync_before = gpu::stream_sync_count();
             let uploads_before = gpu::weight_upload_count();
             let linear_fallback_before = gpu::linear_cpu_fallback_count();
-            // Gradient accumulation: веса не обновляются между micro-окнами;
-            // один Work повторно используется, поэтому пик RAM почти не растёт.
+            let linear_backward_fallback_before = gpu::linear_backward_cpu_fallback_count();
+            // Matrix weight gradients are accumulated in VRAM; only RMSNorm host gradients
+            // are merged into the device buffer before Adam.
             for w in workers.iter_mut() { w.stage_timings.reset(); }
             for _micro in 0..ACCUM_STEPS {
                 for w in workers.iter_mut() {
-                    let slot = turn % MEMORY_EVERY;
-                    let src = if set.sft { 0 } else if data.len() > 2 && slot == MEMORY_EVERY - 1 {
-                        2
-                    } else if slot >= MEMORY_EVERY * 3 / 4 {
+                    let window_ordinal = sampled_windows.iter().sum::<usize>() as u64;
+                    let src = if set.sft {
                         0
                     } else {
-                        1
+                        source_schedule[((global_window_base + window_ordinal) % source_schedule.len() as u64) as usize]
                     };
-                    turn += 1;
+                    sampled_windows[src] += 1;
+                    sampled_tokens[src] += BLOCK;
                     let d = &data[src];
                     if let Some(mask) = set.train_masks.get(src).and_then(|m| m.as_deref()) {
                         let supervised = &set.sft_positions;
@@ -3420,24 +4240,35 @@ impl Model {
                 }
                 for (worker_id, w) in workers.iter_mut().enumerate() {
                     gpu::set_worker(worker_id);
+                    if gpu_gradient_accumulation {
+                        gpu::set_gradient_accumulation_source(w.grad.as_ptr());
+                    }
                     let backprop_started = Instant::now();
                     backprop(&self.p, w);
                     backprop_seconds += backprop_started.elapsed().as_secs_f32();
                     if gpu::execution_failed() {
                         eprintln!("\nCUDA операция завершилась ошибкой в строгом GPU-режиме. Optimizer step отменён; сохраняю последний корректный global step {}.", self.t);
+                        gpu::cancel_gradient_accumulation();
                         self.save_report();
                         return false;
                     }
-                    optimizer_axpy(1.0 / (BATCH * ACCUM_STEPS) as f32, &w.grad, &mut total);
+                    let accumulation_started = Instant::now();
+                    gpu::accumulate_host_grad(1.0 / (BATCH * ACCUM_STEPS) as f32, &w.grad, &mut total);
                     loss += w.loss / (BATCH * ACCUM_STEPS) as f32;
+                    accumulation_seconds += accumulation_started.elapsed().as_secs_f32();
                 }
             }
-            if !loss.is_finite() || !optimizer_all_finite(&total) {
+            let finite_check_started = Instant::now();
+            let finite_ok = loss.is_finite()
+                && (gpu::optimizer_available() || optimizer_all_finite(&total));
+            let finite_check_seconds = finite_check_started.elapsed().as_secs_f32();
+            if !finite_ok {
                 eprintln!("\nloss взорвался, уменьши LR (веса после этого шага не менялись)");
+                gpu::cancel_gradient_accumulation();
                 self.save_report();
                 return false;
             }
-            self.t += 1;
+            let next_t = self.t.saturating_add(1);
             // Pretraining использует глобальный график; SFT — отдельный меньший LR
             // с коротким warmup и cosine decay по длине текущей fine-tuning сессии.
             let lr = if set.sft {
@@ -3445,36 +4276,62 @@ impl Model {
                 let cosine = 0.1 + 0.45 * (1.0 + (std::f32::consts::PI * progress).cos());
                 SFT_LR * (step as f32 / SFT_WARMUP).min(1.0) * cosine
             } else {
-                let progress = (self.t as f32 / PLAN_STEPS).min(1.0);
+                let progress = (next_t as f32 / PLAN_STEPS).min(1.0);
                 let cosine = 0.1 + 0.45 * (1.0 + (std::f32::consts::PI * progress).cos());
                 LR * (self.t as f32 / WARMUP).min(1.0) * cosine
             };
             let optimizer_started = Instant::now();
-            let grad_norm = adam(&mut self.p, &total, &mut self.m, &mut self.v, self.t, lr);
-            decay(&mut self.p, 1.0 - lr * WEIGHT_DECAY);
+            let (grad_norm, gpu_adam) = match gpu::adam_with_decay(
+                &mut self.p, &total, &mut self.m, &mut self.v,
+                next_t, lr, 1.0 - lr * WEIGHT_DECAY) {
+                Ok(Some(norm)) => (norm, true),
+                Ok(None) => (adam_with_decay(&mut self.p, &total, &mut self.m, &mut self.v,
+                    next_t, lr, 1.0 - lr * WEIGHT_DECAY), false),
+                Err(e) => {
+                    eprintln!("\nGPU Adam завершился ошибкой: {}. Обучение остановлено; global step {} не засчитан. Последний checkpoint не перезаписываю.", e, self.t);
+                    return false;
+                }
+            };
             let optimizer_seconds = optimizer_started.elapsed().as_secs_f32();
-            gpu::invalidate_weights();
+            if !gpu_adam {
+                gpu::invalidate_weights();
+            }
+            self.t = next_t;
             self.loss = loss;
             let step_seconds = clock.elapsed().as_secs_f32().max(1e-6);
             let tokens_per_second = (BATCH * ACCUM_STEPS * BLOCK) as f32 / step_seconds;
             let gemm_seconds = (gpu::gemm_seconds() - gemm_seconds_before).max(0.0);
             let gemm_calls = gpu::gemm_count().saturating_sub(gemm_count_before);
             let kernel_seconds = (gpu::kernel_seconds() - kernel_seconds_before).max(0.0);
+            let pipeline_seconds = (gpu::pipeline_seconds() - pipeline_seconds_before).max(0.0);
+            let pipeline_calls = gpu::pipeline_count().saturating_sub(pipeline_count_before);
             let h2d_mib = gpu::transfer_h2d_bytes().saturating_sub(h2d_before) as f64 / (1024.0 * 1024.0);
             let d2h_mib = gpu::transfer_d2h_bytes().saturating_sub(d2h_before) as f64 / (1024.0 * 1024.0);
             let stream_syncs = gpu::stream_sync_count().saturating_sub(sync_before);
             let weight_uploads = gpu::weight_upload_count().saturating_sub(uploads_before);
             let linear_fallbacks = gpu::linear_cpu_fallback_count().saturating_sub(linear_fallback_before);
-            let backprop_cpu_estimate = (backprop_seconds - gemm_seconds - kernel_seconds).max(0.0);
+            let linear_backward_fallbacks = gpu::linear_backward_cpu_fallback_count().saturating_sub(linear_backward_fallback_before);
+            let backprop_cpu_estimate = (backprop_seconds - gemm_seconds - kernel_seconds - pipeline_seconds).max(0.0);
             let stages = &workers[0].stage_timings;
-            eprintln!("step {}/{} (global {}) loss {:.4} grad_norm {:.3e}  {:.1} с/шаг  {:.0} токенов/с  backprop {:.2} с (forward {:.2}; attention fwd {:.2}; FFN {:.2}; backward {:.2}; attention bwd {:.2}; CE {:.2}; GEMM+sync {:.2}; CUDA kernels {:.2}; CPU/прочее ~{:.2}; {} GEMM)  Adam+decay {:.2} с  CPU threads={}",
+            eprintln!("step {}/{} (global {}) loss {:.4} grad_norm {:.3e}  {:.1} с/шаг  {:.0} токенов/с  backprop {:.2} с (forward {:.2}; attention fwd {:.2}; FFN {:.2}; backward {:.2}; attention bwd {:.2}; CE {:.2}; GEMM+sync {:.2}; CUDA kernels/transfer wrappers {:.2}; fused GPU pipelines {:.2}/{}; CPU/прочее ~{:.2}; {} GEMM)  Adam+decay({}) {:.2} с [dW+embedding accumulation {}; host_grad sparse {}; accum {:.2}; finite {:.2}] CPU threads={}",
                 step, steps, self.t, loss, grad_norm, step_seconds, tokens_per_second,
                 backprop_seconds, stages.forward, stages.attention_forward, stages.ffn_forward, stages.backward,
                 stages.attention_backward, stages.cross_entropy, gemm_seconds, kernel_seconds,
-                backprop_cpu_estimate, gemm_calls, optimizer_seconds, optimizer_threads(TOTAL));
+                pipeline_seconds, pipeline_calls, backprop_cpu_estimate, gemm_calls,
+                if gpu_adam { "CUDA" } else { "CPU" }, optimizer_seconds,
+                if gpu_gradient_accumulation { "CUDA" } else { "CPU" },
+                if gpu_gradient_accumulation { "RMSNorm-only" } else { "dense CPU" },
+                accumulation_seconds, finite_check_seconds, optimizer_threads(TOTAL));
             if step == 1 || step % diagnostic_interval == 0 || step == steps {
-                eprintln!("GPU_IO: H2D {:.1} MiB | D2H {:.1} MiB | stream_sync {} | weight_uploads {} | linear_CPU_fallbacks {}",
-                    h2d_mib, d2h_mib, stream_syncs, weight_uploads, linear_fallbacks);
+                eprintln!("GPU_IO: H2D {:.1} MiB | D2H {:.1} MiB | stream_sync {} | weight_uploads {} | linear_CPU_fallbacks fwd={} bwd={}",
+                    h2d_mib, d2h_mib, stream_syncs, weight_uploads, linear_fallbacks, linear_backward_fallbacks);
+                if !set.sft {
+                    let domains = set.train_domains.iter().enumerate().map(|(i, name)| {
+                        format!("{}={} windows/{} tokens (weight {})", name, sampled_windows[i],
+                            sampled_tokens[i], set.train_weights[i])
+                    }).collect::<Vec<_>>().join("; ");
+                    eprintln!("DOMAIN_WINDOWS global_step={} {}", self.t, domains);
+                }
             }
             if step % CHECKPOINT_EVERY == 0 {
                 if !self.save_report() { return false; }
@@ -3707,7 +4564,7 @@ impl Model {
         if value.is_finite() { Some(value) } else { None }
     }
 
-    fn save_best_checkpoint(&self, path: &str, metric_path: &str, metric: f32) -> io::Result<bool> {
+    fn save_best_checkpoint(&mut self, path: &str, metric_path: &str, metric: f32) -> io::Result<bool> {
         if !metric.is_finite() {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "best validation metric is not finite"));
         }
@@ -3717,6 +4574,12 @@ impl Model {
             }
         }
 
+        gpu::sync_model_weights(&mut self.p).map_err(|e| {
+            io::Error::new(io::ErrorKind::Other, format!("не удалось синхронизировать GPU weights перед best-checkpoint: {}", e))
+        })?;
+        gpu::sync_optimizer_state(&mut self.m, &mut self.v).map_err(|e| {
+            io::Error::new(io::ErrorKind::Other, format!("не удалось синхронизировать GPU Adam state перед best-checkpoint: {}", e))
+        })?;
         // Keep one known-good previous-best copy; never overwrite that backup.
         if std::path::Path::new(path).is_file() {
             let backup = format!("{}.previous.bin", path);
@@ -3732,7 +4595,15 @@ impl Model {
         Ok(true)
     }
 
-    fn save_report(&self) -> bool {
+    fn save_report(&mut self) -> bool {
+        if let Err(e) = gpu::sync_model_weights(&mut self.p) {
+            eprintln!("\nне удалось синхронизировать GPU weights перед checkpoint: {}", e);
+            return false;
+        }
+        if let Err(e) = gpu::sync_optimizer_state(&mut self.m, &mut self.v) {
+            eprintln!("\nне удалось синхронизировать GPU Adam state перед checkpoint: {}", e);
+            return false;
+        }
         match self.save(BRAIN) {
             Ok(()) => true,
             Err(e) => {
@@ -3782,6 +4653,7 @@ impl Model {
         // load() may replace RAM weights after early stopping. Force the next GEMM
         // to upload this exact checkpoint instead of reusing the previous VRAM copy.
         gpu::invalidate_weights();
+        gpu::invalidate_optimizer_state();
         true
     }
 }
@@ -3922,10 +4794,41 @@ fn repeat_to_window(mut v: Vec<u16>) -> Vec<u16> {
 struct Data {
     train: Vec<Vec<u16>>,
     train_masks: Vec<Option<Vec<u8>>>, // Some(mask): 1 только на target-токенах assistant
+    train_domains: Vec<String>,
+    train_weights: Vec<usize>,
     sft_positions: Vec<u32>,
     val: Vec<(String, Vec<u16>)>,
     val_masks: Vec<Option<Vec<u8>>>,
     sft: bool,
+}
+
+fn weighted_round_robin(weights: &[usize]) -> Vec<usize> {
+    if weights.is_empty() { return Vec::new(); }
+    let normalized: Vec<usize> = weights.iter().map(|&w| w.max(1)).collect();
+    let total: usize = normalized.iter().sum();
+    let mut current = vec![0isize; normalized.len()];
+    let mut schedule = Vec::with_capacity(total);
+    for _ in 0..total {
+        let mut selected = 0usize;
+        for i in 0..normalized.len() {
+            current[i] += normalized[i] as isize;
+            if current[i] > current[selected] { selected = i; }
+        }
+        current[selected] -= total as isize;
+        schedule.push(selected);
+    }
+    schedule
+}
+
+fn pretraining_weight(bytes: u64, normal_weight: usize) -> usize {
+    if bytes < MIN_CORPUS { 1 } else { normal_weight.max(1) }
+}
+
+fn weighted_source_for_window(weights: &[usize], global_window: u64) -> Option<usize> {
+    let schedule = weighted_round_robin(weights);
+    if schedule.is_empty() { None } else {
+        Some(schedule[(global_window % schedule.len() as u64) as usize])
+    }
 }
 
 fn load_data(rust_file: Option<&str>) -> Option<Data> {
@@ -3957,38 +4860,47 @@ fn load_data(rust_file: Option<&str>) -> Option<Data> {
         }
     }
     let mut train: Vec<Vec<u16>> = Vec::with_capacity(sources.len() + 1);
+    let mut train_domains = Vec::with_capacity(sources.len() + 1);
+    let mut train_weights = Vec::with_capacity(sources.len() + 1);
     let mut val: Vec<(String, Vec<u16>)> = Vec::new();
-    for (label, path) in sources {
+    for (source_index, (label, path)) in sources.iter().enumerate() {
+        let bytes = fs::metadata(path).map(|meta| meta.len()).unwrap_or(0);
         let mut tokens = read_tokens(path);
         if tokens.is_empty() {
             println!("корпус {} не дал токенов: {}", label, path);
             return None;
         }
         let count = tokens.len();
-        let cut = count / 50;
-        if cut > BLOCK * 4 {
+        // Keep one full validation window when a corpus can still retain
+        // one full training window. Do not reserve a useless 2% fragment.
+        let cut = (count / 50).max(BLOCK + 1);
+        if cut > BLOCK && count.saturating_sub(cut) > BLOCK {
             let held_out = tokens.split_off(count - cut);
-            val.push((label.to_string(), held_out));
+            val.push(((*label).to_string(), held_out));
+            println!("Validation {}: {} токенов; train после split: {}", label, cut, count - cut);
         } else {
-            println!("validation для {} отключена: корпус пока слишком мал для независимого окна", label);
+            println!("validation для {} отключена: {} токенов недостаточно для двух независимых окон по {}; требуется больше {}",
+                label, count, BLOCK + 1, (BLOCK + 1) * 2);
         }
         println!("Корпус {}: {} train-токенов", label, tokens.len());
         train.push(repeat_to_window(tokens));
+        train_domains.push((*label).to_string());
+        train_weights.push(pretraining_weight(bytes, PRETRAIN_DOMAIN_WEIGHTS[source_index]));
     }
     if let Ok(mem) = fs::read_to_string(MEMORY) {
         if !mem.trim().is_empty() {
             let memory_tokens: Vec<u16> = encode(&mem).iter().map(|&i| i as u16).collect();
-            if memory_tokens.len() >= BLOCK + 1 {
-                train.push(memory_tokens);
-            } else {
-                println!("memory.txt пока слишком короткий для отдельного окна обучения; он сохранён, но пока не используется");
+            if !memory_tokens.is_empty() {
+                train.push(repeat_to_window(memory_tokens));
+                train_domains.push("memory".to_string());
+                train_weights.push(1);
             }
         }
     }
     let train_masks = vec![None; train.len()];
     let val_masks = vec![None; val.len()];
-    println!("Активны 5 доменов: Rust, русский, агент, математика, английский.");
-    Some(Data { train, train_masks, sft_positions: Vec::new(), val, val_masks, sft: false })
+    println!("Sampler domains/weights: {:?}", train_domains.iter().zip(&train_weights).collect::<Vec<_>>());
+    Some(Data { train, train_masks, train_domains, train_weights, sft_positions: Vec::new(), val, val_masks, sft: false })
 }
 
 /// Окно: вход d[start..start+BLOCK], цель сдвинута на 1
@@ -4294,6 +5206,8 @@ fn load_sft_data(path: &str) -> Option<Data> {
     Some(Data {
         train: vec![train_tokens],
         train_masks: vec![Some(train_mask)],
+        train_domains: vec!["SFT".to_string()],
+        train_weights: vec![1],
         sft_positions,
         val,
         val_masks,
@@ -5120,8 +6034,127 @@ fn t_model() -> bool {
     shape && grad && w.loss.is_finite()
 }
 
+fn t_weighted_sampler() -> bool {
+    let weights = [20usize, 20, 8, 8, 8];
+    let schedule = weighted_round_robin(&weights);
+    if schedule.len() != 64 { return false; }
+    let mut counts = [0usize; 5];
+    for &source in &schedule {
+        if source >= counts.len() { return false; }
+        counts[source] += 1;
+    }
+    counts == weights
+        && (0..schedule.len() as u64).all(|step| {
+            weighted_source_for_window(&weights, step) == Some(schedule[step as usize])
+                && weighted_source_for_window(&weights, step + 64) == Some(schedule[step as usize])
+        })
+}
+
+fn t_sampler_small_and_memory() -> bool {
+    let weights = [20usize, 20, 8, 8, 8];
+    let effective: Vec<usize> = weights.iter().enumerate()
+        .map(|(i, &weight)| pretraining_weight(
+            if i < 2 { MIN_CORPUS } else { 16 * 1024 }, weight))
+        .chain(std::iter::once(1usize)) // connected memory.txt
+        .collect();
+    if effective != [20, 20, 1, 1, 1, 1] { return false; }
+    let schedule = weighted_round_robin(&effective);
+    schedule.len() == 44 && schedule.iter().any(|&source| source == 5)
+}
+
+fn t_adam_fused_decay() -> bool {
+    let (mut reference_p, mut reference_m, mut reference_v) =
+        (vec![0.5f32; 12], vec![0.01f32; 12], vec![0.02f32; 12]);
+    let (mut fused_p, mut fused_m, mut fused_v) =
+        (reference_p.clone(), reference_m.clone(), reference_v.clone());
+    let grad: Vec<f32> = (0..12).map(|i| (i as f32 - 5.0) * 0.03).collect();
+    let ranges = [(0usize, 3usize), (7, 12)];
+    let factor = 0.997;
+    let norm_a = adam(&mut reference_p, &grad, &mut reference_m, &mut reference_v, 17, 0.0003);
+    for &(a, b) in &ranges { reference_p[a..b].iter_mut().for_each(|x| *x *= factor); }
+    let norm_b = adam_internal(&mut fused_p, &grad, &mut fused_m, &mut fused_v,
+        17, 0.0003, Some(&ranges), factor);
+    (norm_a - norm_b).abs() < 1e-12
+        && reference_p.iter().zip(&fused_p).all(|(a,b)| a.to_bits() == b.to_bits())
+        && reference_m.iter().zip(&fused_m).all(|(a,b)| a.to_bits() == b.to_bits())
+        && reference_v.iter().zip(&fused_v).all(|(a,b)| a.to_bits() == b.to_bits())
+}
+
+#[derive(Debug, Default)]
+struct TokenizerDomainStats {
+    bytes: usize,
+    text_tokens: usize,
+    merge_tokens: usize,
+    unique_merges: usize,
+}
+
+fn tokenizer_domain_stats_from_ids(bytes: usize, ids: &[u16]) -> TokenizerDomainStats {
+    let mut used_merges = HashSet::new();
+    let mut text_tokens = 0usize;
+    let mut merge_tokens = 0usize;
+    for &token in ids {
+        let id = token as usize;
+        if id >= BYTE_BASE { text_tokens += 1; }
+        if id >= MERGE_BASE {
+            merge_tokens += 1;
+            used_merges.insert(id);
+        }
+    }
+    TokenizerDomainStats { bytes, text_tokens, merge_tokens, unique_merges: used_merges.len() }
+}
+
+fn tokenizer_domain_stats(tok: &Bpe, text: &str) -> TokenizerDomainStats {
+    let ids: Vec<u16> = tok.encode(text).into_iter().map(|id| id as u16).collect();
+    tokenizer_domain_stats_from_ids(text.len(), &ids)
+}
+
+fn print_tokenizer_domain_report() -> bool {
+    println!("MorphBPE v6 domain report; vocabulary unchanged; BPE training sources remain rus_corpus.txt + rust_corpus.txt.");
+    let mut all_ok = true;
+    for (name, path) in [
+        ("Rust", "rust_corpus.txt"),
+        ("русский", "rus_corpus.txt"),
+        ("агент", "agent_corpus.txt"),
+        ("математика", "math_corpus.txt"),
+        ("английский", "eng_corpus.txt"),
+    ] {
+        match fs::metadata(path) {
+            Ok(meta) if meta.is_file() && meta.len() > 0 => {
+                let ids = read_tokens(path);
+                let stats = tokenizer_domain_stats_from_ids(meta.len() as usize, &ids);
+                let bytes_per_token = if stats.text_tokens == 0 { 0.0 } else {
+                    stats.bytes as f64 / stats.text_tokens as f64
+                };
+                let merge_share = if stats.text_tokens == 0 { 0.0 } else {
+                    100.0 * stats.merge_tokens as f64 / stats.text_tokens as f64
+                };
+                println!("TOKENIZER_DOMAIN {}: bytes={} text_tokens={} bytes/token={:.3} merge_tokens={} merge_share={:.1}% unique_merges={}/{}",
+                    name, stats.bytes, stats.text_tokens, bytes_per_token, stats.merge_tokens,
+                    merge_share, stats.unique_merges, VOCAB - MERGE_BASE);
+            }
+            Ok(_) => {
+                eprintln!("TOKENIZER_DOMAIN {}: unavailable {} (empty or not a file)", name, path);
+                all_ok = false;
+            }
+            Err(e) => {
+                eprintln!("TOKENIZER_DOMAIN {}: unavailable {} ({})", name, path, e);
+                all_ok = false;
+            }
+        }
+    }
+    all_ok
+}
+
+fn t_tokenizer_domain_stats() -> bool {
+    let stats = tokenizer_domain_stats(bpe(), "ab ab");
+    stats.bytes == 5
+        && stats.text_tokens > 0
+        && stats.merge_tokens <= stats.text_tokens
+        && stats.unique_merges <= stats.merge_tokens
+}
+
 fn self_test() -> bool {
-    let tests: [(&str, fn() -> bool); 22] = [
+    let tests: [(&str, fn() -> bool); 26] = [
         ("tokenizer", t_tokenizer), ("generation tokens", t_generation_tokens), ("pre-tokenizer bounds", t_pre_tokenizer),
         ("parameter count", t_parameter_count), ("50M->100M padding copy", t_padded_matrix_copy), ("morph", t_morph),
         ("rmsnorm", t_rmsnorm), ("rope", t_rope), ("softmax", t_softmax),
@@ -5133,6 +6166,10 @@ fn self_test() -> bool {
         ("checkpoint source filename guard", t_checkpoint_source_name_guard), ("FULL GGUF manifest", t_full_gguf_manifest),
         ("KV cache equivalence", t_kv_cache_equivalence),
         ("training quality review schedule", t_quality_review_schedule),
+        ("weighted sampler exact ratios and resume", t_weighted_sampler),
+        ("small corpus weight cap and memory weight", t_sampler_small_and_memory),
+        ("Adam+weight-decay fused equivalence", t_adam_fused_decay),
+        ("tokenizer domain stats", t_tokenizer_domain_stats),
         ("attention forward+backward", t_attention),
     ];
     let mut all = true;
@@ -5176,6 +6213,10 @@ mod tests {
     #[test] fn full_gguf_tensor_manifest_covers_all_weights() { assert!(t_full_gguf_manifest()); }
     #[test] fn kv_cache_equivalence() { assert!(t_kv_cache_equivalence()); }
     #[test] fn training_quality_review_schedule() { assert!(t_quality_review_schedule()); }
+    #[test] fn weighted_sampler_exact_ratios_and_resume() { assert!(t_weighted_sampler()); }
+    #[test] fn sampler_small_corpus_and_memory_weight() { assert!(t_sampler_small_and_memory()); }
+    #[test] fn adam_weight_decay_fused_equivalence() { assert!(t_adam_fused_decay()); }
+    #[test] fn tokenizer_domain_stats_report() { assert!(t_tokenizer_domain_stats()); }
     #[test] fn attention() { assert!(t_attention()); }
     #[test] fn api_requires_loopback_host_and_rejects_origin() {
         assert!(local_request_headers_allowed("POST /health HTTP/1.1\r\nHost: 127.0.0.1:8000\r\n\r\n"));
@@ -5928,6 +6969,7 @@ fn cuda_kernel_self_test() -> Result<(), String> {
     if !gpu::kernels_available() {
         return Err("native CUDA kernel library не загружена".to_string());
     }
+    gpu::optimizer_ops_self_test()?;
 
     // Global causal softmax and its derivative.
     let (rows, seq, scale) = (11usize, 23usize, 0.17f32);
@@ -6414,6 +7456,10 @@ fn main() {
         }
     }
     init_tokenizer();
+    if args.iter().any(|arg| arg == "--tokenizer-report") {
+        if !print_tokenizer_domain_report() { std::process::exit(2); }
+        return;
+    }
     let mode = if POCKET { "POCKET" } else { "FULL" };
     println!("Модель {}: {} параметров ({:.3} млн)", mode, TOTAL, TOTAL as f64 / 1_000_000.0);
     println!("Конфигурация: {}; архитектура: {} слоёв × {} прохода с общими весами; D={}, F={}, Q/KV={}/{}, vocab={}, контекст={}",
@@ -6422,7 +7468,8 @@ fn main() {
     println!("Важно: LOOP повторно использует те же веса и не умножает число параметров.");
     println!("Контекст 2048; FULL хранит локальные attention-строки компактно (32 позиции).");
     println!("Обучение: micro-batch={} × accumulation={} окон, effective={} токенов/optimizer step; LR={}, warmup={}, cosine-план={} шагов; CPU optimizer threads={}", BATCH, ACCUM_STEPS, BATCH * ACCUM_STEPS * BLOCK, LR, WARMUP, PLAN_STEPS, optimizer_threads(TOTAL));
-    println!("Early stopping: patience={} validation-проверок, min_delta={}; memory sampling: 1/{}", EARLY_STOP_PATIENCE, EARLY_STOP_MIN_DELTA, MEMORY_EVERY);
+    println!("Early stopping: patience={} validation-проверок, min_delta={}; sampler weights Rust/RU/Agent/Math/EN={:?}; tiny corpora and memory use weight 1",
+        EARLY_STOP_PATIENCE, EARLY_STOP_MIN_DELTA, PRETRAIN_DOMAIN_WEIGHTS);
     println!("BPE: словарь {} (спец 6 + байты 256 + merges {})", VOCAB, bpe().merges.len());
     match gpu::name() {
         Some(n) => println!("CUDA/cuBLAS GPU: {}", n),

@@ -59,7 +59,6 @@ if (-not (Test-Path $guiSource)) { throw "Не найден $guiSource" }
 
 $sftResource = Join-Path $PSScriptRoot 'sft.example.jsonl'
 $updaterResource = Join-Path $PSScriptRoot 'Update_Vertyshka_AI.ps1'
-$projectManagerResource = Join-Path $PSScriptRoot 'Project_Manager.ps1'
 
 # Embed build metadata so release installs can detect newer GitHub builds.
 $buildInfoResource = Join-Path ([System.IO.Path]::GetTempPath()) ("VertyshkaBuildInfo-" + $PID.ToString() + ".txt")
@@ -81,14 +80,14 @@ if ($gitCommand) {
 }
 Set-Content -LiteralPath $buildInfoResource -Value @("run=$buildNumber", "sha=$commitId") -Encoding Ascii
 
-foreach ($resourcePath in @($sftResource, $updaterResource, $projectManagerResource, $buildInfoResource)) {
+foreach ($resourcePath in @($sftResource, $updaterResource, $buildInfoResource)) {
     if (-not (Test-Path -LiteralPath $resourcePath -PathType Leaf)) {
         Remove-Item -LiteralPath $buildInfoResource -Force -ErrorAction SilentlyContinue
         throw "Не найден встраиваемый ресурс: $resourcePath"
     }
 }
 
-& $csc /nologo /target:winexe /platform:x64 /codepage:65001 "/out:$guiExe" "/resource:$engineExe,VertyshkaEngine" "/resource:$kernelDll,VertyshkaCudaKernels" "/resource:$sftResource,VertyshkaSftExample" "/resource:$updaterResource,VertyshkaUpdater" "/resource:$projectManagerResource,VertyshkaProjectManager" "/resource:$buildInfoResource,VertyshkaBuildInfo" /reference:System.dll /reference:System.Core.dll /reference:System.Drawing.dll /reference:System.Windows.Forms.dll $guiSource
+& $csc /nologo /target:winexe /platform:x64 /codepage:65001 "/out:$guiExe" "/resource:$engineExe,VertyshkaEngine" "/resource:$kernelDll,VertyshkaCudaKernels" "/resource:$sftResource,VertyshkaSftExample" "/resource:$updaterResource,VertyshkaUpdater" "/resource:$buildInfoResource,VertyshkaBuildInfo" /reference:System.dll /reference:System.Core.dll /reference:System.Drawing.dll /reference:System.Windows.Forms.dll $guiSource
 $compileExitCode = $LASTEXITCODE
 Remove-Item -LiteralPath $buildInfoResource -Force -ErrorAction SilentlyContinue
 if ($compileExitCode -ne 0 -or -not (Test-Path $guiExe)) {

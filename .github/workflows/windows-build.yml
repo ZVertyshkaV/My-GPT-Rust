@@ -105,6 +105,15 @@ jobs:
               $hash = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLowerInvariant()
               Write-Host "$name : $((Get-Item -LiteralPath $file).Length) bytes SHA256=$hash"
           }
+          foreach ($name in @('agent_corpus.txt', 'math_corpus.txt', 'eng_corpus.txt')) {
+              $source = Join-Path $PWD $name
+              if (-not (Test-Path -LiteralPath $source -PathType Leaf) -or (Get-Item -LiteralPath $source).Length -eq 0) {
+                  throw "Required starter domain corpus is missing or empty: $name"
+              }
+              Copy-Item -LiteralPath $source -Destination (Join-Path $corpusRoot $name) -Force
+              $hash = (Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash.ToLowerInvariant()
+              Write-Host "$name : $((Get-Item -LiteralPath $source).Length) bytes SHA256=$hash (small seed gets sampler weight 1)"
+          }
           $licenseRoot = Join-Path $corpusRoot 'source-licenses'
           New-Item -ItemType Directory -Force -Path $licenseRoot | Out-Null
           $licenseNames = @('LICENSE', 'LICENSE.md', 'LICENSE-MIT', 'LICENSE-APACHE', 'COPYING', 'NOTICE', 'README.md', 'info.csv')
@@ -205,10 +214,10 @@ jobs:
           $dist = Join-Path $PWD 'dist'
           New-Item -ItemType Directory -Force -Path $dist | Out-Null
           $corpusRoot = Join-Path $dist 'corpus'
-          foreach ($corpusName in @('rus_corpus.txt', 'rust_corpus.txt')) {
+          foreach ($corpusName in @('rus_corpus.txt', 'rust_corpus.txt', 'agent_corpus.txt', 'math_corpus.txt', 'eng_corpus.txt')) {
               $corpusFile = Join-Path $corpusRoot $corpusName
-              if (-not (Test-Path -LiteralPath $corpusFile -PathType Leaf)) {
-                  throw "Required first-run training corpus is missing: $corpusFile"
+              if (-not (Test-Path -LiteralPath $corpusFile -PathType Leaf) -or (Get-Item -LiteralPath $corpusFile).Length -eq 0) {
+                  throw "Required first-run training corpus is missing or empty: $corpusFile"
               }
           }
 
@@ -253,15 +262,14 @@ jobs:
               $guiPath = Join-Path $package 'Vertyshka_AI.exe'
               $sftResource = Join-Path $PWD 'sft.example.jsonl'
               $updaterResource = Join-Path $PWD 'Update_Vertyshka_AI.ps1'
-              $projectManagerResource = Join-Path $PWD 'Project_Manager.ps1'
               $buildInfoResource = Join-Path $env:RUNNER_TEMP 'vertyshka-build-info.txt'
               Set-Content -LiteralPath $buildInfoResource -Value @("run=$env:GITHUB_RUN_NUMBER", "sha=$env:GITHUB_SHA") -Encoding Ascii
-              foreach ($resourcePath in @($sftResource, $updaterResource, $projectManagerResource, $buildInfoResource)) {
+              foreach ($resourcePath in @($sftResource, $updaterResource, $buildInfoResource)) {
                   if (-not (Test-Path -LiteralPath $resourcePath -PathType Leaf)) {
                       throw "Required embedded resource is missing: $resourcePath"
                   }
               }
-              & $csc /nologo /target:winexe /platform:x64 /codepage:65001 "/out:$guiPath" "/resource:$enginePath,VertyshkaEngine" "/resource:$kernelDll,VertyshkaCudaKernels" "/resource:$sftResource,VertyshkaSftExample" "/resource:$updaterResource,VertyshkaUpdater" "/resource:$projectManagerResource,VertyshkaProjectManager" "/resource:$buildInfoResource,VertyshkaBuildInfo" /reference:System.dll /reference:System.Core.dll /reference:System.Drawing.dll /reference:System.Windows.Forms.dll .\GPT_Desktop.cs
+              & $csc /nologo /target:winexe /platform:x64 /codepage:65001 "/out:$guiPath" "/resource:$enginePath,VertyshkaEngine" "/resource:$kernelDll,VertyshkaCudaKernels" "/resource:$sftResource,VertyshkaSftExample" "/resource:$updaterResource,VertyshkaUpdater" "/resource:$buildInfoResource,VertyshkaBuildInfo" /reference:System.dll /reference:System.Core.dll /reference:System.Drawing.dll /reference:System.Windows.Forms.dll .\GPT_Desktop.cs
               if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $guiPath)) {
                   throw "$mode Vertyshka_AI.exe build with embedded engine failed."
               }
@@ -279,7 +287,7 @@ jobs:
                   if (-not (Test-Path -LiteralPath $file)) { throw "Required package file is missing: $file" }
                   Copy-Item -LiteralPath $file -Destination $package
               }
-              foreach ($corpusName in @('rus_corpus.txt', 'rust_corpus.txt')) {
+              foreach ($corpusName in @('rus_corpus.txt', 'rust_corpus.txt', 'agent_corpus.txt', 'math_corpus.txt', 'eng_corpus.txt')) {
                   Copy-Item -LiteralPath (Join-Path $corpusRoot $corpusName) -Destination $package
               }
               Copy-Item -LiteralPath (Join-Path $corpusRoot 'source-licenses') -Destination $package -Recurse -Force
