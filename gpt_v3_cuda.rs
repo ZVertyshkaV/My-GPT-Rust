@@ -6061,7 +6061,7 @@ fn main() {
     }
     if gpu::strict_cuda() && !gpu::kernels_available() {
         eprintln!("ОШИБКА: native CUDA kernels обязательны, но не загружены. Обучение не запущено; проверь nvcc и VERTYSHKA_CUDA_KERNELS.");
-        return;
+        std::process::exit(1);
     }
     if args.iter().any(|a| a == "--cuda-self-test") {
         match cuda_kernel_self_test() {
