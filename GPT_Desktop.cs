@@ -1252,14 +1252,9 @@ namespace GPTDesktop
                 if (model100m)
                 {
                     string targetCheckpoint = Path.Combine(baseDir, CheckpointName);
-                    string sourceCheckpoint = Path.Combine(baseDir, "brain_v6_full.bin");
-                    if (!File.Exists(targetCheckpoint) && File.Exists(sourceCheckpoint))
+                    if (!File.Exists(targetCheckpoint))
                     {
-                        psi.Arguments += " --import-v6-checkpoint brain_v6_full.bin";
-                    }
-                    else if (!File.Exists(targetCheckpoint))
-                    {
-                        AppendConsole("Checkpoint 100M не найден. Создаю новую модель; после загрузки движка начнётся первое raw pretraining до global step 50 000.", TextMuted);
+                        AppendConsole("Checkpoint 100M не найден. Создаю модель с нуля; сначала Rust построит MorphBPE v6 из корпусов, затем начнётся raw pretraining до global step 50 000.", TextMuted);
                     }
                 }
                 psi.WorkingDirectory = baseDir;
@@ -1775,7 +1770,7 @@ namespace GPTDesktop
             else
             {
                 checkpointInfo.Text = model100m
-                    ? "100M checkpoint не найден. Для первого переноса нужен brain_v6_full.bin (50M FULL)."
+                    ? "100M checkpoint не найден. Новая модель будет создана после подготовки MorphBPE v6."
                     : "Checkpoint пока не найден. Новый будет создан после первых шагов обучения.";
                 checkpointInfo.ForeColor = model100m ? Color.FromArgb(226, 179, 111) : TextMuted;
             }
