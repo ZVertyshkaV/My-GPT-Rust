@@ -4605,8 +4605,9 @@ fn t_kv_cache_equivalence() -> bool {
 
     let rope = rope_table(CTX);
     let mut sequence = prompt;
+    let mut actual = Vec::new();
     for &next_token in &additions {
-        let _ = forward_token(&p, next_token, sequence.len(), &mut cache, &rope);
+        actual = forward_token(&p, next_token, sequence.len(), &mut cache, &rope);
         sequence.push(next_token);
     }
 
@@ -4615,7 +4616,13 @@ fn t_kv_cache_equivalence() -> bool {
     forward(&p, &mut reference);
     let t = reference.idx.len();
     let expected = &reference.logits[(t - 1) * VOCAB..t * VOCAB];
-    let mut actual_ok = expected.iter().all(|x| x.is_finite());
+    let logits_match = expected.iter().zip(&actual)
+        .all(|(a, b)| a.is_finite() && b.is_finite() && (a - b).abs() < 2e-3);
+    if !logits_match {
+        eprintln!("KV cache incremental logits differ from full forward");
+        return false;
+    }
+
     for (pass, layer_cache) in cache.iter().enumerate() {
         let layer = pass % N_LAYER;
         let expected_len = if is_local(layer) {
@@ -4626,13 +4633,10 @@ fn t_kv_cache_equivalence() -> bool {
         if layer_cache.k.len() != expected_len * KV
             || layer_cache.v.len() != expected_len * KV {
             eprintln!("KV cache length mismatch at pass {}", pass);
-            actual_ok = false;
+            return false;
         }
     }
-
-    // Re-run the final token with the reference cache state would require a
-    // separate decode; instead compare incremental logits captured below.
-    actual_ok
+    true
 }
 fn t_masked_loss() -> bool {
     let logits = vec![0.0f32; 2 * VOCAB];
