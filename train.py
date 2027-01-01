@@ -107,7 +107,8 @@ class Tokenizer:
 def token_cache_key(path):
     """Связывает Python-кэш с корпусом и точным содержимым обеих таблиц BPE."""
     h = hashlib.sha256()
-    for name in (path, "vocab_v5.txt", "tokens_v5.txt"):
+    folder = os.path.dirname(os.path.abspath(path))
+    for name in (path, os.path.join(folder, "vocab_v5.txt"), os.path.join(folder, "tokens_v5.txt")):
         st = os.stat(name)
         h.update(os.path.normcase(os.path.abspath(name)).encode("utf-8"))
         h.update(f"{st.st_size}:{st.st_mtime_ns}\0".encode("ascii"))

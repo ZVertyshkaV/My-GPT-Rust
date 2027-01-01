@@ -174,7 +174,7 @@ def schedule(weights):
 
 
 def corpora(folder):
-    train, val, weights = [], [], []
+    train, val, weights, names = [], [], [], []
     for name, weight in zip(CORPORA, WEIGHTS):
         src = os.path.join(folder, f"{name}_corpus.txt")
         tok = src + ".tok"
@@ -193,6 +193,21 @@ def corpora(folder):
             data = np.resize(data, BLOCK + 1)
         train.append(data)
         weights.append(weight if os.path.getsize(src) >= 1 << 20 else 1)
+        names.append(name)
+    knowledge = os.path.join(folder, "knowledge_corpus.txt")
+    if os.path.isfile(knowledge):
+        from train import Tokenizer, load_tokens
+        data = load_tokens(Tokenizer(folder), knowledge)
+        cut = len(data) // 50
+        if cut > BLOCK * 4:
+            val.append(("knowledge", data[-cut:]))
+            data = data[:-cut]
+        if len(data) > BLOCK:
+            train.append(data)
+            weights.append(12)
+            names.append("knowledge")
+        else:
+            print("knowledge_corpus слишком мал для окна обучения, пропускаю", flush=True)
     extra_dir = os.path.join(folder, "auto_data")
     if os.path.isdir(extra_dir):
         from train import Tokenizer, load_tokens
@@ -203,7 +218,8 @@ def corpora(folder):
                 if len(data) > BLOCK:
                     train.append(data)
                     weights.append(1)
-    return train, val, weights
+                    names.append("auto:" + entry.name)
+    return train, val, weights, names
 
 
 def window(data, start, device):
@@ -261,9 +277,9 @@ def main():
         anchors = np.flatnonzero(mask[1:]) + 1
         if not len(anchors):
             raise SystemExit("SFT: нет целевых токенов")
-        train, val, weights = [data], [], [1]
+        train, val, weights, names = [data], [], [1], ["sft"]
     else:
-        train, val, weights = corpora(args.dir)
+        train, val, weights, names = corpora(args.dir)
     head, layers, segs, state = load(path, dev)
     if args.sft:
         if int(head[2]) == 0:
@@ -286,10 +302,10 @@ def main():
     last_saved = t
     skipped = 0
     deadline = time.monotonic() + args.max_minutes * 60 if args.max_minutes else float("inf")
-    domain_names = ["sft"] if mask is not None else CORPORA + [
-        "auto_" + str(i) for i in range(max(0, len(train) - len(CORPORA)))]
+    domain_names = names
     domain_losses = {}
-    print(f"старт: шаг {t}, цель {args.to}, веса корпусов {dict(zip(CORPORA, weights))}", flush=True)
+    print(f"старт: шаг {t}, цель {args.to}, веса корпусов {dict(zip(names, weights))}", flush=True)
+    print(f"токены обучения: {dict(zip(names, map(len, train)))}", flush=True)
     while t < args.to and not stop and not os.path.exists("stop.flag") and time.monotonic() < deadline:
         started = time.time()
         rng = np.random.default_rng(t * 1000 + skipped)
