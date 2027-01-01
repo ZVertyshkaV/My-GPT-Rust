@@ -11,6 +11,7 @@
 - Некоторые GPU-вызовы намеренно отказываются от маленьких GEMM, и `linear()` / `linear_back()` продолжают на CPU. Это не означает, что вся итерация перешла на CPU.
 - До GPU Adam: global gradient norm, clipping, Adam, weight decay и gradient accumulation выполнялись в host RAM.
 - GPU Adam использует FP64 reduction для global norm, clipping и fused Adam+decay на устройстве. Параметры и моменты остаются в VRAM между шагами; CPU получает только RMSNorm scale-векторы. Полный набор весов и moments выгружается только для checkpoint/best-checkpoint.
+- LM head, masked cross-entropy и его backward объединены в device-side pipeline на одном CUDA stream. Logits и dLogits не копируются в host RAM; на host возвращается только dX и scalar loss. Применяется как к основному head, так и к MTP.
 - Моменты Adam остаются в VRAM между шагами и скачиваются только при создании checkpoint или best-checkpoint. При resume они инициализируются из checkpoint. Если свободной VRAM недостаточно, строгий CUDA-режим завершает шаг с понятной ошибкой вместо скрытого CPU fallback.
 - Градиенты крупных линейных матриц dW накапливаются в постоянном GPU buffer на протяжении четырёх microbatch. На CPU остаются только небольшие RMSNorm gradients; embedding-gradient scatter-add сразу накапливается в GPU buffer через atomicAdd. Плотный 100M host-gradient не очищается и не суммируется целиком в GPU accumulation mode.
 

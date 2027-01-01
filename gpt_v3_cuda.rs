@@ -787,6 +787,8 @@ mod gpu {
     pub fn stream_sync_count() -> u64 { 0 }
     pub fn weight_upload_count() -> u64 { 0 }
     pub fn linear_cpu_fallback_count() -> u64 { 0 }
+    pub fn linear_cross_entropy_backward(_: &[f32], _: &[f32], _: &[usize], _: &[f32],
+        _: f32, _: &mut [f32]) -> Option<f32> { None }
     pub fn record_linear_cpu_fallback() {}
     pub fn linear_backward_cpu_fallback_count() -> u64 { 0 }
     pub fn record_linear_backward_cpu_fallback() {}
@@ -922,6 +924,9 @@ mod gpu {
     type VkEmbeddingBackwardDevice = unsafe extern "C" fn(
         *const i32, *const f32, *mut f32, i32, i32, i32, f32, H) -> i32;
     type VkOptimizerOpsSelfTest = unsafe extern "C" fn() -> i32;
+    type VkCrossEntropyDevice = unsafe extern "C" fn(
+        *const f32, *const i32, *const f32, *mut f32, *mut f32, *mut f64,
+        i32, i32, f32, f32, H) -> i32;
 
     #[derive(Clone, Copy)]
     struct Kernels {
@@ -945,6 +950,7 @@ mod gpu {
         add_scaled_device: VkAddScaledDevice,
         embedding_backward_device: VkEmbeddingBackwardDevice,
         optimizer_ops_self_test: VkOptimizerOpsSelfTest,
+        cross_entropy_device: VkCrossEntropyDevice,
     }
     impl Kernels {
         unsafe fn load(module: H) -> Result<Self, String> {
@@ -969,6 +975,7 @@ mod gpu {
                 add_scaled_device: symbol(module, b"vk_add_scaled_device\0")?,
                 embedding_backward_device: symbol(module, b"vk_embedding_backward_device\0")?,
                 optimizer_ops_self_test: symbol(module, b"vk_optimizer_ops_self_test\0")?,
+                cross_entropy_device: symbol(module, b"vk_cross_entropy_device\0")?,
             })
         }
     }
@@ -1748,6 +1755,107 @@ mod gpu {
         } else {
             super::optimizer_axpy(scale, grad, total);
         }
+    }
+
+
+    /// Fused LM-head training: projection -> masked CE -> dW/dX stays on one CUDA stream.
+    /// No logits/dLogits are copied through host RAM; only dX and scalar loss return to CPU.
+    pub fn linear_cross_entropy_backward(p: &[f32], x: &[f32], targets: &[usize],
+        mask: &[f32], weight: f32, dx: &mut [f32]) -> Option<f32> {
+        if !gradient_accumulation_active() { return None; }
+        let rows = targets.len();
+        let dx_len = rows.saturating_mul(super::D);
+        let logits_len = rows.saturating_mul(super::VOCAB);
+        if rows == 0 || rows > super::BLOCK || p.len() != super::TOTAL
+            || x.len() < dx_len || dx.len() < dx_len || mask.len() < rows || logits_len > MAX {
+            mark_accumulation_failure("неверные размеры для fused LM-head/cross-entropy");
+            return Some(f32::NAN);
+        }
+        let Some(workers) = get() else {
+            mark_accumulation_failure("CUDA backend недоступен для fused LM-head");
+            return Some(f32::NAN);
+        };
+        let Some(lock) = workers.first() else {
+            mark_accumulation_failure("CUDA worker отсутствует для fused LM-head");
+            return Some(f32::NAN);
+        };
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let g = &mut *guard;
+        if !g.weights_valid || g.host_weights_ptr != p.as_ptr() as usize
+            || !g.adam_grad_accum_active || g.adam_grad.is_null() || g.adam_stats.is_null() {
+            mark_accumulation_failure("LM-head weights/optimizer buffer неактуальны в VRAM");
+            return Some(f32::NAN);
+        }
+        let Some(kernels) = g.kernels else {
+            mark_accumulation_failure("native CUDA kernels отсутствуют для fused LM-head");
+            return Some(f32::NAN);
+        };
+        let head_device = unsafe { (g.weights as *mut u8).add(super::HEAD * 4) as H };
+        let mut target_ids = Vec::<i32>::with_capacity(rows);
+        let mut masks = Vec::<f32>::with_capacity(rows);
+        for i in 0..rows {
+            let valid = targets[i] < super::VOCAB;
+            target_ids.push(if valid { targets[i] as i32 } else { 0 });
+            masks.push(if valid { mask[i].clamp(0.0, 1.0) } else { 0.0 });
+        }
+        let active: f32 = masks.iter().sum();
+        if active <= 0.0 { return Some(0.0); }
+
+        let x_bytes = dx_len * 4;
+        let target_bytes = rows * 4;
+        let mask_bytes = rows * 4;
+        let mut loss = 0.0f64;
+        let started = std::time::Instant::now();
+        let result = unsafe {
+            (|| -> Result<(), String> {
+                status((g.cuda_memcpy_async)(g.a, x.as_ptr().cast(), x_bytes,
+                    CUDA_MEMCPY_HOST_TO_DEVICE, g.stream), "LM-head input H2D")?;
+                launch_gemm(g, Op::Abt, g.a, head_device, g.c,
+                    rows, super::VOCAB, super::D)?;
+                status((g.cuda_memcpy_async)(g.norm_rstd.cast(), target_ids.as_ptr().cast(),
+                    target_bytes, CUDA_MEMCPY_HOST_TO_DEVICE, g.stream), "LM-head targets H2D")?;
+                status((g.cuda_memcpy_async)(g.attn_scores, masks.as_ptr().cast(),
+                    mask_bytes, CUDA_MEMCPY_HOST_TO_DEVICE, g.stream), "LM-head mask H2D")?;
+                status((kernels.cross_entropy_device)(
+                    g.c.cast(), g.norm_rstd.cast(), g.attn_scores.cast(), g.b.cast(),
+                    g.attn_probs.cast(), g.adam_stats.cast(), rows as i32,
+                    super::VOCAB as i32, active, weight, g.stream),
+                    "vk_cross_entropy_device")?;
+                launch_gemm(g, Op::Atb, g.b, g.a, g.c,
+                    super::VOCAB, super::D, rows)?;
+                status((kernels.add_scaled_device)(
+                    (g.adam_grad as *mut f32).add(super::HEAD), g.c.cast(),
+                    super::VOCAB * super::D,
+                    1.0 / (super::BATCH * super::ACCUM_STEPS) as f32, g.stream),
+                    "LM-head dW GPU accumulation")?;
+                launch_gemm(g, Op::Ab, g.b, head_device, g.c,
+                    rows, super::D, super::VOCAB)?;
+                status((g.cuda_memcpy_async)(g.out.as_mut_ptr().cast(), g.c,
+                    x_bytes, CUDA_MEMCPY_DEVICE_TO_HOST, g.stream), "LM-head dX D2H")?;
+                status((g.cuda_memcpy_async)((&mut loss as *mut f64).cast(), g.adam_stats,
+                    std::mem::size_of::<f64>(), CUDA_MEMCPY_DEVICE_TO_HOST, g.stream),
+                    "LM-head loss D2H")?;
+                status((g.cuda_stream_synchronize)(g.stream), "LM-head pipeline synchronize")?;
+                Ok(())
+            })()
+        };
+        if let Err(error) = result {
+            mark_accumulation_failure(&format!("fused LM-head pipeline: {}", error));
+            return Some(f32::NAN);
+        }
+        for (dst, &value) in dx[..dx_len].iter_mut().zip(g.out[..dx_len].iter()) {
+            *dst += value;
+        }
+        GEMM_COUNT.fetch_add(3, Ordering::Relaxed);
+        GEMM_NANOS.fetch_add(started.elapsed().as_nanos().min(u64::MAX as u128) as u64, Ordering::Relaxed);
+        H2D_BYTES.fetch_add((x_bytes + target_bytes + mask_bytes) as u64, Ordering::Relaxed);
+        D2H_BYTES.fetch_add((x_bytes + 8) as u64, Ordering::Relaxed);
+        STREAM_SYNCS.fetch_add(1, Ordering::Relaxed);
+        if !loss.is_finite() {
+            mark_accumulation_failure("LM-head cross entropy вернул NaN/Inf");
+            return Some(f32::NAN);
+        }
+        Some(loss as f32)
     }
 
     pub fn optimizer_available() -> bool {
@@ -3317,7 +3425,9 @@ fn forward(p: &[f32], w: &mut Work) {
         w.stage_timings.ffn_forward += ffn_started.elapsed().as_secs_f64();
     }
     rmsnorm(&p[LNF..LNF + D], &w.x[..n], &mut w.hat, &mut w.rstd, &mut w.lnf);
-    linear(&p[HEAD..HEAD + VOCAB * D], &w.lnf[..n], &mut w.logits[..t * VOCAB], D, VOCAB);
+    if !gpu::embedding_accumulation_active() {
+        linear(&p[HEAD..HEAD + VOCAB * D], &w.lnf[..n], &mut w.logits[..t * VOCAB], D, VOCAB);
+    }
     w.stage_timings.forward += forward_started.elapsed().as_secs_f64();
 }
 
@@ -3406,18 +3516,32 @@ fn backprop(p: &[f32], w: &mut Work) {
     if t > 1 {
         let m = t - 1;
         linear(mtp_w, &w.lnf[..m * D], &mut w.mtp_h[..m * D], D, D);
-        linear(head, &w.mtp_h[..m * D], &mut w.mtp[..m * VOCAB], D, VOCAB);
-        let ce_started = Instant::now();
-        cross_entropy_masked(&w.mtp[..m * VOCAB], &w.tgt[1..t], &mut w.dlogits[..m * VOCAB], &w.mask[1..t], MTP_WEIGHT);
-        w.stage_timings.cross_entropy += ce_started.elapsed().as_secs_f64();
         w.dh[..m * D].fill(0.0);
-        linear_back(head, &mut w.grad[HEAD..HEAD + VOCAB * D], &w.mtp_h[..m * D], &w.dlogits[..m * VOCAB], &mut w.dh[..m * D], D, VOCAB);
+        let ce_started = Instant::now();
+        if gpu::linear_cross_entropy_backward(p, &w.mtp_h[..m * D], &w.tgt[1..t],
+            &w.mask[1..t], MTP_WEIGHT, &mut w.dh[..m * D]).is_none() {
+            linear(head, &w.mtp_h[..m * D], &mut w.mtp[..m * VOCAB], D, VOCAB);
+            cross_entropy_masked(&w.mtp[..m * VOCAB], &w.tgt[1..t],
+                &mut w.dlogits[..m * VOCAB], &w.mask[1..t], MTP_WEIGHT);
+            linear_back(head, &mut w.grad[HEAD..HEAD + VOCAB * D], &w.mtp_h[..m * D],
+                &w.dlogits[..m * VOCAB], &mut w.dh[..m * D], D, VOCAB);
+        }
+        w.stage_timings.cross_entropy += ce_started.elapsed().as_secs_f64();
         linear_back(mtp_w, &mut w.grad[MTP..MTP + D * D], &w.lnf[..m * D], &w.dh[..m * D], &mut w.dy[..m * D], D, D);
     }
     let ce_started = Instant::now();
-    w.loss = cross_entropy_masked(&w.logits[..t * VOCAB], &w.tgt, &mut w.dlogits[..t * VOCAB], &w.mask[..t], 1.0);
+    if let Some(loss) = gpu::linear_cross_entropy_backward(p, &w.lnf[..n],
+        &w.tgt, &w.mask[..t], 1.0, &mut w.dy[..n]) {
+        w.loss = loss;
+    } else {
+        linear(&p[HEAD..HEAD + VOCAB * D], &w.lnf[..n],
+            &mut w.logits[..t * VOCAB], D, VOCAB);
+        w.loss = cross_entropy_masked(&w.logits[..t * VOCAB], &w.tgt,
+            &mut w.dlogits[..t * VOCAB], &w.mask[..t], 1.0);
+        linear_back(head, &mut w.grad[HEAD..HEAD + VOCAB * D], &w.lnf[..n],
+            &w.dlogits[..t * VOCAB], &mut w.dy[..n], D, VOCAB);
+    }
     w.stage_timings.cross_entropy += ce_started.elapsed().as_secs_f64();
-    linear_back(head, &mut w.grad[HEAD..HEAD + VOCAB * D], &w.lnf[..n], &w.dlogits[..t * VOCAB], &mut w.dy[..n], D, VOCAB);
     w.dx[..n].fill(0.0);
     rmsnorm_back(&p[LNF..LNF + D], &mut w.grad[LNF..LNF + D], &w.hat[..n], &w.rstd, &w.dy[..n], &mut w.dx[..n]);
     w.carry[..n].fill(0.0);

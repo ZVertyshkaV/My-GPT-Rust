@@ -187,6 +187,15 @@ __global__ void cross_entropy_kernel(const float* logits, const int* targets,
     if (tid == 0) row_loss[row] = m * (mx + logf(sum) - src[target]);
 }
 
+
+__global__ void cross_entropy_reduce_loss_kernel(const float* row_loss,
+    double* total_loss, int rows, float active) {
+    if (blockIdx.x != 0 || threadIdx.x != 0) return;
+    double sum = 0.0;
+    for (int row = 0; row < rows; ++row) sum += (double)row_loss[row];
+    *total_loss = active > 0.0f ? sum / (double)active : 0.0;
+}
+
 __global__ void causal_softmax_kernel(float* scores, int rows, int seq, float scale) {
     int row = blockIdx.x;
     int tid = threadIdx.x;
@@ -911,5 +920,28 @@ extern "C" VERTYSHKA_EXPORT int vk_optimizer_ops_self_test() {
 
     cleanup();
     return 0;
+}
+
+
+
+
+extern "C" VERTYSHKA_EXPORT int vk_cross_entropy_device(
+    const float* device_logits, const int32_t* device_targets,
+    const float* device_mask, float* device_dlogits, float* device_row_loss,
+    double* device_total_loss, int rows, int vocab, float active, float weight,
+    void* stream_ptr) {
+    if (!device_logits || !device_targets || !device_mask || !device_dlogits ||
+        !device_row_loss || !device_total_loss || rows <= 0 || vocab <= 0 ||
+        active < 0.0f || !stream_ptr)
+        return (int)cudaErrorInvalidValue;
+    cudaStream_t caller_stream = reinterpret_cast<cudaStream_t>(stream_ptr);
+    cross_entropy_kernel<<<rows,THREADS,0,caller_stream>>>(
+        device_logits, device_targets, device_mask, device_dlogits,
+        device_row_loss, rows, vocab, active, weight);
+    cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) return (int)e;
+    cross_entropy_reduce_loss_kernel<<<1,1,0,caller_stream>>>(
+        device_row_loss, device_total_loss, rows, active);
+    return (int)cudaGetLastError();
 }
 
