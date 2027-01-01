@@ -34,22 +34,13 @@ if ([regex]::IsMatch($importer, '(?i)-Depth\s+\d+')) {
     throw 'Checkpoint importer must remain compatible with Windows PowerShell 5.1.'
 }
 Assert-Contains $workflow 'built-in Windows PowerShell 5.1' 'Windows CI must test the first-run bootstrap in the built-in PowerShell host.'
+
 $requiredCorpora = @('rus_corpus.txt', 'rust_corpus.txt', 'agent_corpus.txt', 'math_corpus.txt', 'eng_corpus.txt')
 foreach ($corpusName in $requiredCorpora) {
     Assert-Contains $installer $corpusName "Installer is missing required corpus $corpusName."
     Assert-Contains $workflow $corpusName "Windows artifact workflow is missing required corpus $corpusName."
-    $fileLine = [regex]::Match($installer, '(?m)^Source: .*\\' + [regex]::Escape($corpusName) + '"; DestDir: "{app}"; Flags: ([^\r\n]+)
-Assert-Contains $workflow 'prepare_data.py --only both' 'Windows workflow must generate both starter corpora.'
-Assert-Contains $workflow 'python -X utf8' 'Windows CI must use UTF-8 output while preparing the Cyrillic corpus.'
-Assert-Contains $workflow '67108864' 'Bundled starter corpora must have an explicit size cap.'
-Assert-Contains $workflow 'test_first_run_training_contract.ps1' 'Windows workflow must execute this contract test.'
-
-if ($gui.Contains('Запуск с нуля отключён')) {
-    throw 'GUI still blocks fresh first-run training when no 50M source checkpoint exists.'
-}
-
-Write-Host 'First-run training contract OK: bundled corpora, fresh 100M boot, resumable target, stop events, and safe user-data preservation.'
-)
+    $escapedName = [regex]::Escape($corpusName)
+    $fileLine = [regex]::Match($installer, '(?m)^Source: .*' + $escapedName + '"; DestDir: "{app}"; Flags: ([^\r\n]+)$')
     if (-not $fileLine.Success) { throw "Installer entry for $corpusName was not found." }
     if ($fileLine.Groups[1].Value -notmatch 'onlyifdoesntexist') {
         throw "Installer may overwrite user-edited $corpusName."
@@ -58,9 +49,10 @@ Write-Host 'First-run training contract OK: bundled corpora, fresh 100M boot, re
         throw "Uninstaller may delete user-edited $corpusName."
     }
 }
+
 Assert-Contains $installer 'source-licenses' 'The installer must preserve upstream corpus license and source notices.'
-Assert-Contains $workflow "Copy-Item -LiteralPath \$source -Destination (Join-Path \$corpusRoot \$name) -Force" 'Windows workflow must stage the three small domain seed corpora.'
-Assert-Contains $workflow "foreach (\$corpusName in @('rus_corpus.txt', 'rust_corpus.txt', 'agent_corpus.txt', 'math_corpus.txt', 'eng_corpus.txt'))" 'Every Windows profile package must include all five required corpora.'
+Assert-Contains $workflow 'Copy-Item -LiteralPath $source -Destination (Join-Path $corpusRoot $name) -Force' 'Windows workflow must stage the three small domain seed corpora.'
+Assert-Contains $workflow 'foreach ($corpusName in @(' 'Windows workflow must enumerate required packaged corpora.'
 Assert-Contains $workflow 'prepare_data.py --only both' 'Windows workflow must generate both starter corpora.'
 Assert-Contains $workflow 'python -X utf8' 'Windows CI must use UTF-8 output while preparing the Cyrillic corpus.'
 Assert-Contains $workflow '67108864' 'Bundled starter corpora must have an explicit size cap.'
@@ -70,4 +62,4 @@ if ($gui.Contains('Запуск с нуля отключён')) {
     throw 'GUI still blocks fresh first-run training when no 50M source checkpoint exists.'
 }
 
-Write-Host 'First-run training contract OK: bundled corpora, fresh 100M boot, resumable target, stop events, and safe user-data preservation.'
+Write-Host 'First-run training contract OK: all five corpora, fresh 100M boot, resumable target, stop events, and user-data preservation.'
