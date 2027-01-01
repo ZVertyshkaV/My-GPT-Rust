@@ -761,6 +761,7 @@ mod gpu {
     pub fn sync_weights(_: &[f32]) -> bool { false }
     pub fn invalidate_weights() {}
     pub fn invalidate_optimizer_state() {}
+    pub fn sync_model_weights(_: &mut [f32]) -> Result<(), String> { Ok(()) }
     pub fn sync_optimizer_state(_: &mut [f32], _: &mut [f32]) -> Result<(), String> { Ok(()) }
     pub fn adam_with_decay(_: &mut [f32], _: &[f32], _: &mut [f32], _: &mut [f32],
         _: u64, _: f32, _: f32) -> Result<Option<f64>, String> { Ok(None) }
@@ -975,6 +976,7 @@ mod gpu {
         host_weights_ptr: usize,
         host_weights_len: usize,
         weights_valid: bool,
+        host_weights_fully_synced: bool,
         adam_m: H,
         adam_v: H,
         adam_grad: H,
@@ -984,6 +986,7 @@ mod gpu {
         adam_decay_ranges: H,
         adam_partial_count: usize,
         adam_state_valid: bool,
+        adam_host_state_valid: bool,
         out: Vec<f32>,
         out2: Vec<f32>,
         name: String,
@@ -1224,9 +1227,11 @@ mod gpu {
                 cublas_gemm_ex, tensor_cores_enabled,
                 handle, stream, a, b, c, attn_probs, attn_scores, norm_rstd, weights,
                 host_weights_ptr: 0, host_weights_len: 0, weights_valid: false,
+                host_weights_fully_synced: true,
                 adam_m: null_mut(), adam_v: null_mut(), adam_grad: null_mut(),
                 adam_partials: null_mut(), adam_stats: null_mut(), adam_finite: null_mut(),
                 adam_decay_ranges: null_mut(), adam_partial_count: 0, adam_state_valid: false,
+                adam_host_state_valid: true,
                 out: vec![0.0; MAX],
                 out2: vec![0.0; MAX],
                 name: format!("NVIDIA CUDA/cuBLAS {} ({} устройств; {}; native CUDA kernels {})",
@@ -1564,6 +1569,7 @@ mod gpu {
         g.adam_stats = stats; g.adam_finite = finite; g.adam_decay_ranges = ranges;
         g.adam_partial_count = partial_count;
         g.adam_state_valid = false;
+        g.adam_host_state_valid = true;
         Ok(())
     }
 
@@ -1636,8 +1642,14 @@ mod gpu {
                 g.adam_decay_ranges.cast(), super::TOTAL, g.adam_partial_count,
                 ranges.len() as i32, lr, super::BETA1, super::BETA2, bc1, bc2,
                 super::EPS, decay_factor, g.stream), "vk_adam_update_device")?;
-            status((g.cuda_memcpy_async)(p.as_mut_ptr().cast(), g.weights, super::TOTAL * 4,
-                CUDA_MEMCPY_DEVICE_TO_HOST, g.stream), "CUDA Adam updated weights download")?;
+            let mut active_d2h_bytes = 0usize;
+            for (start, end) in host_consumed_weight_ranges() {
+                let bytes = (end - start) * 4;
+                let source = (g.weights as *mut f32).add(start);
+                status((g.cuda_memcpy_async)(p[start..end].as_mut_ptr().cast(), source.cast(), bytes,
+                    CUDA_MEMCPY_DEVICE_TO_HOST, g.stream), "CUDA Adam active weights download")?;
+                active_d2h_bytes += bytes;
+            }
             status((g.cuda_memcpy_async)(stats.as_mut_ptr().cast(), g.adam_stats,
                 2 * 8, CUDA_MEMCPY_DEVICE_TO_HOST, g.stream), "CUDA Adam norm download")?;
             status((g.cuda_memcpy_async)((&mut finite_flag as *mut i32).cast(), g.adam_finite,
@@ -1645,13 +1657,53 @@ mod gpu {
             status((g.cuda_stream_synchronize)(g.stream), "CUDA Adam update synchronize")?;
         }
         g.adam_state_valid = true;
+        g.adam_host_state_valid = false;
+        g.host_weights_fully_synced = false;
         H2D_BYTES.fetch_add(h2d as u64, Ordering::Relaxed);
-        D2H_BYTES.fetch_add((super::TOTAL * 4 + 20) as u64, Ordering::Relaxed);
+        D2H_BYTES.fetch_add((active_d2h_bytes + 20) as u64, Ordering::Relaxed);
         STREAM_SYNCS.fetch_add(1, Ordering::Relaxed);
         if finite_flag != 0 || !stats[0].is_finite() {
             return Err("CUDA Adam обнаружил NaN/Inf в градиентах или глобальной норме; обновление пропущено".to_string());
         }
         Ok(Some(stats[0]))
+    }
+
+
+    fn host_consumed_weight_ranges() -> Vec<(usize, usize)> {
+        let mut ranges = Vec::with_capacity(2 + super::N_LAYER * 4);
+        ranges.push((super::EMB, super::layout(0).norm1));
+        for layer in 0..super::N_LAYER {
+            let o = super::layout(layer);
+            ranges.push((o.norm1, o.norm1 + super::D));
+            ranges.push((o.qn, o.qn + super::HD));
+            ranges.push((o.kn, o.kn + super::HD));
+            ranges.push((o.norm2, o.norm2 + super::D));
+        }
+        ranges.push((super::LNF, super::LNF + super::D));
+        ranges
+    }
+
+    /// Download the complete model only for checkpoint serialization.
+    pub fn sync_model_weights(p: &mut [f32]) -> Result<(), String> {
+        if p.len() != super::TOTAL {
+            return Err("неверный размер модели для checkpoint sync".to_string());
+        }
+        let Some(workers) = get() else { return Ok(()); };
+        let Some(lock) = workers.first() else { return Ok(()); };
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let g = &mut *guard;
+        if !g.weights_valid || g.host_weights_ptr != p.as_ptr() as usize || g.host_weights_fully_synced {
+            return Ok(());
+        }
+        unsafe {
+            status((g.cuda_memcpy_async)(p.as_mut_ptr().cast(), g.weights, super::TOTAL * 4,
+                CUDA_MEMCPY_DEVICE_TO_HOST, g.stream), "CUDA full model checkpoint download")?;
+            status((g.cuda_stream_synchronize)(g.stream), "CUDA full model checkpoint synchronize")?;
+        }
+        g.host_weights_fully_synced = true;
+        D2H_BYTES.fetch_add((super::TOTAL * 4) as u64, Ordering::Relaxed);
+        STREAM_SYNCS.fetch_add(1, Ordering::Relaxed);
+        Ok(())
     }
 
     /// Moments are copied to host only when a checkpoint is serialized.
@@ -1663,7 +1715,7 @@ mod gpu {
         let Some(lock) = workers.first() else { return Ok(()); };
         let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         let g = &mut *guard;
-        if !g.adam_state_valid { return Ok(()); }
+        if !g.adam_state_valid || g.adam_host_state_valid { return Ok(()); }
         unsafe {
             status((g.cuda_memcpy_async)(m.as_mut_ptr().cast(), g.adam_m, super::TOTAL * 4,
                 CUDA_MEMCPY_DEVICE_TO_HOST, g.stream), "CUDA Adam m checkpoint download")?;
@@ -1671,6 +1723,7 @@ mod gpu {
                 CUDA_MEMCPY_DEVICE_TO_HOST, g.stream), "CUDA Adam v checkpoint download")?;
             status((g.cuda_stream_synchronize)(g.stream), "CUDA Adam checkpoint synchronize")?;
         }
+        g.adam_host_state_valid = true;
         D2H_BYTES.fetch_add((super::TOTAL * 8) as u64, Ordering::Relaxed);
         STREAM_SYNCS.fetch_add(1, Ordering::Relaxed);
         Ok(())
@@ -1681,6 +1734,7 @@ mod gpu {
             if let Some(lock) = workers.first() {
                 let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
                 g.adam_state_valid = false;
+                g.adam_host_state_valid = true;
             }
         }
     }
@@ -1730,6 +1784,7 @@ mod gpu {
         g.host_weights_ptr = ptr;
         g.host_weights_len = p.len();
         g.weights_valid = true;
+        g.host_weights_fully_synced = true;
         true
     }
 
@@ -1750,6 +1805,7 @@ mod gpu {
             if let Some(lock) = workers.first() {
                 let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
                 g.weights_valid = false;
+                g.host_weights_fully_synced = true;
             }
         }
     }
@@ -4041,6 +4097,9 @@ impl Model {
             }
         }
 
+        gpu::sync_model_weights(&mut self.p).map_err(|e| {
+            io::Error::new(io::ErrorKind::Other, format!("не удалось синхронизировать GPU weights перед best-checkpoint: {}", e))
+        })?;
         gpu::sync_optimizer_state(&mut self.m, &mut self.v).map_err(|e| {
             io::Error::new(io::ErrorKind::Other, format!("не удалось синхронизировать GPU Adam state перед best-checkpoint: {}", e))
         })?;
@@ -4060,6 +4119,10 @@ impl Model {
     }
 
     fn save_report(&mut self) -> bool {
+        if let Err(e) = gpu::sync_model_weights(&mut self.p) {
+            eprintln!("\nне удалось синхронизировать GPU weights перед checkpoint: {}", e);
+            return false;
+        }
         if let Err(e) = gpu::sync_optimizer_state(&mut self.m, &mut self.v) {
             eprintln!("\nне удалось синхронизировать GPU Adam state перед checkpoint: {}", e);
             return false;
