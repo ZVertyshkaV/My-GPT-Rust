@@ -3534,8 +3534,7 @@ fn backprop(p: &[f32], w: &mut Work) {
         &w.tgt, &w.mask[..t], 1.0, &mut w.dy[..n]) {
         w.loss = loss;
     } else {
-        linear(&p[HEAD..HEAD + VOCAB * D], &w.lnf[..n],
-            &mut w.logits[..t * VOCAB], D, VOCAB);
+        // Non-CUDA/reference path already computed the LM head at the end of forward().
         w.loss = cross_entropy_masked(&w.logits[..t * VOCAB], &w.tgt,
             &mut w.dlogits[..t * VOCAB], &w.mask[..t], 1.0);
         linear_back(head, &mut w.grad[HEAD..HEAD + VOCAB * D], &w.lnf[..n],
