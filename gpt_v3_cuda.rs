@@ -5256,8 +5256,77 @@ fn t_adam_fused_decay() -> bool {
         && reference_v.iter().zip(&fused_v).all(|(a,b)| a.to_bits() == b.to_bits())
 }
 
+#[derive(Debug, Default)]
+struct TokenizerDomainStats {
+    bytes: usize,
+    text_tokens: usize,
+    merge_tokens: usize,
+    unique_merges: usize,
+}
+
+fn tokenizer_domain_stats(tok: &Bpe, text: &str) -> TokenizerDomainStats {
+    let ids = tok.encode(text);
+    let mut used_merges = HashSet::new();
+    let mut text_tokens = 0usize;
+    let mut merge_tokens = 0usize;
+    for &id in &ids {
+        if id >= BYTE_BASE {
+            text_tokens += 1;
+        }
+        if id >= MERGE_BASE {
+            merge_tokens += 1;
+            used_merges.insert(id);
+        }
+    }
+    TokenizerDomainStats {
+        bytes: text.len(),
+        text_tokens,
+        merge_tokens,
+        unique_merges: used_merges.len(),
+    }
+}
+
+fn print_tokenizer_domain_report() -> bool {
+    let tok = bpe();
+    println!("MorphBPE v6 domain report; vocabulary unchanged; BPE training sources remain rus_corpus.txt + rust_corpus.txt.");
+    let mut all_ok = true;
+    for (name, path) in [
+        ("Rust", "rust_corpus.txt"),
+        ("русский", "rus_corpus.txt"),
+        ("агент", "agent_corpus.txt"),
+        ("математика", "math_corpus.txt"),
+        ("английский", "eng_corpus.txt"),
+    ] {
+        match fs::read_to_string(path) {
+            Ok(text) => {
+                let stats = tokenizer_domain_stats(tok, &text);
+                let bytes_per_token = if stats.text_tokens == 0 { 0.0 } else {
+                    stats.bytes as f64 / stats.text_tokens as f64
+                };
+                let merge_share = if stats.text_tokens == 0 { 0.0 } else {
+                    100.0 * stats.merge_tokens as f64 / stats.text_tokens as f64
+                };
+                println!("TOKENIZER_DOMAIN {}: bytes={} text_tokens={} bytes/token={:.3} merge_tokens={} merge_share={:.1}% unique_merges={}/{}",
+                    name, stats.bytes, stats.text_tokens, bytes_per_token, stats.merge_tokens,
+                    merge_share, stats.unique_merges, VOCAB - MERGE_BASE);
+            }
+            Err(e) => {
+                eprintln!("TOKENIZER_DOMAIN {}: unavailable {} ({})", name, path, e);
+                all_ok = false;
+            }
+        }
+    }
+    all_ok
+}
+
+fn t_tokenizer_domain_stats() -> bool {
+    let tok = tokenizer_test_fixture();
+    let stats = tokenizer_domain_stats(&tok, "ab ab");
+    stats.bytes == 5 && stats.text_tokens == 3 && stats.merge_tokens == 2 && stats.unique_merges == 1
+}
+
 fn self_test() -> bool {
-    let tests: [(&str, fn() -> bool); 25] = [
+    let tests: [(&str, fn() -> bool); 26] = [
         ("tokenizer", t_tokenizer), ("generation tokens", t_generation_tokens), ("pre-tokenizer bounds", t_pre_tokenizer),
         ("parameter count", t_parameter_count), ("50M->100M padding copy", t_padded_matrix_copy), ("morph", t_morph),
         ("rmsnorm", t_rmsnorm), ("rope", t_rope), ("softmax", t_softmax),
@@ -5272,6 +5341,7 @@ fn self_test() -> bool {
         ("weighted sampler exact ratios and resume", t_weighted_sampler),
         ("small corpus weight cap and memory weight", t_sampler_small_and_memory),
         ("Adam+weight-decay fused equivalence", t_adam_fused_decay),
+        ("tokenizer domain stats", t_tokenizer_domain_stats),
         ("attention forward+backward", t_attention),
     ];
     let mut all = true;
@@ -5318,6 +5388,7 @@ mod tests {
     #[test] fn weighted_sampler_exact_ratios_and_resume() { assert!(t_weighted_sampler()); }
     #[test] fn sampler_small_corpus_and_memory_weight() { assert!(t_sampler_small_and_memory()); }
     #[test] fn adam_weight_decay_fused_equivalence() { assert!(t_adam_fused_decay()); }
+    #[test] fn tokenizer_domain_stats_report() { assert!(t_tokenizer_domain_stats()); }
     #[test] fn attention() { assert!(t_attention()); }
     #[test] fn api_requires_loopback_host_and_rejects_origin() {
         assert!(local_request_headers_allowed("POST /health HTTP/1.1\r\nHost: 127.0.0.1:8000\r\n\r\n"));
@@ -6556,6 +6627,10 @@ fn main() {
         }
     }
     init_tokenizer();
+    if args.iter().any(|arg| arg == "--tokenizer-report") {
+        if !print_tokenizer_domain_report() { std::process::exit(2); }
+        return;
+    }
     let mode = if POCKET { "POCKET" } else { "FULL" };
     println!("Модель {}: {} параметров ({:.3} млн)", mode, TOTAL, TOTAL as f64 / 1_000_000.0);
     println!("Конфигурация: {}; архитектура: {} слоёв × {} прохода с общими весами; D={}, F={}, Q/KV={}/{}, vocab={}, контекст={}",
