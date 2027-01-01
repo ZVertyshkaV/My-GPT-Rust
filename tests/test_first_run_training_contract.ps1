@@ -40,7 +40,7 @@ foreach ($corpusName in $requiredCorpora) {
     Assert-Contains $installer $corpusName "Installer is missing required corpus $corpusName."
     Assert-Contains $workflow $corpusName "Windows artifact workflow is missing required corpus $corpusName."
     $escapedName = [regex]::Escape($corpusName)
-    $fileLine = [regex]::Match($installer, '(?m)^Source: .*' + $escapedName + '"; DestDir: "{app}"; Flags: ([^\r\n]+)$')
+    $fileLine = [regex]::Match($installer, '(?m)^Source: .*' + $escapedName + '"; DestDir: "{app}"; Flags: ([^\r\n]+)')
     if (-not $fileLine.Success) { throw "Installer entry for $corpusName was not found." }
     if ($fileLine.Groups[1].Value -notmatch 'onlyifdoesntexist') {
         throw "Installer may overwrite user-edited $corpusName."
