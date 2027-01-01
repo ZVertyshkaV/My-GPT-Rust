@@ -35,6 +35,10 @@ namespace GPTDesktop
         private const string ChatBegin = "__VERTYSHKA_CHAT_BEGIN__";
         private const string ChatEnd = "__VERTYSHKA_CHAT_END__";
         private const string EventPrefix = "__VERTYSHKA_EVENT__:";
+        private const string QualityBeginPrefix = "__VERTYSHKA_QUALITY_BEGIN__:";
+        private const string QualityPromptPrefix = "__VERTYSHKA_QUALITY_PROMPT__:";
+        private const string QualityAnswerBegin = "__VERTYSHKA_QUALITY_ANSWER_BEGIN__";
+        private const string QualityAnswerEnd = "__VERTYSHKA_QUALITY_ANSWER_END__";
 
         private readonly string baseDir = AppDomain.CurrentDomain.BaseDirectory;
         private readonly bool fullMode;
@@ -47,6 +51,7 @@ namespace GPTDesktop
         private readonly List<Button> navigation = new List<Button>();
         private readonly List<Label> fileRows = new List<Label>();
         private readonly StringBuilder pendingAssistant = new StringBuilder();
+        private readonly StringBuilder pendingQualityAnswer = new StringBuilder();
         private readonly System.Windows.Forms.Timer uiTimer = new System.Windows.Forms.Timer();
 
         private Panel pageHost;
@@ -63,6 +68,12 @@ namespace GPTDesktop
         private TextBox sftFile;
         private ProgressBar trainingProgress;
         private Label trainingInfo;
+        private Panel qualityReviewCard;
+        private Label qualityReviewStepLabel;
+        private Label qualityReviewPromptLabel;
+        private RichTextBox qualityReviewAnswer;
+        private TextBox qualityReviewCorrection;
+        private FlowLayoutPanel qualityReviewButtons;
         private Label engineBadge;
         private Label gpuBadge;
         private Label gpuDetails;
@@ -74,6 +85,11 @@ namespace GPTDesktop
         private bool closing;
         private bool closeAllowed;
         private bool capturingAssistant;
+        private bool capturingQualityAnswer;
+        private bool qualityReviewPending;
+        private long pendingQualityStep;
+        private string pendingQualityPrompt = "";
+        private string pendingQualityText = "";
         private bool trainingActive;
         private int requestedSteps;
         private long lastGlobalStep;
@@ -348,6 +364,78 @@ namespace GPTDesktop
             summary.Controls.Add(trainingProgress);
             stack.Controls.Add(summary);
 
+            qualityReviewCard = MakeCard();
+            qualityReviewCard.Height = 374;
+            qualityReviewCard.Visible = false;
+            qualityReviewCard.Controls.Add(MakeLabel("Проверка качества ответа", 12F, FontStyle.Bold, TextMain));
+
+            qualityReviewStepLabel = MakeLabel("Контрольный шаг", 9F, FontStyle.Bold, Accent);
+            qualityReviewStepLabel.Location = new Point(16, 40);
+            qualityReviewStepLabel.AutoSize = true;
+            qualityReviewCard.Controls.Add(qualityReviewStepLabel);
+
+            qualityReviewCard.Controls.Add(MakeLabel("Вопрос модели", 9F, FontStyle.Bold, TextMuted).WithLocation(16, 66));
+            qualityReviewPromptLabel = MakeLabel("", 10F, FontStyle.Regular, TextMain);
+            qualityReviewPromptLabel.Location = new Point(16, 87);
+            qualityReviewPromptLabel.Size = new Size(700, 40);
+            qualityReviewPromptLabel.Anchor = AnchorStyles.Left | AnchorStyles.Right | AnchorStyles.Top;
+            qualityReviewCard.Controls.Add(qualityReviewPromptLabel);
+
+            qualityReviewCard.Controls.Add(MakeLabel("Ответ Vertyshka_AI", 9F, FontStyle.Bold, TextMuted).WithLocation(16, 132));
+            qualityReviewAnswer = new RichTextBox();
+            qualityReviewAnswer.Location = new Point(16, 153);
+            qualityReviewAnswer.Size = new Size(700, 82);
+            qualityReviewAnswer.Anchor = AnchorStyles.Left | AnchorStyles.Right | AnchorStyles.Top;
+            qualityReviewAnswer.ReadOnly = true;
+            qualityReviewAnswer.WordWrap = true;
+            qualityReviewAnswer.ScrollBars = RichTextBoxScrollBars.Vertical;
+            qualityReviewAnswer.BorderStyle = BorderStyle.FixedSingle;
+            qualityReviewAnswer.BackColor = CardAlt;
+            qualityReviewAnswer.ForeColor = TextMain;
+            qualityReviewAnswer.Font = new Font("Segoe UI", 9.5F);
+            qualityReviewCard.Controls.Add(qualityReviewAnswer);
+
+            qualityReviewCard.Controls.Add(MakeLabel("Как лучше ответить? (необязательно; исправление попадёт в SFT)", 9F, FontStyle.Bold, TextMuted).WithLocation(16, 242));
+            qualityReviewCorrection = new TextBox();
+            qualityReviewCorrection.Location = new Point(16, 263);
+            qualityReviewCorrection.Size = new Size(700, 48);
+            qualityReviewCorrection.Anchor = AnchorStyles.Left | AnchorStyles.Right | AnchorStyles.Top;
+            qualityReviewCorrection.Multiline = true;
+            qualityReviewCorrection.AcceptsReturn = true;
+            qualityReviewCorrection.ScrollBars = ScrollBars.Vertical;
+            qualityReviewCorrection.MaxLength = 10000;
+            qualityReviewCorrection.BorderStyle = BorderStyle.FixedSingle;
+            qualityReviewCorrection.BackColor = CardAlt;
+            qualityReviewCorrection.ForeColor = TextMain;
+            qualityReviewCorrection.Font = new Font("Segoe UI", 9F);
+            qualityReviewCard.Controls.Add(qualityReviewCorrection);
+
+            qualityReviewButtons = new FlowLayoutPanel();
+            qualityReviewButtons.Location = new Point(16, 318);
+            qualityReviewButtons.Size = new Size(700, 42);
+            qualityReviewButtons.Anchor = AnchorStyles.Left | AnchorStyles.Right | AnchorStyles.Top;
+            qualityReviewButtons.WrapContents = false;
+            qualityReviewButtons.BackColor = CardBg;
+            var qualityLike = MakeButton("👍 Нравится", Green, delegate { CompleteQualityReview("like"); });
+            qualityLike.Width = 142;
+            var qualityDislike = MakeButton("👎 Не нравится", Red, delegate { CompleteQualityReview("dislike"); });
+            qualityDislike.Width = 160;
+            var qualitySkip = MakeButton("Пропустить", CardAlt, delegate { CompleteQualityReview("skipped"); });
+            qualitySkip.Width = 126;
+            qualityReviewButtons.Controls.Add(qualityLike);
+            qualityReviewButtons.Controls.Add(qualityDislike);
+            qualityReviewButtons.Controls.Add(qualitySkip);
+            qualityReviewCard.Controls.Add(qualityReviewButtons);
+            qualityReviewCard.Resize += delegate
+            {
+                int width = Math.Max(440, qualityReviewCard.ClientSize.Width - 32);
+                qualityReviewPromptLabel.Width = width;
+                qualityReviewAnswer.Width = width;
+                qualityReviewCorrection.Width = width;
+                qualityReviewButtons.Width = width;
+            };
+            stack.Controls.Add(qualityReviewCard);
+
             var raw = MakeCard();
             raw.Height = 150;
             raw.Controls.Add(MakeLabel("Предобучение на корпусах", 12F, FontStyle.Bold, TextMain));
@@ -411,6 +499,23 @@ namespace GPTDesktop
             rollback.Location = new Point(16, 117);
             rollback.Size = new Size(235, 34);
             sft.Controls.Add(rollback);
+            var useQualitySft = MakeButton("SFT по оценкам", CardAlt, delegate
+            {
+                string feedbackSft = Path.Combine(baseDir, "quality_feedback_sft.jsonl");
+                if (!File.Exists(feedbackSft))
+                {
+                    MessageBox.Show("Пока нет положительных оценок или исправленных ответов. Сначала оцени несколько контрольных ответов во время обучения.",
+                        "SFT по отзывам", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                }
+                else
+                {
+                    sftFile.Text = feedbackSft;
+                    AppendConsole("Выбран отдельный SFT-набор из оценок: " + feedbackSft, Green);
+                }
+            });
+            useQualitySft.Location = new Point(265, 117);
+            useQualitySft.Size = new Size(190, 34);
+            sft.Controls.Add(useQualitySft);
             stack.Controls.Add(sft);
 
             var controls = MakeCard();
