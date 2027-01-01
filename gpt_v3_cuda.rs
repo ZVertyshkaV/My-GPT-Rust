@@ -761,6 +761,10 @@ mod gpu {
     pub fn sync_weights(_: &[f32]) -> bool { false }
     pub fn invalidate_weights() {}
     pub fn invalidate_optimizer_state() {}
+    pub fn clear_host_grad(grad: &mut [f32]) { grad.fill(0.0); }
+    pub fn accumulate_host_grad(scale: f32, grad: &[f32], total: &mut [f32]) {
+        super::optimizer_axpy(scale, grad, total);
+    }
     pub fn begin_gradient_accumulation() -> Result<bool, String> { Ok(false) }
     pub fn set_gradient_accumulation_source(_: *const f32) {}
     pub fn cancel_gradient_accumulation() {}
@@ -1638,6 +1642,33 @@ mod gpu {
         }
     }
 
+    fn gradient_accumulation_active() -> bool {
+        get().and_then(|workers| workers.first()).map_or(false, |lock| {
+            lock.lock().unwrap_or_else(|e| e.into_inner()).adam_grad_accum_active
+        })
+    }
+
+    pub fn clear_host_grad(grad: &mut [f32]) {
+        if grad.len() == super::TOTAL && gradient_accumulation_active() {
+            for (start, end) in super::host_gradient_ranges() {
+                grad[start..end].fill(0.0);
+            }
+        } else {
+            grad.fill(0.0);
+        }
+    }
+
+    pub fn accumulate_host_grad(scale: f32, grad: &[f32], total: &mut [f32]) {
+        if grad.len() == super::TOTAL && total.len() == super::TOTAL
+            && gradient_accumulation_active() {
+            for (start, end) in super::host_gradient_ranges() {
+                super::optimizer_axpy(scale, &grad[start..end], &mut total[start..end]);
+            }
+        } else {
+            super::optimizer_axpy(scale, grad, total);
+        }
+    }
+
     pub fn optimizer_available() -> bool {
         get().and_then(|workers| workers.first()).map_or(false, |lock| {
             let g = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -1646,8 +1677,8 @@ mod gpu {
     }
 
     /// Keep model parameters and Adam moments on the same CUDA device between steps.
-    /// The accumulated host gradient is uploaded once per optimizer step; updated parameters
-    /// return to host because embedding, norm, residual and parts of backward still use slices.
+    /// Matrix dW is accumulated in VRAM; only embedding and normalization host gradients
+    /// are merged from RAM. Updated norm scales return to host because RMSNorm still uses slices.
     pub fn adam_with_decay(p: &mut [f32], grad: &[f32], m: &mut [f32], v: &mut [f32],
         t: u64, lr: f32, decay_factor: f32) -> Result<Option<f64>, String> {
         if p.len() != super::TOTAL || grad.len() < super::TOTAL
@@ -1688,7 +1719,13 @@ mod gpu {
         let mut stats = [0.0f64; 2];
         let mut finite_flag = 0i32;
         let mut active_d2h_bytes = 0usize;
-        let mut h2d = super::TOTAL * 4 + packed_ranges.len() * 8;
+        let host_ranges = super::host_gradient_ranges();
+        let host_gradient_bytes = if g.adam_grad_accum_active {
+            host_ranges.iter().map(|(start, end)| (end - start) * 4).sum::<usize>()
+        } else {
+            super::TOTAL * 4
+        };
+        let mut h2d = host_gradient_bytes + packed_ranges.len() * 8;
         unsafe {
             if !g.adam_state_valid {
                 status((g.cuda_memcpy_async)(g.adam_m, m.as_ptr().cast(), super::TOTAL * 4,
@@ -1698,16 +1735,18 @@ mod gpu {
                 h2d += super::TOTAL * 8;
             }
             if g.adam_grad_accum_active {
-                let mut offset = 0usize;
-                while offset < super::TOTAL {
-                    let count = (super::TOTAL - offset).min(MAX);
-                    status((g.cuda_memcpy_async)(g.c, grad[offset..offset + count].as_ptr().cast(),
-                        count * 4, CUDA_MEMCPY_HOST_TO_DEVICE, g.stream),
-                        "CUDA residual gradient chunk H2D")?;
-                    status((kernels.add_scaled_device)(
-                        (g.adam_grad as *mut f32).add(offset), g.c.cast(), count, 1.0, g.stream),
-                        "vk_add_scaled_device host gradient merge")?;
-                    offset += count;
+                for (start, end) in &host_ranges {
+                    let mut offset = *start;
+                    while offset < *end {
+                        let count = (*end - offset).min(MAX);
+                        status((g.cuda_memcpy_async)(g.c, grad[offset..offset + count].as_ptr().cast(),
+                            count * 4, CUDA_MEMCPY_HOST_TO_DEVICE, g.stream),
+                            "CUDA sparse host gradient chunk H2D")?;
+                        status((kernels.add_scaled_device)(
+                            (g.adam_grad as *mut f32).add(offset), g.c.cast(), count, 1.0, g.stream),
+                            "vk_add_scaled_device sparse host gradient merge")?;
+                        offset += count;
+                    }
                 }
             } else {
                 status((g.cuda_memcpy_async)(g.adam_grad, grad.as_ptr().cast(), super::TOTAL * 4,
@@ -3245,7 +3284,7 @@ fn backprop(p: &[f32], w: &mut Work) {
     let backward_started = Instant::now();
     let t = w.idx.len();
     let n = t * D;
-    w.grad.fill(0.0);
+    gpu::clear_host_grad(&mut w.grad);
     w.dy[..n].fill(0.0);
     let head = &p[HEAD..HEAD + VOCAB * D];
     let mtp_w = &p[MTP..MTP + D * D];
@@ -3355,6 +3394,21 @@ fn backprop(p: &[f32], w: &mut Work) {
         axpy(1.0, &w.dx[i * D..(i + 1) * D], &mut w.grad[EMB + id * D..EMB + (id + 1) * D]);
     }
     w.stage_timings.backward += backward_started.elapsed().as_secs_f64();
+}
+
+
+fn host_gradient_ranges() -> Vec<(usize, usize)> {
+    let mut ranges = Vec::with_capacity(2 + N_LAYER * 4);
+    ranges.push((EMB, layout(0).norm1));
+    for layer in 0..N_LAYER {
+        let o = layout(layer);
+        ranges.push((o.norm1, o.norm1 + D));
+        ranges.push((o.qn, o.qn + HD));
+        ranges.push((o.kn, o.kn + HD));
+        ranges.push((o.norm2, o.norm2 + D));
+    }
+    ranges.push((LNF, LNF + D));
+    ranges
 }
 
 // === ADAM ===
@@ -3895,7 +3949,7 @@ impl Model {
             let global_window_base = self.t.saturating_mul((BATCH * ACCUM_STEPS) as u64);
             let mut sampled_windows = vec![0usize; data.len()];
             let mut sampled_tokens = vec![0usize; data.len()];
-            total.fill(0.0);
+            gpu::clear_host_grad(&mut total);
             let mut loss = 0.0;
             let mut backprop_seconds = 0.0f32;
             let mut accumulation_seconds = 0.0f32;
@@ -3958,7 +4012,7 @@ impl Model {
                         return false;
                     }
                     let accumulation_started = Instant::now();
-                    optimizer_axpy(1.0 / (BATCH * ACCUM_STEPS) as f32, &w.grad, &mut total);
+                    gpu::accumulate_host_grad(1.0 / (BATCH * ACCUM_STEPS) as f32, &w.grad, &mut total);
                     loss += w.loss / (BATCH * ACCUM_STEPS) as f32;
                     accumulation_seconds += accumulation_started.elapsed().as_secs_f32();
                 }

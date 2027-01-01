@@ -4,20 +4,21 @@
 
 Основной граф не является ни полностью CPU, ни полностью GPU.
 
-- Крупные forward GEMM проходят через cuBLAS. Веса модели могут оставаться в VRAM; входные активации подаются с host, выходы копируются назад.
-- Крупные линейные backward-блоки используют пары cuBLAS GEMM. Они передают `dY` и `X` на устройство и скачивают `dW` и `dX`.
-- FFN и attention имеют CUDA-пути с пакетированием операций, но вокруг них остаются CPU-подготовка, разбиение/сборка QKV, residual и host-side градиенты.
+- Крупные forward GEMM проходят через cuBLAS. Матрицы модели остаются в VRAM; входные активации подаются с host, результаты необходимых операций возвращаются на host.
+- Линейный backward использует пары cuBLAS GEMM. `dY` и `X` передаются на устройство; `dW` накапливается в постоянном GPU gradient buffer, а `dX` скачивается для оставшегося host-backward.
+- Embedding lookup выполняется CUDA-ядром: H2D передаёт token IDs, D2H возвращает только выбранные embedding-векторы.
+- FFN и attention имеют CUDA-пути с пакетированием операций, но вокруг них остаются CPU-подготовка, разбиение/сборка QKV и residual.
 - Некоторые GPU-вызовы намеренно отказываются от маленьких GEMM, и `linear()` / `linear_back()` продолжают на CPU. Это не означает, что вся итерация перешла на CPU.
 - До GPU Adam: global gradient norm, clipping, Adam, weight decay и gradient accumulation выполнялись в host RAM.
-- В CUDA backend добавлен GPU Adam: градиент загружается один раз за optimizer step, global norm вычисляется с FP64 reduction на устройстве, clipping и Adam+decay обновляют веса и моменты в VRAM. Параметры скачиваются обратно в RAM, потому что embedding, RMSNorm, residual и часть backward-графа пока используют host-массивы.
+- GPU Adam использует FP64 reduction для global norm, clipping и fused Adam+decay на устройстве. Параметры и моменты остаются в VRAM между шагами; CPU получает только RMSNorm scale-векторы. Полный набор весов и moments выгружается только для checkpoint/best-checkpoint.
 - Моменты Adam остаются в VRAM между шагами и скачиваются только при создании checkpoint или best-checkpoint. При resume они инициализируются из checkpoint. Если свободной VRAM недостаточно, строгий CUDA-режим завершает шаг с понятной ошибкой вместо скрытого CPU fallback.
-- Градиенты крупных линейных матриц dW теперь накапливаются напрямую в постоянном GPU gradient buffer across all four microbatches; их больше не нужно скачивать в host RAM. Небольшие/не-GEMM градиенты по нормализации, attention и residual пока считаются на CPU и затем объединяются в GPU gradient buffer чанками через CUDA.
+- Градиенты крупных линейных матриц dW накапливаются в постоянном GPU buffer на протяжении четырёх microbatch. На CPU остаются embedding и небольшие RMSNorm gradients; эти диапазоны передаются на GPU перед Adam. Плотный 100M host-gradient не очищается и не суммируется целиком в GPU accumulation mode.
 
 ## Почему CPU заметно загружен
 
 При FP32 FULL 100M только три основных массива `p + m + v` занимают около 1.19 GB (десятичные единицы) в host RAM. Сюда не входят градиенты, рабочие активации, токенизированные корпуса, кэши, ОС и память графического драйвера.
 
-Для GTX 1650 с 4 GB важно не путать «CUDA включена» с «весь шаг выполняется на GPU». Устройство ускоряет крупные операции, но CPU продолжает готовить данные, накапливать градиенты и выполнять optimizer. Частые H2D/D2H и stream synchronization могут дополнительно загружать CPU и ограничивать GPU utilization.
+Для GTX 1650 с 4 GB важно не путать «CUDA включена» с «весь шаг выполняется на GPU». Устройство выполняет крупные матричные операции, embedding lookup, накопление основных dW и Adam. CPU всё ещё подготавливает batch, выполняет часть backward/residual и считает embedding/RMSNorm gradients. Частые H2D/D2H и синхронизации остаются значимым ограничением до перевода всего activation graph на device pointers.
 
 Tensor Cores для GTX 1650 отключены намеренно: этот GPU не имеет Tensor Cores. Профиль должен использовать FP32 SGEMM. Не следует включать FP16/TF32 режим вслепую.
 
