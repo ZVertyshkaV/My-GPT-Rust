@@ -509,7 +509,7 @@ namespace GPTDesktop
                 }
                 else
                 {
-                    sftFile.Text = feedbackSft;
+                    sftFile.Text = "quality_feedback_sft.jsonl";
                     AppendConsole("Выбран отдельный SFT-набор из оценок: " + feedbackSft, Green);
                 }
             });
