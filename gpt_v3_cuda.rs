@@ -4488,7 +4488,7 @@ fn export_gguf(p: &[f32], path: &str) -> io::Result<()> {
                     ("general.name", model_name),
                     ("general.description", "Vertyshka FULL: exact custom architecture, local/global GQA, gated attention, attention residual, shared loop weights and MTP."),
                     ("tokenizer.ggml.model", "gpt2"),
-                    ("tokenizer.ggml.pre", "vertyshka-morphbpe-v2"),
+                    ("tokenizer.ggml.pre", "vertyshka-morphbpe-v6"),
                     ("vertyshka.rope.layout", "half_split"),
                     ("vertyshka.activation", "clamped_swiglu"),
                     ("vertyshka.attention.layout", "mixed_local_global_gqa"),
