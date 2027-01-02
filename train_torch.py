@@ -187,7 +187,12 @@ def schedule(weights):
     return out
 
 
-def corpora(folder):
+def python_tokenizer_matches(fingerprint):
+    """train.Tokenizer читает только таблицы v5; с другим словарём его токены неверны."""
+    return fingerprint.startswith("morphbpe-v5:")
+
+
+def corpora(folder, python_tok=True):
     train, val, weights, names = [], [], [], []
     for name, weight in zip(CORPORA, WEIGHTS):
         src = os.path.join(folder, f"{name}_corpus.txt")
@@ -209,7 +214,9 @@ def corpora(folder):
         weights.append(weight if os.path.getsize(src) >= 1 << 20 else 1)
         names.append(name)
     knowledge = os.path.join(folder, "knowledge_corpus.txt")
-    if os.path.isfile(knowledge):
+    if os.path.isfile(knowledge) and not python_tok:
+        print("knowledge_corpus пропущен: словарь checkpoint не совпадает с Python-токенизатором (v5)", flush=True)
+    elif os.path.isfile(knowledge):
         from train import Tokenizer, load_tokens
         data = load_tokens(Tokenizer(folder), knowledge)
         cut = len(data) // 50
@@ -223,7 +230,7 @@ def corpora(folder):
         else:
             print("knowledge_corpus слишком мал для окна обучения, пропускаю", flush=True)
     extra_dir = os.path.join(folder, "auto_data")
-    if os.path.isdir(extra_dir):
+    if python_tok and os.path.isdir(extra_dir):
         from train import Tokenizer, load_tokens
         tok = Tokenizer(folder)
         for entry in sorted(os.scandir(extra_dir), key=lambda e: e.name):
@@ -288,6 +295,12 @@ def main():
         raise SystemExit("CUDA не найдена: выбери GPU runtime")
     dev = torch.device("cuda")
     path = os.path.join(args.dir, args.ckpt)
+    with open(path, "rb") as f:
+        fields = f.readline().decode().split()
+    python_tok = len(fields) == 5 and python_tokenizer_matches(fields[4])
+    if (args.sft or args.live_dir) and not python_tok:
+        raise SystemExit("SFT и Wikipedia в PyTorch поддерживают только словарь v5; этот checkpoint обучен с другим")
+    stop_flag = os.path.join(args.dir, "stop.flag")
     mask = None
     if args.sft:
         data, mask = sft_corpus(os.path.join(args.dir, args.sft), args.dir)
@@ -296,7 +309,7 @@ def main():
             raise SystemExit("SFT: нет целевых токенов")
         train, val, weights, names = [data], [], [1], ["sft"]
     else:
-        train, val, weights, names = corpora(args.dir)
+        train, val, weights, names = corpora(args.dir, python_tok)
     live = None
     live_data, live_indices, live_seen = {}, {}, set()
     if args.live_dir and not args.sft:
@@ -358,7 +371,7 @@ def main():
     domain_losses = {}
     print(f"старт: шаг {t}, цель {args.to}, веса корпусов {dict(zip(names, weights))}", flush=True)
     print(f"токены обучения: {dict(zip(names, map(len, train)))}", flush=True)
-    while t < args.to and not stop and not os.path.exists("stop.flag") and time.monotonic() < deadline:
+    while t < args.to and not stop and not os.path.exists(stop_flag) and time.monotonic() < deadline:
         if live:
             for file in live.drain():
                 add_live(file)
