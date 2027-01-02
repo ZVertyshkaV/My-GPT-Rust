@@ -69,6 +69,25 @@ fn checkpoint_every() -> usize {
         .and_then(|value| value.parse::<usize>().ok())
         .filter(|value| (25..=5000).contains(value))
         .unwrap_or(CHECKPOINT_EVERY)
+fn parse_pretraining_domain_weights(raw: Option<&str>) -> [usize; 5] {
+    let Some(raw) = raw else { return PRETRAIN_DOMAIN_WEIGHTS; };
+    let parsed = raw
+        .split(',')
+        .map(|part| part.trim().parse::<usize>())
+        .collect::<Result<Vec<_>, _>>();
+    let Ok(values) = parsed else { return PRETRAIN_DOMAIN_WEIGHTS; };
+    if values.len() != 5 || values.iter().any(|&value| !(1..=96).contains(&value))
+        || values.iter().sum::<usize>() != 100 {
+        return PRETRAIN_DOMAIN_WEIGHTS;
+    }
+    [values[0], values[1], values[2], values[3], values[4]]
+}
+
+fn configured_pretraining_domain_weights() -> [usize; 5] {
+    let raw = std::env::var("VERTYSHKA_CORPUS_WEIGHTS").ok();
+    parse_pretraining_domain_weights(raw.as_deref())
+}
+
 } // бережный fine-tuning поверх уже обученных весов
 const SFT_WARMUP: f32 = 50.0;
 const BETA1: f32 = 0.9;
@@ -4885,6 +4904,8 @@ fn load_data(rust_file: Option<&str>) -> Option<Data> {
     let mut train: Vec<Vec<u16>> = Vec::with_capacity(sources.len() + 2);
     let mut train_domains = Vec::with_capacity(sources.len() + 2);
     let mut train_weights = Vec::with_capacity(sources.len() + 2);
+    let domain_weights = configured_pretraining_domain_weights();
+    println!("Pretraining corpus weights RUST/RUS/AGENT/MATH/ENG={:?} (sum=100)", domain_weights);
     let mut val: Vec<(String, Vec<u16>)> = Vec::new();
     for (source_index, (label, path)) in sources.iter().enumerate() {
         let bytes = fs::metadata(path).map(|meta| meta.len()).unwrap_or(0);
@@ -4908,7 +4929,7 @@ fn load_data(rust_file: Option<&str>) -> Option<Data> {
         println!("Корпус {}: {} train-токенов", label, tokens.len());
         train.push(repeat_to_window(tokens));
         train_domains.push((*label).to_string());
-        train_weights.push(pretraining_weight(bytes, PRETRAIN_DOMAIN_WEIGHTS[source_index]));
+        train_weights.push(pretraining_weight(bytes, domain_weights[source_index]));
     }
 
     // Optional Wikipedia domains: built-in curated articles and separately attributed live downloads.
@@ -6106,6 +6127,8 @@ fn t_weighted_sampler() -> bool {
         counts[source] += 1;
     }
     counts == weights
+        && parse_pretraining_domain_weights(Some("35,25,15,15,10")) == [35, 25, 15, 15, 10]
+        && parse_pretraining_domain_weights(Some("1,1,1,1,1")) == PRETRAIN_DOMAIN_WEIGHTS
         && (0..schedule.len() as u64).all(|step| {
             weighted_source_for_window(&weights, step) == Some(schedule[step as usize])
                 && weighted_source_for_window(&weights, step + 64) == Some(schedule[step as usize])
@@ -7545,7 +7568,7 @@ fn main() {
     println!("Контекст 2048; FULL хранит локальные attention-строки компактно (32 позиции).");
     println!("Обучение: micro-batch={} × accumulation={} окон, effective={} токенов/optimizer step; LR={}, warmup={}, cosine-план={} шагов; CPU optimizer threads={}", BATCH, ACCUM_STEPS, BATCH * ACCUM_STEPS * BLOCK, training_lr(), WARMUP, PLAN_STEPS, optimizer_threads(TOTAL));
     println!("Early stopping: patience={} validation-проверок, min_delta={}; sampler weights Rust/RU/Agent/Math/EN={:?}; tiny corpora and memory use weight 1",
-        EARLY_STOP_PATIENCE, EARLY_STOP_MIN_DELTA, PRETRAIN_DOMAIN_WEIGHTS);
+        EARLY_STOP_PATIENCE, EARLY_STOP_MIN_DELTA, configured_pretraining_domain_weights());
     println!("BPE: словарь {} (спец 6 + байты 256 + merges {})", VOCAB, bpe().merges.len());
     match gpu::name() {
         Some(n) => println!("CUDA/cuBLAS GPU: {}", n),
