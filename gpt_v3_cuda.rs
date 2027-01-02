@@ -63,6 +63,10 @@ fn training_lr() -> f32 {
         .unwrap_or(LR)
 }
 
+fn pretraining_warmup_scale(global_step: u64) -> f32 {
+    (global_step as f32 / WARMUP).clamp(0.0, 1.0)
+}
+
 fn checkpoint_every() -> usize {
     std::env::var("VERTYSHKA_CHECKPOINT_EVERY")
         .ok()
@@ -4335,7 +4339,7 @@ impl Model {
             } else {
                 let progress = (next_t as f32 / PLAN_STEPS).min(1.0);
                 let cosine = 0.1 + 0.45 * (1.0 + (std::f32::consts::PI * progress).cos());
-                training_lr() * (self.t as f32 / WARMUP).min(1.0) * cosine
+                training_lr() * pretraining_warmup_scale(next_t) * cosine
             };
             let optimizer_started = Instant::now();
             let (grad_norm, gpu_adam) = match gpu::adam_with_decay(
@@ -5675,6 +5679,13 @@ fn t_top_k_selection() -> bool {
     one == vec![(9.0, 1)]
 }
 
+fn t_pretraining_warmup() -> bool {
+    pretraining_warmup_scale(0) == 0.0
+        && (pretraining_warmup_scale(1) - 0.002).abs() < 1e-7
+        && pretraining_warmup_scale(500) == 1.0
+        && pretraining_warmup_scale(501) == 1.0
+}
+
 fn t_pre_tokenizer() -> bool {
     let long_spaces = " ".repeat(257);
     let long_tabs = "\t".repeat(90);
@@ -6273,9 +6284,10 @@ fn t_tokenizer_domain_stats() -> bool {
 }
 
 fn self_test() -> bool {
-    let tests: [(&str, fn() -> bool); 28] = [
+    let tests: [(&str, fn() -> bool); 29] = [
         ("tokenizer", t_tokenizer), ("generation tokens", t_generation_tokens),
-        ("top-k selection", t_top_k_selection), ("pre-tokenizer bounds", t_pre_tokenizer),
+        ("top-k selection", t_top_k_selection), ("pretraining LR warmup", t_pretraining_warmup),
+        ("pre-tokenizer bounds", t_pre_tokenizer),
         ("parameter count", t_parameter_count), ("50M->100M padding copy", t_padded_matrix_copy), ("morph", t_morph),
         ("rmsnorm", t_rmsnorm), ("rope", t_rope), ("softmax", t_softmax),
         ("adam", t_adam), ("parallel Adam (large vector)", t_adam_parallel), ("assistant loss mask", t_masked_loss), ("SFT JSONL parser", t_sft_json_parser),
@@ -6308,6 +6320,7 @@ mod tests {
     #[test] fn tokenizer() { assert!(t_tokenizer()); }
     #[test] fn generation_tokens() { assert!(t_generation_tokens()); }
     #[test] fn top_k_selection() { assert!(t_top_k_selection()); }
+    #[test] fn pretraining_lr_warmup() { assert!(t_pretraining_warmup()); }
     #[test] fn pre_tokenizer_bounds() { assert!(t_pre_tokenizer()); }
     #[test] fn parameter_count() { assert!(t_parameter_count()); }
     #[test] fn padded_matrix_copy_for_checkpoint_migration() { assert!(t_padded_matrix_copy()); }
