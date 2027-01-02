@@ -49,11 +49,17 @@ jobs:
               "update_training_progress",
               "VERTYSHKA_LR",
               "VERTYSHKA_CHECKPOINT_EVERY",
+              "train_mode_ui",
+              "build_sft_dataset_if_missing",
+              "--sft-val",
+              "checkpoint_sync_worker",
+              "archive_every_ui",
+              "restore_backup_btn",
           )
           for token in required:
               assert token in source, f"Notebook is missing required pipeline component: {token}"
           assert "train_torch.py" not in source, "Colab must use native Rust/CUDA training, not legacy PyTorch."
-assert "--tokenize " not in source, "Rust CLI does not implement the obsolete --tokenize flag."
+          assert "--tokenize " not in source, "Rust CLI does not implement the obsolete --tokenize flag."
           sequence = source[source.index("def run_pipeline"):source.index("\ndef launch")]
           order = (
               sequence.index("build_cuda_and_rust("),
@@ -62,5 +68,5 @@ assert "--tokenize " not in source, "Rust CLI does not implement the obsolete --
               sequence.index("train_native("),
           )
           assert order == tuple(sorted(order)), f"Invalid START pipeline order: {order}"
-          print("Vertyshka_AI_Colab.ipynb: one code cell, syntax and START pipeline OK")
+          print("Vertyshka_AI_Colab.ipynb: one code cell, syntax, pretraining/SFT and checkpoint flow OK")
           PY
