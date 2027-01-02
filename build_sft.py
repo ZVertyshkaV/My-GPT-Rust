@@ -186,11 +186,15 @@ def collect(category: str, quota: int, tokenizer: MorphBPEv6, args, MinHash, Min
     seen = set()
     lsh = MinHashLSH(threshold=args.fuzzy_threshold, num_perm=64)
     sources = SOURCES[category]
-    source_limit = max(1, (quota + len(sources) - 1) // len(sources))
-
     for source_index, source in enumerate(sources):
         if source["license"] not in ALLOW_LICENSES:
             raise RuntimeError("License not allowed: " + source["id"])
+        remaining_sources = len(sources) - source_index
+        remaining_quota = quota - len(rows)
+        if remaining_quota <= 0:
+            break
+        # Redistribute quota when an earlier streaming source yields fewer valid samples.
+        source_limit = max(1, (remaining_quota + remaining_sources - 1) // remaining_sources)
         dataset = load_stream(source, args.seed + source_index, args.shuffle_buffer)
         accepted_from_source = 0
         for row in dataset:
