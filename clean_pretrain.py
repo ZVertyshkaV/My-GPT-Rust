@@ -643,7 +643,10 @@ def run_domain(domain: str, args: argparse.Namespace, tokenizer: MorphBPEv6 | No
         path.unlink(missing_ok=True)
 
     write_binary = tokenizer is not None and not args.no_binary_shards
-    if args.append and output.exists() and write_binary and token_output.exists() and token_output.stat().st_size % 4:
+    if args.append and output.exists() and write_binary and not token_output.exists():
+        # Avoid publishing a .u32 file containing only appended rows as if it covered the full corpus.
+        write_binary = False
+    if args.append and output.exists() and write_binary and token_output.stat().st_size % 4:
         raise RuntimeError(f"Existing token shard has invalid u32 length: {token_output}")
 
     append_mode = args.append and output.exists()
