@@ -4,7 +4,17 @@
 
 Профиль FULL 100M: 99 605 184 параметра; D=768, F=2048; 13 уникальных слоёв × 2 прохода с общими весами; GQA 8/4, head_dim=96; контекст 2048; локальное окно 32; MorphBPE v6 vocab=8192.
 
-В текущем Rust/CUDA коде есть cuBLAS GEMM и отдельные device kernels, но полный цикл optimizer step не является полностью device-resident. Встречаются host-side optimizer state/update и копирования между CPU и GPU в отдельных операциях. Поэтому простая смена GEMM API на cublasGemmEx не гарантирует 2–3×. Целевой результат <1.0 s/step и VRAM 6–7 GB **не реализован и не подтверждён**.
+В текущем Rust/CUDA коде уже реализованы persistent GPU weights, GPU accumulation матричных dW, GPU AdamW с моментами m/v в VRAM и fused decoupled weight decay. Поэтому утверждение, что optimizer state/update остаются на CPU, неверно. Полный training pipeline всё ещё гибридный: embedding backward передаёт с CPU на GPU `dX` и token IDs для каждого microbatch и синхронизирует stream; градиенты RMSNorm/QK-Norm накапливаются на CPU и перед AdamW загружаются sparse ranges; обновлённые norm scales копируются обратно на CPU, поскольку текущий RMSNorm использует host slices. При BATCH=1, ACCUM_STEPS=4, BLOCK=2048, D=768 embedding backward передаёт около 24.03 MiB H2D за optimizer step и выполняет 4 stream sync. Sparse norm gradients составляют около 90.75 KiB H2D на шаг; обновлённые norm weights — около 90.75 KiB D2H. Полная модель возвращается на CPU для checkpoint serialization, а не после каждого GEMM. Поэтому bottleneck — оставшиеся CPU backward/activation paths, embedding-gradient staging и частые sync, а не CPU AdamW. Простая смена GEMM API на cublasGemmEx не гарантирует 2–3×. Целевой результат <1.0 s/step и VRAM 6–7 GB **не реализован и не подтверждён**.
+
+## Подтверждённая карта передач данных (по текущему `gpt_v3_cuda.rs`)
+
+- `begin_gradient_accumulation()` очищает persistent `adam_grad` на GPU; матричные градиенты слоёв накапливаются в VRAM.
+- `adam_with_decay()` выполняет global-norm reduction, clipping, AdamW и decay на GPU. Моменты `m/v` остаются в device buffers между шагами.
+- `accumulate_embedding_gradient()` пока делает H2D token IDs + `dX` и `cudaStreamSynchronize` на каждом microbatch. При текущих размерах это примерно 24.03 MiB и 4 синхронизации на optimizer step.
+- `accumulate_host_grad()` складывает только `host_gradient_ranges()` (RMSNorm/QK-Norm/LNF), затем эти sparse ranges загружаются перед AdamW.
+- После AdamW на CPU копируются только host-consumed norm ranges; полный массив весов нужен на CPU при сохранении checkpoint.
+
+Это baseline для следующего изменения. Сначала оптимизировать embedding-gradient staging (пакетировать четыре microbatch и сократить stream sync), затем измерить CPU fallback/activation transfers. Не менять семантику backward и не заявлять ускорение без GPU benchmark и сравнения градиентов с reference.
 
 ## Приоритет внедрения
 
