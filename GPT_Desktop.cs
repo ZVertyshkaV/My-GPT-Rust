@@ -2251,7 +2251,7 @@ namespace GPTDesktop
             chatCandyButton.Enabled = false;
             chatCandyButton.Text = "🍬 Конфетка принята";
             chatFeedbackStatus.Text = addedToSft
-                ? "Сохранено в quality_feedback.jsonl и добавлено в SFT."
+                ? "Оценка сохранена; SFT-пара готова в quality_feedback_sft.jsonl."
                 : "Оценка сохранена в quality_feedback.jsonl.";
             AppendConsole("CHAT_CANDY_SAVED: rating=correct" + (addedToSft ? ", SFT example added" : ""), Green);
         }
