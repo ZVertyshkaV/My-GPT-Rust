@@ -4,7 +4,7 @@
 
 Профиль FULL 100M: 99 605 184 параметра; D=768, F=2048; 13 уникальных слоёв × 2 прохода с общими весами; GQA 8/4, head_dim=96; контекст 2048; локальное окно 32; MorphBPE v6 vocab=8192.
 
-В текущем Rust/CUDA коде уже реализованы persistent GPU weights, GPU accumulation матричных dW, GPU AdamW с моментами m/v в VRAM и fused decoupled weight decay. Поэтому утверждение, что optimizer state/update остаются на CPU, неверно. Полный training pipeline всё ещё гибридный: embedding backward передаёт с CPU на GPU `dX` и token IDs для каждого microbatch и синхронизирует stream; градиенты RMSNorm/QK-Norm накапливаются на CPU и перед AdamW загружаются sparse ranges; обновлённые norm scales копируются обратно на CPU, поскольку текущий RMSNorm использует host slices. При BATCH=1, ACCUM_STEPS=4, BLOCK=2048, D=768 embedding backward передаёт около 24.03 MiB H2D за optimizer step и выполняет 4 stream sync. Sparse norm gradients составляют около 90.75 KiB H2D на шаг; обновлённые norm weights — около 90.75 KiB D2H. Полная модель возвращается на CPU для checkpoint serialization, а не после каждого GEMM. Поэтому bottleneck — оставшиеся CPU backward/activation paths, embedding-gradient staging и частые sync, а не CPU AdamW. Простая смена GEMM API на cublasGemmEx не гарантирует 2–3×. Целевой результат <1.0 s/step и VRAM 6–7 GB **не реализован и не подтверждён**.
+В текущем Rust/CUDA коде уже реализованы persistent GPU weights, GPU accumulation матричных dW и GPU AdamW: global-norm clipping, fused decoupled weight decay и состояния m/v выполняются/хранятся на GPU. Это не следует переписывать заново. При этом Transformer activations всё ещё хранятся в host `Vec<f32>`, поэтому многие операции делают H2D → kernel/GEMM → D2H → stream sync между соседними слоями. Embedding backward — лишь один небольшой участок (около 24.03 MiB H2D и 4 sync за шаг), а не общий трафик. Подробный подсчёт только FFN forward и linear backward для текущего FULL 100M даёт ориентир около 10.10 GiB H2D + 10.35 GiB D2H на optimizer step, ещё без RMSNorm, RoPE, attention, cross entropy, embedding и остальных forward GEMM. Это расчёт по размерам буферов в исходниках, а не Nsight-замер; полный фактический трафик следует подтвердить профилем. Основной bottleneck — активационный ping-pong и sync, а не CPU AdamW. Целевой результат <1.0 s/step и VRAM 6–7 GB **не реализован и не подтверждён**.
 
 ## Подтверждённая карта передач данных (по текущему `gpt_v3_cuda.rs`)
 
@@ -14,7 +14,7 @@
 - `accumulate_host_grad()` складывает только `host_gradient_ranges()` (RMSNorm/QK-Norm/LNF), затем эти sparse ranges загружаются перед AdamW.
 - После AdamW на CPU копируются только host-consumed norm ranges; полный массив весов нужен на CPU при сохранении checkpoint.
 
-Это baseline для следующего изменения. Сначала оптимизировать embedding-gradient staging (пакетировать четыре microbatch и сократить stream sync), затем измерить CPU fallback/activation transfers. Не менять семантику backward и не заявлять ускорение без GPU benchmark и сравнения градиентов с reference.
+Этот файл сохраняет общую архитектурную дорожную карту. Приоритет теперь не точечная оптимизация embedding backward, а устранение всех host activation round-trip. Подробный аудит с оценкой MiB/GiB на текущем шаге, профилями T4/GTX 1650, этапами внедрения и проверками находится в [`CUDA_TRANSFER_ELIMINATION_PLAN_T4_GTX1650_RU.md`](CUDA_TRANSFER_ELIMINATION_PLAN_T4_GTX1650_RU.md). Пункт Device-side AdamW ниже уже реализован в текущем коде; его не считать незавершённой работой. Любое ускорение подтверждать Nsight и benchmark.
 
 ## Приоритет внедрения
 
@@ -37,11 +37,9 @@
 
 Критерий готовности: в профиле один запланированный H2D для batch, отсутствие параметрических H2D/D2H в каждом слое, корректная проверка resume/checkpoint.
 
-### 2. Device-side AdamW, global norm и clipping
+### 2. Device-side AdamW, global norm и clipping — реализовано
 
-Хранить m, v, FP32 master weights и gradient accumulation buffers на GPU. Global L2 norm делать в два этапа reduction (partials + final reduction), clipping multiplier вычислять на GPU, обновление AdamW применять kernel-ом к параметрам. На CPU отправлять scalar loss и norm периодически, а не каждый параметр.
-
-Переходить на это только после теста одного шага против CPU reference: loss, gradients, weight delta и moments в заданном допуске.
+В текущем `gpt_v3_cuda.rs` уже есть persistent device buffers для `m`, `v`, `adam_grad`, device-side global-norm reduction/clipping и `adam_update_device` с fused weight decay. Не переписывать этот участок заново. Оставшаяся задача вокруг optimizer — перевести RMSNorm/QK-Norm backward и накопление их sparse gradients на device, чтобы убрать последний регулярный H2D/D2H обмен параметрическими градиентами перед/после AdamW. При этом обязательно сохранить проверку одного шага против CPU reference и корректность checkpoint save/reload.
 
 ### 3. Mixed precision на Tensor Cores T4
 
