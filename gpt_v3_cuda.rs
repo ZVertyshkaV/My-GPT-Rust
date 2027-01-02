@@ -857,6 +857,13 @@ mod gpu {
     pub fn reset_ffn_cache(_: usize) {}
     pub fn begin_ffn_backward() -> bool { false }
     pub fn ffn_backward(_: &[f32], _: &mut [f32], _: &[f32], _: &[f32], _: &[f32], _: &mut [f32], _: usize, _: f32) -> bool { false }
+    pub fn reset_attention_cache(_: usize) {}
+    pub fn attention_cache_enabled(_: usize) -> bool { false }
+    pub fn begin_attention_backward() -> bool { false }
+    pub fn local_attention_forward_cached(_: &[f32], _: &[f32], _: &[f32], _: &mut [f32], _: usize, _: f32, _: usize) -> bool { false }
+    pub fn local_attention_backward_cached(_: &[f32], _: &mut [f32], _: &mut [f32], _: &mut [f32], _: usize, _: f32, _: usize) -> bool { false }
+    pub fn global_attention_forward_cached(_: &[f32], _: &[f32], _: &[f32], _: &mut [f32], _: usize, _: usize, _: f32, _: usize, _: usize) -> bool { false }
+    pub fn global_attention_backward_cached(_: &[f32], _: &mut [f32], _: &mut [f32], _: &mut [f32], _: usize, _: usize, _: f32, _: usize, _: usize) -> bool { false }
 }
 
 #[cfg(cuda)]
@@ -962,6 +969,8 @@ mod gpu {
     type VkSwiGluBackwardPackedDevice = unsafe extern "C" fn(*const f32, *const f32, *const f32, *mut f32, i32, i32, f32, H) -> i32;
     type VkLocalAttentionForward = unsafe extern "C" fn(*const f32, *const f32, *const f32, *mut f32, *mut f32, i32, i32, i32, i32, i32, i32, f32) -> i32;
     type VkLocalAttentionBackward = unsafe extern "C" fn(*const f32, *const f32, *const f32, *const f32, *const f32, *mut f32, *mut f32, *mut f32, i32, i32, i32, i32, i32, i32, f32) -> i32;
+    type VkLocalAttentionForwardDevice = unsafe extern "C" fn(*const f32, *const f32, *const f32, *mut f32, *mut f32, i32, i32, i32, i32, i32, i32, f32, H) -> i32;
+    type VkLocalAttentionBackwardDevice = unsafe extern "C" fn(*const f32, *const f32, *const f32, *const f32, *const f32, *mut f32, *mut f32, *mut f32, *mut f32, i32, i32, i32, i32, i32, i32, f32, H) -> i32;
     type VkAdamUpdateDevice = unsafe extern "C" fn(
         *mut f32, *const f32, *mut f32, *mut f32, *mut f64, *mut f64, *mut i32,
         *const u64, usize, usize, i32, f32, f32, f32, f32, f32, f32, f32, H) -> i32;
@@ -994,6 +1003,8 @@ mod gpu {
         swiglu_backward_packed_device: VkSwiGluBackwardPackedDevice,
         local_attention_forward: VkLocalAttentionForward,
         local_attention_backward: VkLocalAttentionBackward,
+        local_attention_forward_device: VkLocalAttentionForwardDevice,
+        local_attention_backward_device: VkLocalAttentionBackwardDevice,
         adam_update_device: VkAdamUpdateDevice,
         embedding_lookup_device: VkEmbeddingLookupDevice,
         add_scaled_device: VkAddScaledDevice,
@@ -1021,6 +1032,8 @@ mod gpu {
                 swiglu_backward_packed_device: symbol(module, b"vk_swiglu_backward_packed_device\0")?,
                 local_attention_forward: symbol(module, b"vk_local_attention_forward\0")?,
                 local_attention_backward: symbol(module, b"vk_local_attention_backward\0")?,
+                local_attention_forward_device: symbol(module, b"vk_local_attention_forward_device\0")?,
+                local_attention_backward_device: symbol(module, b"vk_local_attention_backward_device\0")?,
                 adam_update_device: symbol(module, b"vk_adam_update_device\0")?,
                 embedding_lookup_device: symbol(module, b"vk_embedding_lookup_device\0")?,
                 add_scaled_device: symbol(module, b"vk_add_scaled_device\0")?,
@@ -1039,6 +1052,20 @@ mod gpu {
         fn empty() -> Self {
             Self { hat: null_mut(), rstd: null_mut(), norm_out: null_mut(),
                 gate: null_mut(), up: null_mut(), act: null_mut(), rows_capacity: 0 }
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    struct AttentionCacheSlot {
+        q: H, k: H, v: H, att: H,
+        rows_capacity: usize,
+        local: bool,
+        ready: bool,
+    }
+    impl AttentionCacheSlot {
+        fn empty(local: bool) -> Self {
+            Self { q: null_mut(), k: null_mut(), v: null_mut(), att: null_mut(),
+                rows_capacity: 0, local, ready: false }
         }
     }
 
@@ -1091,6 +1118,9 @@ mod gpu {
         ffn_backward_cursor: usize,
         ffn_cache_enabled: bool,
         ffn_cache_logged: bool,
+        attention_cache: Vec<AttentionCacheSlot>,
+        attention_cache_enabled: bool,
+        attention_cache_logged: bool,
         name: String,
     }
     unsafe impl Send for Gpu {}
@@ -1260,6 +1290,175 @@ mod gpu {
             return false;
         }
         g.ffn_backward_cursor = g.ffn_cache_count;
+        true
+    }
+
+
+    fn release_attention_slot(slot: AttentionCacheSlot, cuda_free: CudaFree) {
+        unsafe {
+            for ptr in [slot.q, slot.k, slot.v, slot.att] {
+                if !ptr.is_null() { let _ = cuda_free(ptr); }
+            }
+        }
+    }
+
+    fn release_attention_cache(g: &mut Gpu) {
+        let free = g.cuda_free;
+        for slot in g.attention_cache.drain(..) { release_attention_slot(slot, free); }
+        g.attention_cache_enabled = false;
+    }
+
+    fn allocate_attention_slot(cuda_malloc: CudaMalloc, cuda_free: CudaFree,
+        rows: usize, local: bool) -> Result<AttentionCacheSlot, String> {
+        let qn = rows.checked_mul(super::D).ok_or("attention Q cache size overflow")?;
+        let kn = rows.checked_mul(super::KV).ok_or("attention KV cache size overflow")?;
+        let attn = if local {
+            super::N_HEAD.checked_mul(super::BLOCK)
+                .and_then(|x| x.checked_mul(super::WINDOW))
+                .ok_or("local attention map cache size overflow")?
+        } else { 0 };
+        let mut slot = AttentionCacheSlot::empty(local);
+        let result = unsafe {
+            (|| -> Result<(), String> {
+                slot.q = alloc(cuda_malloc, qn, "attention cached Q")?;
+                slot.k = alloc(cuda_malloc, kn, "attention cached K")?;
+                slot.v = alloc(cuda_malloc, kn, "attention cached V")?;
+                if local { slot.att = alloc(cuda_malloc, attn, "attention cached local map")?; }
+                Ok(())
+            })()
+        };
+        if let Err(error) = result { release_attention_slot(slot, cuda_free); return Err(error); }
+        slot.rows_capacity = rows;
+        Ok(slot)
+    }
+
+    fn ensure_attention_cache(g: &mut Gpu, rows: usize) -> Result<(), String> {
+        let passes = super::N_LAYER * super::LOOP;
+        if g.attention_cache.len() != passes {
+            release_attention_cache(g);
+            g.attention_cache = (0..passes)
+                .map(|pass| AttentionCacheSlot::empty(super::is_local(pass % super::N_LAYER)))
+                .collect();
+        }
+        let malloc = g.cuda_malloc;
+        let free = g.cuda_free;
+        for pass in 0..passes {
+            let local = super::is_local(pass % super::N_LAYER);
+            let slot = g.attention_cache[pass];
+            if slot.rows_capacity < rows || slot.local != local
+                || slot.q.is_null() || slot.k.is_null() || slot.v.is_null()
+                || (local && slot.att.is_null()) {
+                let replacement = match allocate_attention_slot(malloc, free, rows, local) {
+                    Ok(slot) => slot,
+                    Err(error) => { release_attention_cache(g); return Err(error); }
+                };
+                let old = std::mem::replace(&mut g.attention_cache[pass], replacement);
+                release_attention_slot(old, free);
+            }
+        }
+        Ok(())
+    }
+
+    fn attention_cache_required(rows: usize) -> Option<usize> {
+        let passes = super::N_LAYER * super::LOOP;
+        let qn = rows.checked_mul(super::D)?;
+        let kn = rows.checked_mul(super::KV)?;
+        let local_attn = super::N_HEAD.checked_mul(super::BLOCK)?.checked_mul(super::WINDOW)?;
+        let mut floats = 0usize;
+        for pass in 0..passes {
+            let local = super::is_local(pass % super::N_LAYER);
+            floats = floats.checked_add(qn.checked_add(kn.checked_mul(2)?)?
+                .checked_add(if local { local_attn } else { 0 })?)?;
+        }
+        floats.checked_mul(4)
+    }
+
+    fn mark_attention_cache_failure(reason: &str) {
+        if !GPU_EXECUTION_FAILED.swap(true, Ordering::Relaxed) {
+            eprintln!("CUDA attention cache failed: {}; optimizer step is cancelled.", reason);
+        }
+    }
+
+    pub fn reset_attention_cache(rows: usize) {
+        let Some(workers) = get() else { return; };
+        let Some(lock) = workers.first() else { return; };
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let g = &mut *guard;
+        g.attention_cache_enabled = false;
+        if rows == 0 || rows > super::BLOCK || !g.adam_grad_accum_active {
+            if !g.attention_cache.is_empty() { release_attention_cache(g); }
+            return;
+        }
+        let mode = std::env::var("VERTYSHKA_ATTN_DEVICE_CACHE").unwrap_or_else(|_| "auto".to_string());
+        if mode == "0" || mode.eq_ignore_ascii_case("false") || mode.eq_ignore_ascii_case("off") {
+            if !g.attention_cache.is_empty() { release_attention_cache(g); }
+            return;
+        }
+        let force = mode == "1" || mode.eq_ignore_ascii_case("true") || mode.eq_ignore_ascii_case("on");
+        if !force && !g.tensor_cores_enabled {
+            if !g.attention_cache.is_empty() { release_attention_cache(g); }
+            return;
+        }
+        let passes = super::N_LAYER * super::LOOP;
+        let ready_alloc = g.attention_cache.len() == passes
+            && g.attention_cache.iter().enumerate().all(|(pass, slot)| {
+                let local = super::is_local(pass % super::N_LAYER);
+                slot.rows_capacity >= rows && slot.local == local
+                    && !slot.q.is_null() && !slot.k.is_null() && !slot.v.is_null()
+                    && (!local || !slot.att.is_null())
+            });
+        if ready_alloc {
+            for slot in &mut g.attention_cache { slot.ready = false; }
+            g.attention_cache_enabled = true;
+            if !g.attention_cache_logged {
+                if let Some(bytes) = attention_cache_required(rows) {
+                    eprintln!("Attention device-resident cache: ON ({} passes, {:.0} MiB; global P recomputed in backward)",
+                        passes, bytes as f64 / (1024.0 * 1024.0));
+                }
+                g.attention_cache_logged = true;
+            }
+            return;
+        }
+        if !g.attention_cache.is_empty() { release_attention_cache(g); }
+        let Some(required) = attention_cache_required(rows) else { return; };
+        let mut free_bytes = 0usize;
+        let mut _total_bytes = 0usize;
+        if unsafe { (g.cuda_mem_get_info)(&mut free_bytes, &mut _total_bytes) } != 0 { return; }
+        // FFN cache is already allocated; keep 2 GiB for the remainder of the graph.
+        let reserve = if force { 512usize * 1024 * 1024 } else { 2usize * 1024 * 1024 * 1024 };
+        if free_bytes < required.saturating_add(reserve) { return; }
+        if let Err(error) = ensure_attention_cache(g, rows) {
+            if !g.attention_cache_logged {
+                eprintln!("Attention device cache disabled (allocation failed): {}", error);
+                g.attention_cache_logged = true;
+            }
+            return;
+        }
+        g.attention_cache_enabled = true;
+        if !g.attention_cache_logged {
+            eprintln!("Attention device-resident cache: ON ({} passes, {:.0} MiB; global P recomputed in backward)",
+                passes, required as f64 / (1024.0 * 1024.0));
+            g.attention_cache_logged = true;
+        }
+    }
+
+    pub fn attention_cache_enabled(pass: usize) -> bool {
+        let Some(workers) = get() else { return false; };
+        let Some(lock) = workers.first() else { return false; };
+        let g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        g.attention_cache_enabled && pass < g.attention_cache.len()
+    }
+
+    pub fn begin_attention_backward() -> bool {
+        let Some(workers) = get() else { return false; };
+        let Some(lock) = workers.first() else { return false; };
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let g = &mut *guard;
+        if !g.attention_cache_enabled { return false; }
+        if g.attention_cache.iter().any(|slot| !slot.ready) {
+            mark_attention_cache_failure("not every attention pass populated its device cache");
+            return false;
+        }
         true
     }
 
@@ -1506,6 +1705,9 @@ mod gpu {
                 ffn_backward_cursor: 0,
                 ffn_cache_enabled: false,
                 ffn_cache_logged: false,
+                attention_cache: Vec::new(),
+                attention_cache_enabled: false,
+                attention_cache_logged: false,
                 name: format!("NVIDIA CUDA/cuBLAS {} ({} устройств; {}; native CUDA kernels {})",
                     version, count,
                     if tensor_cores_enabled { "Tensor Cores FAST_16F; FP32 storage/accumulation" } else { "FP32 SGEMM fallback" },
@@ -1737,6 +1939,199 @@ mod gpu {
         });
         if ok { record_kernel_io(3 * n * 4, 2 * n * 4); }
         ok
+    }
+
+
+    pub fn local_attention_forward_cached(q: &[f32], k: &[f32], v: &[f32], ao: &mut [f32],
+        t: usize, scale: f32, pass: usize) -> bool {
+        let (Some(qn), Some(kn)) = (t.checked_mul(super::D), t.checked_mul(super::KV)) else {
+            mark_attention_cache_failure("local forward size overflow"); return false;
+        };
+        if t == 0 || t > super::BLOCK || q.len() < qn || k.len() < kn || v.len() < kn || ao.len() < qn {
+            mark_attention_cache_failure("local forward tensor dimensions are invalid"); return false;
+        }
+        let Some(workers) = get() else { mark_attention_cache_failure("local cache CUDA context is unavailable"); return false; };
+        let Some(lock) = workers.first() else { mark_attention_cache_failure("local cache worker is unavailable"); return false; };
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let g = &mut *guard;
+        if !g.attention_cache_enabled || pass >= g.attention_cache.len() || !g.attention_cache[pass].local {
+            mark_attention_cache_failure("local cache slot is unavailable"); return false;
+        }
+        let slot = g.attention_cache[pass];
+        let Some(kernels) = g.kernels else { mark_attention_cache_failure("local device kernels are unavailable"); return false; };
+        let started = std::time::Instant::now();
+        let result = unsafe {
+            (|| -> Result<(), String> {
+                status((g.cuda_memcpy_async)(slot.q, q.as_ptr().cast(), qn * 4, CUDA_MEMCPY_HOST_TO_DEVICE, g.stream), "local Q H2D")?;
+                status((g.cuda_memcpy_async)(slot.k, k.as_ptr().cast(), kn * 4, CUDA_MEMCPY_HOST_TO_DEVICE, g.stream), "local K H2D")?;
+                status((g.cuda_memcpy_async)(slot.v, v.as_ptr().cast(), kn * 4, CUDA_MEMCPY_HOST_TO_DEVICE, g.stream), "local V H2D")?;
+                status((kernels.local_attention_forward_device)(
+                    slot.q.cast(), slot.k.cast(), slot.v.cast(), slot.att.cast(), g.a.cast(),
+                    t as i32, super::N_HEAD as i32, super::N_KV as i32, super::HD as i32,
+                    super::BLOCK as i32, super::WINDOW as i32, scale, g.stream),
+                    "local attention forward device")?;
+                status((g.cuda_memcpy_async)(ao.as_mut_ptr().cast(), g.a.cast(), qn * 4, CUDA_MEMCPY_DEVICE_TO_HOST, g.stream),
+                    "local attention output D2H")?;
+                status((g.cuda_stream_synchronize)(g.stream), "local forward synchronize")?;
+                Ok(())
+            })()
+        };
+        if let Err(error) = result {
+            unsafe { let _ = (g.cuda_stream_synchronize)(g.stream); }
+            mark_attention_cache_failure(&format!("local forward: {}", error));
+            return false;
+        }
+        g.attention_cache[pass].ready = true;
+        record_pipeline_io((qn + 2 * kn) * 4, qn * 4, started.elapsed());
+        true
+    }
+
+    pub fn local_attention_backward_cached(dout: &[f32], dq: &mut [f32], dk: &mut [f32],
+        dv: &mut [f32], t: usize, scale: f32, pass: usize) -> bool {
+        let (Some(qn), Some(kn)) = (t.checked_mul(super::D), t.checked_mul(super::KV)) else {
+            mark_attention_cache_failure("local backward size overflow"); return false;
+        };
+        if t == 0 || t > super::BLOCK || dout.len() < qn || dq.len() < qn || dk.len() < kn || dv.len() < kn {
+            mark_attention_cache_failure("local backward tensor dimensions are invalid"); return false;
+        }
+        let Some(workers) = get() else { mark_attention_cache_failure("local backward CUDA context is unavailable"); return false; };
+        let Some(lock) = workers.first() else { mark_attention_cache_failure("local backward worker is unavailable"); return false; };
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let g = &mut *guard;
+        if !g.attention_cache_enabled || pass >= g.attention_cache.len()
+            || !g.attention_cache[pass].local || !g.attention_cache[pass].ready {
+            mark_attention_cache_failure("local backward cache slot is not ready"); return false;
+        }
+        let slot = g.attention_cache[pass];
+        let Some(kernels) = g.kernels else { mark_attention_cache_failure("local backward kernels are unavailable"); return false; };
+        let started = std::time::Instant::now();
+        let result = unsafe {
+            (|| -> Result<(), String> {
+                status((g.cuda_memcpy_async)(g.a, dout.as_ptr().cast(), qn * 4, CUDA_MEMCPY_HOST_TO_DEVICE, g.stream), "local dO H2D")?;
+                status((kernels.local_attention_backward_device)(
+                    slot.q.cast(), slot.k.cast(), slot.v.cast(), slot.att.cast(),
+                    g.a.cast(), g.attn_scores.cast(), g.b.cast(), g.c.cast(), g.attn_probs.cast(),
+                    t as i32, super::N_HEAD as i32, super::N_KV as i32, super::HD as i32,
+                    super::BLOCK as i32, super::WINDOW as i32, scale, g.stream),
+                    "local attention backward device")?;
+                status((g.cuda_memcpy_async)(dq.as_mut_ptr().cast(), g.b.cast(), qn * 4, CUDA_MEMCPY_DEVICE_TO_HOST, g.stream), "local dQ D2H")?;
+                status((g.cuda_memcpy_async)(dk.as_mut_ptr().cast(), g.c.cast(), kn * 4, CUDA_MEMCPY_DEVICE_TO_HOST, g.stream), "local dK D2H")?;
+                status((g.cuda_memcpy_async)(dv.as_mut_ptr().cast(), g.attn_probs.cast(), kn * 4, CUDA_MEMCPY_DEVICE_TO_HOST, g.stream), "local dV D2H")?;
+                status((g.cuda_stream_synchronize)(g.stream), "local backward synchronize")?;
+                Ok(())
+            })()
+        };
+        if let Err(error) = result {
+            unsafe { let _ = (g.cuda_stream_synchronize)(g.stream); }
+            mark_attention_cache_failure(&format!("local backward: {}", error));
+            return false;
+        }
+        record_pipeline_io(qn * 4, (qn + 2 * kn) * 4, started.elapsed());
+        true
+    }
+
+    pub fn global_attention_forward_cached(q: &[f32], k: &[f32], v: &[f32], result: &mut [f32],
+        rows: usize, t: usize, scale: f32, pass: usize, kv: usize) -> bool {
+        let (Some(qn), Some(kn)) = (rows.checked_mul(super::HD), t.checked_mul(super::HD)) else {
+            mark_attention_cache_failure("global forward size overflow"); return false;
+        };
+        if rows == 0 || t == 0 || q.len() < qn || k.len() < kn || v.len() < kn || result.len() < qn
+            || rows != (super::N_HEAD / super::N_KV) * t {
+            mark_attention_cache_failure("global forward tensor dimensions are invalid"); return false;
+        }
+        let Some(workers) = get() else { mark_attention_cache_failure("global cache CUDA context is unavailable"); return false; };
+        let Some(lock) = workers.first() else { mark_attention_cache_failure("global cache worker is unavailable"); return false; };
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let g = &mut *guard;
+        if !g.attention_cache_enabled || pass >= g.attention_cache.len() || g.attention_cache[pass].local || kv >= super::N_KV {
+            mark_attention_cache_failure("global cache slot is unavailable"); return false;
+        }
+        let slot = g.attention_cache[pass];
+        let Some(kernels) = g.kernels else { mark_attention_cache_failure("global device kernels are unavailable"); return false; };
+        let q_offset = kv * qn;
+        let kv_offset = kv * kn;
+        let started = std::time::Instant::now();
+        let result_status = unsafe {
+            (|| -> Result<(), String> {
+                let q_ptr = (slot.q as *mut f32).add(q_offset);
+                let k_ptr = (slot.k as *mut f32).add(kv_offset);
+                let v_ptr = (slot.v as *mut f32).add(kv_offset);
+                status((g.cuda_memcpy_async)(q_ptr.cast(), q.as_ptr().cast(), qn * 4, CUDA_MEMCPY_HOST_TO_DEVICE, g.stream), "global Q H2D")?;
+                status((g.cuda_memcpy_async)(k_ptr.cast(), k.as_ptr().cast(), kn * 4, CUDA_MEMCPY_HOST_TO_DEVICE, g.stream), "global K H2D")?;
+                status((g.cuda_memcpy_async)(v_ptr.cast(), v.as_ptr().cast(), kn * 4, CUDA_MEMCPY_HOST_TO_DEVICE, g.stream), "global V H2D")?;
+                launch_gemm(g, Op::Abt, q_ptr.cast(), k_ptr.cast(), g.c, rows, t, super::HD)?;
+                status((kernels.causal_softmax_device)(g.c.cast(), rows as i32, t as i32, scale, g.stream), "global softmax")?;
+                launch_gemm(g, Op::Ab, g.c, v_ptr.cast(), g.a, rows, super::HD, t)?;
+                status((g.cuda_memcpy_async)(result.as_mut_ptr().cast(), g.a.cast(), qn * 4, CUDA_MEMCPY_DEVICE_TO_HOST, g.stream), "global AO D2H")?;
+                status((g.cuda_stream_synchronize)(g.stream), "global forward synchronize")?;
+                Ok(())
+            })()
+        };
+        if let Err(error) = result_status {
+            unsafe { let _ = (g.cuda_stream_synchronize)(g.stream); }
+            mark_attention_cache_failure(&format!("global forward: {}", error));
+            return false;
+        }
+        if kv + 1 == super::N_KV { g.attention_cache[pass].ready = true; }
+        record_pipeline_io((qn + 2 * kn) * 4, qn * 4, started.elapsed());
+        GEMM_COUNT.fetch_add(2, Ordering::Relaxed);
+        true
+    }
+
+    pub fn global_attention_backward_cached(dout: &[f32], dq: &mut [f32], dk: &mut [f32],
+        dv: &mut [f32], rows: usize, t: usize, scale: f32, pass: usize, kv: usize) -> bool {
+        let (Some(hidden), Some(head), Some(matrix)) =
+            (rows.checked_mul(super::HD), t.checked_mul(super::HD), rows.checked_mul(t))
+            else { mark_attention_cache_failure("global backward size overflow"); return false; };
+        if rows == 0 || t == 0 || dout.len() < hidden || dq.len() < hidden
+            || dk.len() < head || dv.len() < head || matrix > MAX_ATTN
+            || rows != (super::N_HEAD / super::N_KV) * t {
+            mark_attention_cache_failure("global backward tensor dimensions are invalid"); return false;
+        }
+        let Some(workers) = get() else { mark_attention_cache_failure("global backward CUDA context is unavailable"); return false; };
+        let Some(lock) = workers.first() else { mark_attention_cache_failure("global backward worker is unavailable"); return false; };
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let g = &mut *guard;
+        if !g.attention_cache_enabled || pass >= g.attention_cache.len()
+            || g.attention_cache[pass].local || !g.attention_cache[pass].ready || kv >= super::N_KV {
+            mark_attention_cache_failure("global backward cache slot is not ready"); return false;
+        }
+        let slot = g.attention_cache[pass];
+        let Some(kernels) = g.kernels else { mark_attention_cache_failure("global backward kernels are unavailable"); return false; };
+        let q_ptr = unsafe { (slot.q as *mut f32).add(kv * hidden) };
+        let k_ptr = unsafe { (slot.k as *mut f32).add(kv * head) };
+        let v_ptr = unsafe { (slot.v as *mut f32).add(kv * head) };
+        let started = std::time::Instant::now();
+        let result_status = unsafe {
+            (|| -> Result<(), String> {
+                // Recompute probabilities from cached Q/K on the device.
+                status((g.cuda_memcpy_async)(g.a, dout.as_ptr().cast(), hidden * 4, CUDA_MEMCPY_HOST_TO_DEVICE, g.stream), "global dO H2D")?;
+                launch_gemm(g, Op::Abt, q_ptr.cast(), k_ptr.cast(), g.c, rows, t, super::HD)?;
+                status((kernels.causal_softmax_device)(g.c.cast(), rows as i32, t as i32, scale, g.stream), "global backward softmax")?;
+                // dV = P^T dO; dScore = dO V^T.
+                launch_gemm(g, Op::Atb, g.c, g.a, g.b, t, super::HD, rows)?;
+                launch_gemm(g, Op::Abt, g.a, v_ptr.cast(), g.attn_scores, rows, t, super::HD)?;
+                status((kernels.attention_softmax_backward_device)(
+                    g.c.cast(), g.attn_scores.cast(), g.attn_probs.cast(),
+                    rows as i32, t as i32, scale, g.stream), "global softmax backward")?;
+                // dQ = dS K; dK = dS^T Q.
+                launch_gemm(g, Op::Ab, g.attn_probs, k_ptr.cast(), g.a, rows, super::HD, t)?;
+                launch_gemm(g, Op::Atb, g.attn_probs, q_ptr.cast(), g.c, t, super::HD, rows)?;
+                status((g.cuda_memcpy_async)(dq.as_mut_ptr().cast(), g.a.cast(), hidden * 4, CUDA_MEMCPY_DEVICE_TO_HOST, g.stream), "global dQ D2H")?;
+                status((g.cuda_memcpy_async)(dk.as_mut_ptr().cast(), g.c.cast(), head * 4, CUDA_MEMCPY_DEVICE_TO_HOST, g.stream), "global dK D2H")?;
+                status((g.cuda_memcpy_async)(dv.as_mut_ptr().cast(), g.b.cast(), head * 4, CUDA_MEMCPY_DEVICE_TO_HOST, g.stream), "global dV D2H")?;
+                status((g.cuda_stream_synchronize)(g.stream), "global backward synchronize")?;
+                Ok(())
+            })()
+        };
+        if let Err(error) = result_status {
+            unsafe { let _ = (g.cuda_stream_synchronize)(g.stream); }
+            mark_attention_cache_failure(&format!("global backward: {}", error));
+            return false;
+        }
+        record_pipeline_io(hidden * 4, (hidden + 2 * head) * 4, started.elapsed());
+        GEMM_COUNT.fetch_add(5, Ordering::Relaxed);
+        true
     }
 
     pub fn local_attention_forward(q: &[f32], k: &[f32], v: &[f32], att: &mut [f32],
@@ -3070,6 +3465,11 @@ mod gpu {
                         if !ptr.is_null() { let _ = (self.cuda_free)(ptr); }
                     }
                 }
+                for slot in self.attention_cache.drain(..) {
+                    for ptr in [slot.q, slot.k, slot.v, slot.att] {
+                        if !ptr.is_null() { let _ = (self.cuda_free)(ptr); }
+                    }
+                }
                 if !self._kernel_module.is_null() { free_library(self._kernel_module); }
                 // CUDA runtime/cuBLAS modules live for process lifetime.
             }
@@ -3475,8 +3875,12 @@ impl Work {
 /// Multi-head attention: two Q heads sharing one KV head are packed into a single GEMM.
 /// The local-window path keeps its exact CPU implementation; global attention is batched by GQA pair.
 fn attention_forward(q: &[f32], k: &[f32], v: &[f32], att: &mut [f32], ao: &mut [f32],
-    t: usize, layer: usize, scale: f32, scratch: &mut AttentionScratch) {
+    t: usize, layer: usize, pass: usize, scale: f32, scratch: &mut AttentionScratch) {
     ao.fill(0.0);
+    if gpu::attention_cache_enabled(pass) && is_local(layer) {
+        if gpu::local_attention_forward_cached(q, k, v, ao, t, scale, pass) { return; }
+        if gpu::execution_failed() { return; }
+    }
     if is_local(layer) {
         if gpu::local_attention_forward(q, k, v, att, ao, t, scale) { return; }
         gpu::record_required_cuda_fallback("local attention forward");
@@ -3506,27 +3910,35 @@ fn attention_forward(q: &[f32], k: &[f32], v: &[f32], att: &mut [f32], ao: &mut 
         }
 
         // Global attention performs QK, causal softmax and PV in one CUDA stream.
-        let gpu_done = !is_local(layer)
-            && gpu::global_attention_forward(q_pair, kh, vh, probs, result, pair_tokens, t, scale);
+        let cached_attention = gpu::attention_cache_enabled(pass);
+        let gpu_done = !is_local(layer) && if cached_attention {
+            gpu::global_attention_forward_cached(q_pair, kh, vh, result, pair_tokens, t, scale, pass, kv)
+        } else {
+            gpu::global_attention_forward(q_pair, kh, vh, probs, result, pair_tokens, t, scale)
+        };
         if !is_local(layer) && !gpu_done {
-            gpu::record_required_cuda_fallback("global attention forward");
+            if cached_attention {
+                if !gpu::execution_failed() { gpu::record_required_cuda_fallback("cached global attention forward"); }
+            } else { gpu::record_required_cuda_fallback("global attention forward"); }
         }
         if gpu_done {
-            let width = attention_width(layer);
-            let att_head_stride = BLOCK * width;
-            let att_base = kv * pair_heads * att_head_stride;
-            let att_slice = &mut att[att_base..att_base + pair_heads * att_head_stride];
-            for pair in 0..pair_heads {
-                let score_part = &probs[pair * t * t..(pair + 1) * t * t];
-                let att_head = &mut att_slice[pair * att_head_stride..(pair + 1) * att_head_stride];
-                for i in 0..t {
-                    let lo = first_seen(layer, i);
-                    let valid = i - lo + 1;
-                    let row = i * width;
-                    att_head[row..row + width].fill(0.0);
-                    let slot = attention_slot(layer, lo, lo);
-                    att_head[row + slot..row + slot + valid]
-                        .copy_from_slice(&score_part[i * t + lo..i * t + i + 1]);
+            if !cached_attention {
+                let width = attention_width(layer);
+                let att_head_stride = BLOCK * width;
+                let att_base = kv * pair_heads * att_head_stride;
+                let att_slice = &mut att[att_base..att_base + pair_heads * att_head_stride];
+                for pair in 0..pair_heads {
+                    let score_part = &probs[pair * t * t..(pair + 1) * t * t];
+                    let att_head = &mut att_slice[pair * att_head_stride..(pair + 1) * att_head_stride];
+                    for i in 0..t {
+                        let lo = first_seen(layer, i);
+                        let valid = i - lo + 1;
+                        let row = i * width;
+                        att_head[row..row + width].fill(0.0);
+                        let slot = attention_slot(layer, lo, lo);
+                        att_head[row + slot..row + slot + valid]
+                            .copy_from_slice(&score_part[i * t + lo..i * t + i + 1]);
+                    }
                 }
             }
         } else {
@@ -3607,8 +4019,12 @@ fn attention_forward(q: &[f32], k: &[f32], v: &[f32], att: &mut [f32], ao: &mut 
 /// Backward attention: batch the two Q heads that share each KV head.
 /// dV and dK are summed inside GEMM; dQ remains separate for each Q head.
 fn attention_backward(q: &[f32], k: &[f32], v: &[f32], att: &[f32], dout: &[f32],
-    dq: &mut [f32], dk: &mut [f32], dv: &mut [f32], t: usize, layer: usize, scale: f32,
-    scratch: &mut AttentionScratch) {
+    dq: &mut [f32], dk: &mut [f32], dv: &mut [f32], t: usize, layer: usize, pass: usize,
+    scale: f32, scratch: &mut AttentionScratch) {
+    if gpu::attention_cache_enabled(pass) && is_local(layer) {
+        if gpu::local_attention_backward_cached(dout, dq, dk, dv, t, scale, pass) { return; }
+        if gpu::execution_failed() { return; }
+    }
     if is_local(layer) {
         if gpu::local_attention_backward(q, k, v, att, dout, dq, dk, dv, t, scale) { return; }
         gpu::record_required_cuda_fallback("local attention backward");
@@ -3620,38 +4036,49 @@ fn attention_backward(q: &[f32], k: &[f32], v: &[f32], att: &[f32], dout: &[f32]
         mat0: prob_pair, dval, dq_pair, dk_group, pair_dk, pair_dv, .. } = scratch;
 
     for kv in 0..N_KV {
-        k_head.fill(0.0);
-        v_head.fill(0.0);
-        for i in 0..t {
-            k_head[i * HD..(i + 1) * HD]
-                .copy_from_slice(&k[i * KV + kv * HD..i * KV + (kv + 1) * HD]);
-            v_head[i * HD..(i + 1) * HD]
-                .copy_from_slice(&v[i * KV + kv * HD..i * KV + (kv + 1) * HD]);
+        let cached_attention = gpu::attention_cache_enabled(pass);
+        if !cached_attention {
+            k_head.fill(0.0);
+            v_head.fill(0.0);
+            for i in 0..t {
+                k_head[i * HD..(i + 1) * HD]
+                    .copy_from_slice(&k[i * KV + kv * HD..i * KV + (kv + 1) * HD]);
+                v_head[i * HD..(i + 1) * HD]
+                    .copy_from_slice(&v[i * KV + kv * HD..i * KV + (kv + 1) * HD]);
+            }
+            prob_pair.fill(0.0);
         }
-        prob_pair.fill(0.0);
         for pair in 0..pair_heads {
             let h = kv * pair_heads + pair;
             let pair_base = pair * t * t;
             let q_base = pair * t * HD;
             let width = attention_width(layer);
             for i in 0..t {
-                q_pair[q_base + i * HD..q_base + (i + 1) * HD]
-                    .copy_from_slice(&q[i * D + h * HD..i * D + (h + 1) * HD]);
+                if !cached_attention {
+                    q_pair[q_base + i * HD..q_base + (i + 1) * HD]
+                        .copy_from_slice(&q[i * D + h * HD..i * D + (h + 1) * HD]);
+                    let lo = first_seen(layer, i);
+                    let row = (h * BLOCK + i) * width;
+                    let valid = i - lo + 1;
+                    prob_pair[pair_base + i * t + lo..pair_base + i * t + i + 1]
+                        .copy_from_slice(&att[row..row + valid]);
+                }
                 out_pair[q_base + i * HD..q_base + (i + 1) * HD]
                     .copy_from_slice(&dout[i * D + h * HD..i * D + (h + 1) * HD]);
-                let lo = first_seen(layer, i);
-                let row = (h * BLOCK + i) * width;
-                let valid = i - lo + 1;
-                prob_pair[pair_base + i * t + lo..pair_base + i * t + i + 1]
-                    .copy_from_slice(&att[row..row + valid]);
             }
         }
 
-        let gpu_done = !is_local(layer)
-            && gpu::global_attention_backward(q_pair, k_head, v_head, prob_pair, out_pair,
-                dq_pair, dk_group, dval, pair_tokens, t, scale);
+        let gpu_done = !is_local(layer) && if cached_attention {
+            gpu::global_attention_backward_cached(out_pair, dq_pair, dk_group, dval,
+                pair_tokens, t, scale, pass, kv)
+        } else {
+            gpu::global_attention_backward(q_pair, k_head, v_head, prob_pair, out_pair,
+                dq_pair, dk_group, dval, pair_tokens, t, scale)
+        };
         if !is_local(layer) && !gpu_done {
-            gpu::record_required_cuda_fallback("global attention backward");
+            if cached_attention {
+                if !gpu::execution_failed() { gpu::record_required_cuda_fallback("cached global attention backward"); }
+            } else { gpu::record_required_cuda_fallback("global attention backward"); }
         }
         if gpu_done {
             for pair in 0..pair_heads {
@@ -3749,6 +4176,7 @@ fn forward(p: &[f32], w: &mut Work) {
     let t = w.idx.len();
     let n = t * D;
     gpu::reset_ffn_cache(t);
+    gpu::reset_attention_cache(t);
     if !gpu::embedding_lookup(p, &w.idx, &mut w.x[..n]) {
         for (i, &id) in w.idx.iter().enumerate() {
             w.x[i * D..(i + 1) * D].copy_from_slice(&p[EMB + id * D..EMB + (id + 1) * D]);
@@ -3783,7 +4211,8 @@ fn forward(p: &[f32], w: &mut Work) {
         rope_all(&mut c.k[..t * KV], &w.rope, N_KV, 1.0);
         let attention_started = Instant::now();
         attention_forward(&c.q[..n], &c.k[..t * KV], &c.v[..t * KV],
-            &mut c.att, &mut c.ao[..n], t, l, scale, &mut w.attention_scratch);
+            &mut c.att, &mut c.ao[..n], t, l, pass, scale, &mut w.attention_scratch);
+        if gpu::execution_failed() { return; }
         w.stage_timings.attention_forward += attention_started.elapsed().as_secs_f64();
         linear(&p[o.wo..o.wo + D * D], &c.ao[..n], &mut c.proj[..n], D, D);
         // Gated Attention на глобальных слоях
@@ -3911,6 +4340,8 @@ fn backprop(p: &[f32], w: &mut Work) {
     forward(p, w);
     if gpu::execution_failed() { return; }
     let device_ffn_cache = gpu::begin_ffn_backward();
+    let _device_attention_cache = gpu::begin_attention_backward();
+    if gpu::execution_failed() { return; }
     let backward_started = Instant::now();
     let t = w.idx.len();
     let n = t * D;
@@ -4018,8 +4449,9 @@ fn backprop(p: &[f32], w: &mut Work) {
         w.dv[..t * KV].fill(0.0);
         let attention_started = Instant::now();
         attention_backward(&c.q[..n], &c.k[..t * KV], &c.v[..t * KV], &c.att,
-            &w.tmp[..n], &mut w.dq[..n], &mut w.dk[..t * KV], &mut w.dv[..t * KV], t, l, scale,
-            &mut w.attention_scratch);
+            &w.tmp[..n], &mut w.dq[..n], &mut w.dk[..t * KV], &mut w.dv[..t * KV],
+            t, l, pass, scale, &mut w.attention_scratch);
+        if gpu::execution_failed() { return; }
         w.stage_timings.attention_backward += attention_started.elapsed().as_secs_f64();
         rope_all(&mut w.dq[..n], &w.rope, N_HEAD, -1.0);
         rope_all(&mut w.dk[..t * KV], &w.rope, N_KV, -1.0);

@@ -1,45 +1,37 @@
-# Tesla T4: device-resident FFN stage 1
+# Tesla T4: device-resident FFN + Attention caches
 
-## Scope
+## Device residency
 
-This change keeps the FULL 100M SwiGLU/FFN forward activations on the GPU until backward has consumed them. It does not change model weights, tokenizer IDs, architecture, optimizer math, corpus sampling, or checkpoint format.
+The training graph has an automatic, Tensor-Core-gated cache for:
+- FFN RMSNorm activations, gate/up projections and SwiGLU activations;
+- local-attention Q/K/V and compact sliding-window attention maps;
+- global-attention Q/K/V in KV-group layout.
 
-The new path is selected automatically only when:
-- CUDA gradient accumulation is active;
-- the cuBLAS Tensor Core path is available;
-- the complete per-pass cache fits while leaving at least 2 GiB of VRAM free.
+Global attention probabilities are recomputed from cached Q/K on the device during backward. Full causal matrices are not retained in VRAM and are never downloaded to host RAM and uploaded again.
 
-Set `VERTYSHKA_FFN_DEVICE_CACHE=0` to force the legacy path. Set it to `1` only for a deliberate manual experiment; forced mode still requires 512 MiB of free headroom after the cache estimate. Low-VRAM cards without Tensor Cores, including the GTX 1650 default profile, remain on the existing path.
+## Approximate VRAM budget at T=2048
 
-## What stays in VRAM
+For FULL 100M (D=768, F=2048, 13 layers × 2 shared-weight passes):
+- FFN cache: approximately 1,560 MiB;
+- Attention Q/K/V plus local maps: approximately 348 MiB;
+- combined activation cache: approximately 1.87 GiB.
 
-For each of the 13 shared-loop layers × 2 passes, the cache retains:
-- RMSNorm normalized values and inverse RMS;
-- normalized FFN input;
-- gate and up projections;
-- SwiGLU activation.
+The automatic path requires Tensor Cores and at least 2 GiB of additional free VRAM after each cache allocation. Explicit force mode (`VERTYSHKA_FFN_DEVICE_CACHE=1` or `VERTYSHKA_ATTN_DEVICE_CACHE=1`) keeps at least 512 MiB headroom. Disable either cache independently by setting its variable to `0`.
 
-At T=2048, D=768, F=2048, this is approximately 60 MiB per pass, or 1,560 MiB total for 26 passes.
+The GTX 1650 and non-Tensor-Core GPUs remain on the existing path.
 
-## Transfer changes
+## Transfers removed
 
-Forward now uploads the FFN input once, executes RMSNorm → gate/up GEMM → split → SwiGLU → down GEMM on the same CUDA stream, and downloads only the FFN output.
+- Local attention no longer uploads Q/K/V and downloads the attention map for backward. Q/K/V and the map remain in the per-pass device cache; only attention output and dQ/dK/dV cross PCIe.
+- Global attention no longer downloads causal probabilities after forward or uploads them for backward. It caches grouped Q/K/V and recomputes probabilities on GPU during backward.
+- Global/local backward reuse device-resident Q/K/V rather than uploading them a second time.
 
-Backward uploads dY once. dW_down, dAct, packed dGate/dUp, dW_gate, dNorm, and RMSNorm backward execute on the device. Only dX (needed by the host-side residual/backward path) and the 768-element RMSNorm dGamma are downloaded at the end.
+The model architecture, tokenizer, checkpoint format, corpus sampling, AdamW and FP32 parameter/state storage are unchanged.
 
-The existing GPU AdamW, global-norm clipping, FP32 parameter/state storage, and cuBLAS Tensor Core math path are unchanged.
+## Still not fully device-resident
 
-## What is not yet device-resident
+QKV projection, Q/K RMSNorm and RoPE, attention output projection, residual-stream bookkeeping and the LM head still have host staging. This is not yet a transfer-free training graph.
 
-QKV projections, Q/K RMSNorm and RoPE, global/local attention activations and their backward caches, residual-stream bookkeeping, and final embedding/head work still contain host staging. Therefore this is a bounded stage-1 optimization, not a claim that the complete training graph is transfer-free.
+## Validation
 
-## T4 validation protocol
-
-Compare the same checkpoint, seed, corpus schedule, context length, and 100 optimizer steps with cache mode `0` and `auto`. Record:
-- wall seconds/step and tokens/sec;
-- H2D and D2H bytes;
-- stream synchronizations;
-- peak VRAM;
-- loss and validation loss.
-
-Reject the optimization if the loss/gradients diverge from the legacy path beyond the established numeric tolerance, if any CUDA fallback occurs, or if the speedup is not reproducible. CI compilation is not a substitute for a real Tesla T4 run.
+Rust CPU/CUDA builds and native CUDA export checks run in CI. Before using this on a production run, compare cache-disabled and cache-auto modes on the same checkpoint, seed, sequence length and 100 optimizer steps. Record loss, validation loss, H2D/D2H bytes, stream syncs, peak VRAM and tokens/sec. CI has no attached Tesla T4, so real-device parity/speed validation remains mandatory.

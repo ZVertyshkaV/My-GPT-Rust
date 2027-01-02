@@ -776,6 +776,45 @@ extern "C" VERTYSHKA_EXPORT int vk_local_attention_backward(const float* q,const
     return finish();
 }
 
+// Device-pointer local-attention variants. Q/K/V and the attention map remain
+// in caller-owned buffers; only outputs selected by the Rust caller cross PCIe.
+extern "C" VERTYSHKA_EXPORT int vk_local_attention_forward_device(
+    const float* q, const float* k, const float* v, float* att, float* ao,
+    int t, int heads, int kv_heads, int dim, int block, int window,
+    float scale, void* stream_ptr) {
+    if (!q || !k || !v || !att || !ao || !stream_ptr ||
+        t <= 0 || heads <= 0 || kv_heads <= 0 || heads % kv_heads ||
+        dim <= 0 || window <= 0 || window > 32 || t > block)
+        return (int)cudaErrorInvalidValue;
+    cudaStream_t caller_stream = reinterpret_cast<cudaStream_t>(stream_ptr);
+    local_attention_forward_kernel<<<heads * t, THREADS, 0, caller_stream>>>(
+        q, k, v, att, ao, t, heads, kv_heads, dim, block, window, scale);
+    return (int)cudaGetLastError();
+}
+
+extern "C" VERTYSHKA_EXPORT int vk_local_attention_backward_device(
+    const float* q, const float* k, const float* v, const float* att,
+    const float* dout, float* ds, float* dq, float* dk, float* dv,
+    int t, int heads, int kv_heads, int dim, int block, int window,
+    float scale, void* stream_ptr) {
+    if (!q || !k || !v || !att || !dout || !ds || !dq || !dk || !dv || !stream_ptr ||
+        t <= 0 || heads <= 0 || kv_heads <= 0 || heads % kv_heads ||
+        dim <= 0 || window <= 0 || window > 32 || t > block)
+        return (int)cudaErrorInvalidValue;
+    cudaStream_t caller_stream = reinterpret_cast<cudaStream_t>(stream_ptr);
+    size_t attention_items = (size_t)heads * block * window;
+    cudaError_t e = cudaMemsetAsync(ds, 0, attention_items * sizeof(float), caller_stream);
+    if (e != cudaSuccess) return (int)e;
+    local_attention_ds_dq_kernel<<<heads * t, THREADS, 0, caller_stream>>>(
+        k, v, att, dout, ds, dq, t, heads, kv_heads, dim, block, window, scale);
+    e = cudaGetLastError();
+    if (e != cudaSuccess) return (int)e;
+    size_t kv_total = (size_t)t * kv_heads * dim;
+    local_attention_dkv_kernel<<<(unsigned)((kv_total + 255) / 256), 256, 0, caller_stream>>>(
+        q, dout, att, ds, dk, dv, t, heads, kv_heads, dim, block, window);
+    return (int)cudaGetLastError();
+}
+
 // Device-pointer variants used by the cuBLAS attention pipeline. All launches are
 // queued on the caller's stream; no host staging or synchronization is performed.
 extern "C" VERTYSHKA_EXPORT int vk_causal_softmax_device(
