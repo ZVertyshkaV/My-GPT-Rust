@@ -509,7 +509,6 @@ def run_domain(domain: str, args: argparse.Namespace, tokenizer: MorphBPEv6 | No
     lsh = lsh_cls(threshold=args.fuzzy_threshold, num_perm=64) if not args.no_fuzzy else None
     bytes_written = accepted = fuzzy_id = 0
     sources = DATASETS[domain]
-    source_budget = limit // max(1, len(sources))
     pool = None
 
     try:
@@ -524,7 +523,12 @@ def run_domain(domain: str, args: argparse.Namespace, tokenizer: MorphBPEv6 | No
                 if bytes_written >= limit or accepted >= args.max_docs:
                     break
                 remaining = limit - bytes_written
-                per_source_limit = min(source_budget, remaining)
+                remaining_sources = len(sources) - source_number
+                # Rebalance unused quota from earlier sources across the sources still ahead.
+                per_source_limit = min(
+                    remaining,
+                    (remaining + remaining_sources - 1) // max(1, remaining_sources),
+                )
                 source_bytes = 0
                 iterator = iter(load_stream(source, args.seed + source_number, args.shuffle_buffer))
                 stats[f"{domain}.sources_started"] += 1
