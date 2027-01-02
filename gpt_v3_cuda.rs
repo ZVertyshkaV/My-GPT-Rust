@@ -4374,7 +4374,7 @@ impl Model {
             let linear_backward_fallbacks = gpu::linear_backward_cpu_fallback_count().saturating_sub(linear_backward_fallback_before);
             let backprop_cpu_estimate = (backprop_seconds - gemm_seconds - kernel_seconds - pipeline_seconds).max(0.0);
             let stages = &workers[0].stage_timings;
-            eprintln!("step {}/{} (global {}) loss {:.4} grad_norm {:.3e}  {:.1} с/шаг  {:.0} токенов/с  backprop {:.2} с (forward {:.2}; attention fwd {:.2}; FFN {:.2}; backward {:.2}; attention bwd {:.2}; CE {:.2}; GEMM+sync {:.2}; CUDA kernels/transfer wrappers {:.2}; fused GPU pipelines {:.2}/{}; CPU/прочее ~{:.2}; {} GEMM)  Adam+decay({}) {:.2} с [dW+embedding accumulation {}; host_grad sparse {}; accum {:.2}; finite {:.2}] CPU threads={}",
+            eprintln!("step {}/{} (global {}) loss {:.4} grad_norm {:.3e}  compute {:.2} с/шаг  {:.0} токенов/с compute  backprop {:.2} с (forward {:.2}; attention fwd {:.2}; FFN {:.2}; backward {:.2}; attention bwd {:.2}; CE {:.2}; GEMM+sync {:.2}; CUDA kernels/transfer wrappers {:.2}; fused GPU pipelines {:.2}/{}; CPU/прочее ~{:.2}; {} GEMM)  Adam+decay({}) {:.2} с [dW+embedding accumulation {}; host_grad sparse {}; accum {:.2}; finite {:.2}] CPU threads={}",
                 step, steps, self.t, loss, grad_norm, step_seconds, tokens_per_second,
                 backprop_seconds, stages.forward, stages.attention_forward, stages.ffn_forward, stages.backward,
                 stages.attention_backward, stages.cross_entropy, gemm_seconds, kernel_seconds,
@@ -4474,6 +4474,11 @@ impl Model {
                     return false;
                 }
             }
+            let wall_seconds = clock.elapsed().as_secs_f32().max(1e-6);
+            let wall_tokens_per_second =
+                (BATCH * ACCUM_STEPS * BLOCK) as f32 / wall_seconds;
+            eprintln!("STEP_WALL: global_step={} {:.2} с/шаг; {:.0} токенов/с включая checkpoint, validation и review",
+                self.t, wall_seconds, wall_tokens_per_second);
             clock = Instant::now();
         }
         eprintln!();
