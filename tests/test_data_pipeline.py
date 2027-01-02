@@ -23,6 +23,8 @@ class DataPipelineTests(unittest.TestCase):
         source = "fn main() { let close = '}'; let open = '{'; println!(\"{}\", close); }"
         self.assertTrue(rust_delimiters_balanced(source))
         self.assertFalse(rust_delimiters_balanced("fn main() { let x = 1;"))
+        escaped = r"""fn main() { let open = '\\u{7b}'; let close = '\\x7d'; }"""
+        self.assertTrue(rust_delimiters_balanced(escaped))
 
     def test_rust_delimiter_scanner_ignores_hash_delimited_raw_strings(self):
         source = r'''fn main() {
