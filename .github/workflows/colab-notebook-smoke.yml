@@ -66,6 +66,8 @@ jobs:
               "VERTYSHKA_CORPUS_WEIGHTS",
               "archive_checkpoints_for_fresh_start",
               "previous_step = max(previous_step, local_previous_step)",
+              "not state.get(\"checkpoint_sync_timeout\")",
+              "CHECKPOINT_LOCAL_RECOVERY_REQUIRED",
           )
           for token in required:
               assert token in source, f"Notebook is missing required component: {token}"
