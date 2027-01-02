@@ -68,6 +68,13 @@ jobs:
               "previous_step = max(previous_step, local_previous_step)",
               "not state.get(\"checkpoint_sync_timeout\")",
               "CHECKPOINT_LOCAL_RECOVERY_REQUIRED",
+              "data_engine_enabled",
+              "data_engine_domains",
+              "data_engine_max_mib_per_domain",
+              "def run_data_engine(config, env)",
+              "clean_pretrain.py",
+              "--append",
+              "Удалён устаревший token cache",
           )
           for token in required:
               assert token in source, f"Notebook is missing required component: {token}"
