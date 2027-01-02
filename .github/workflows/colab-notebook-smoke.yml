@@ -22,7 +22,6 @@ jobs:
         run: |
           python - <<'PY'
           import ast
-import re
           import json
           from pathlib import Path
 
@@ -54,7 +53,7 @@ import re
           for token in required:
               assert token in source, f"Notebook is missing required pipeline component: {token}"
           assert "train_torch.py" not in source, "Colab must use native Rust/CUDA training, not legacy PyTorch."
-          assert not re.search(r"(?<![A-Za-z0-9_-])--tokenize(?:\\s|$)", source), "Rust CLI does not implement the obsolete --tokenize flag."
+assert "--tokenize " not in source, "Rust CLI does not implement the obsolete --tokenize flag."
           sequence = source[source.index("def run_pipeline"):source.index("\ndef launch")]
           order = (
               sequence.index("build_cuda_and_rust("),
