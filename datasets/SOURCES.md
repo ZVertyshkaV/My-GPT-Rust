@@ -62,6 +62,8 @@ python .\\prepare_data.py --only rust
 python -m pip install "datasets>=3,<5" datasketch tqdm
 ```
 
+Кнопка `🍬 Конфетка` в настольном чате пишет одобренную пару в `quality_feedback_sft.jsonl`. Сборщик SFT читает её как отдельную категорию `agent` через `--feedback-path`; ToolBench больше не загружается автоматически. Примеры попадают в train/validation split только при следующем запуске сборщика, с общими проверками контекста и дедупликации. Оценка не запускает обучение автоматически и не считается внешней проверкой фактов.
+
 Первичная сборка в отдельную папку:
 ```bash
 python clean_pretrain.py --domains rus rust agent math eng --output-dir ./data_engine --tokenizer-dir /path/to/morphbpe-v6 --require-tokenizer --max-mib-per-domain 64

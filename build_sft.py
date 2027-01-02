@@ -35,10 +35,10 @@ SOURCES = {
         {"id": "openai/gsm8k", "config": "main", "split": "train", "license": "MIT", "adapter": "gsm8k"},
     ],
     "agent": [
-        {"id": "tuandunghcmut/toolbench-v1", "config": "default", "split": "train", "license": "Apache-2.0", "adapter": "toolbench"},
+        {"id": "local:quality_feedback_sft.jsonl", "config": None, "split": "local", "license": "user-approved", "adapter": "messages", "local_feedback": True},
     ],
 }
-ALLOW_LICENSES = {"MIT", "Apache-2.0"}
+ALLOW_LICENSES = {"MIT", "Apache-2.0", "user-approved"}
 
 
 def parse_object(value: Any) -> Any:
@@ -180,6 +180,23 @@ def load_hash_tools():
         raise RuntimeError("Установи datasketch: pip install datasketch") from exc
 
 
+def load_feedback_stream(path: Path):
+    """Read only Candy-approved SFT examples; malformed JSONL fails with its exact line number."""
+    if not path.is_file():
+        return
+    with path.open("r", encoding="utf-8") as stream:
+        for line_number, line in enumerate(stream, 1):
+            if not line.strip():
+                continue
+            try:
+                row = json.loads(line)
+            except json.JSONDecodeError as exc:
+                raise ValueError(f"Malformed feedback JSONL at {path}:{line_number}: {exc}") from exc
+            if not isinstance(row, dict):
+                raise ValueError(f"Expected a JSON object at {path}:{line_number}")
+            yield row
+
+
 def collect(category: str, quota: int, tokenizer: MorphBPEv6, args, MinHash, MinHashLSH):
     rows = []
     stats = collections.Counter()
@@ -195,7 +212,17 @@ def collect(category: str, quota: int, tokenizer: MorphBPEv6, args, MinHash, Min
             break
         # Redistribute quota when an earlier streaming source yields fewer valid samples.
         source_limit = max(1, (remaining_quota + remaining_sources - 1) // remaining_sources)
-        dataset = load_stream(source, args.seed + source_index, args.shuffle_buffer)
+        if source.get("local_feedback"):
+            if not args.feedback_path.is_file():
+                stats["feedback_file_missing"] += 1
+                print(
+                    f"INFO: Candy feedback file not found; agent quota skipped: {args.feedback_path}",
+                    file=sys.stderr,
+                )
+                continue
+            dataset = load_feedback_stream(args.feedback_path)
+        else:
+            dataset = load_stream(source, args.seed + source_index, args.shuffle_buffer)
         accepted_from_source = 0
         for row in dataset:
             if len(rows) >= quota or accepted_from_source >= source_limit:
@@ -229,7 +256,10 @@ def collect(category: str, quota: int, tokenizer: MorphBPEv6, args, MinHash, Min
                 "tokens": length,
                 "source": source["id"],
                 "license": source["license"],
-                "source_id": str(row.get("id") or row.get("url") or ""),
+                "source_id": str(
+                    row.get("id") or row.get("url")
+                    or (row.get("metadata") or {}).get("sha256") or key
+                ),
                 "hash": key,
             })
             stats["accepted"] += 1
@@ -310,6 +340,8 @@ def parse_args():
     parser.add_argument("--fuzzy-threshold", type=float, default=0.80)
     parser.add_argument("--shuffle-buffer", type=int, default=10000)
     parser.add_argument("--seed", type=int, default=20270102)
+    parser.add_argument("--feedback-path", type=Path, default=Path("quality_feedback_sft.jsonl"),
+                        help="User-approved Candy examples in SFT JSONL format.")
     parser.add_argument("--replace", action="store_true")
     args = parser.parse_args()
     if args.max_samples < 100 or args.max_context < 32 or args.val_max < 1:
@@ -363,6 +395,8 @@ def main():
         "fuzzy_leakage_removed": leakage,
         "tokenizer": {"name": "MorphBPE v6", "vocab_size": 8192},
         "sources": SOURCES, "stats": stats,
+        "feedback_path": str(args.feedback_path),
+        "feedback_examples": stats.get("agent", {}).get("accepted", 0),
         "loss_mask": "Rust loader masks user/system/developer/tool; assistant targets only.",
     }
     tmp = args.output_dir / "sft_dataset_stats.json.tmp"

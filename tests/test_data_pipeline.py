@@ -2,7 +2,7 @@ import unittest
 
 from clean_pretrain import (MorphBPEv6, load_existing_doc_hashes, load_existing_paragraph_hashes, normalize_text,
                             quality_reason, render_row, rust_delimiters_balanced)
-from build_sft import adapt, normalize_messages, trim_context
+from build_sft import adapt, load_feedback_stream, normalize_messages, trim_context
 
 
 class CharTokenizer:
@@ -99,6 +99,23 @@ class DataPipelineTests(unittest.TestCase):
             "// Adds two signed integers and returns their sum.\n"
         )
         self.assertIsNone(quality_reason(source, "rust", 20, 2000))
+
+    def test_candy_feedback_jsonl_is_read_as_sft_messages(self):
+        import json
+        import tempfile
+        from pathlib import Path
+
+        payload = {
+            "messages": [
+                {"role": "user", "content": "Проверь ответ."},
+                {"role": "assistant", "content": "Ответ подтверждён пользователем."},
+            ]
+        }
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "quality_feedback_sft.jsonl"
+            path.write_text(json.dumps(payload, ensure_ascii=False) + "\n", encoding="utf-8")
+            rows = list(load_feedback_stream(path))
+        self.assertEqual(adapt("agent", "messages", rows[0]), payload["messages"])
 
     def test_conversation_roles_are_normalized(self):
         messages = normalize_messages([
