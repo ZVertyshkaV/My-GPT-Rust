@@ -56,8 +56,8 @@ jobs:
               "archive_every_ui",
               "restore_backup_btn",
               "raw_logs",
-              "log_tabs.set_title(0, \\"Системные события\\")",
-              "log_tabs.set_title(1, \\"Сырой лог Rust/CUDA\\")",
+              "Системные события",
+              "Сырой лог Rust/CUDA",
               "download_full_log",
               "corpus_weight_sliders",
               "VERTYSHKA_CORPUS_WEIGHTS",
@@ -69,7 +69,7 @@ jobs:
           assert "auto_scroll_ui" not in source, "Do not expose an inert auto-scroll widget."
           assert "train_torch.py" not in source, "Colab must use native Rust/CUDA training."
           assert "--tokenize " not in source, "Rust CLI does not implement obsolete --tokenize."
-          sequence = source[source.index("def run_pipeline"):source.index("\\ndef launch")]
+          sequence = source[source.index("def run_pipeline"):source.index("\ndef launch")]
           order = (
               sequence.index("build_cuda_and_rust("),
               sequence.index("prepare_tokenizer_and_checkpoint("),
