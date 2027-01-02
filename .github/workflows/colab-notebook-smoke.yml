@@ -68,6 +68,8 @@ jobs:
               "previous_step = max(previous_step, local_previous_step)",
               "not state.get(\"checkpoint_sync_timeout\")",
               "CHECKPOINT_LOCAL_RECOVERY_REQUIRED",
+              "--feedback-path",
+              "quality_feedback_sft.jsonl",
               "data_engine_enabled",
               "data_engine_domains",
               "data_engine_max_mib_per_domain",
