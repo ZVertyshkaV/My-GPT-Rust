@@ -71,6 +71,12 @@ namespace GPTDesktop
         private RichTextBox chatHistory;
         private RichTextBox consoleLog;
         private TextBox chatInput;
+        private Button chatCandyButton;
+        private Label chatFeedbackStatus;
+        private string pendingChatPrompt = "";
+        private string lastChatPrompt = "";
+        private string lastChatAnswer = "";
+        private bool chatRequestPending;
         private NumericUpDown rawSteps;
         private NumericUpDown resumeSteps;
         private NumericUpDown sftSteps;
@@ -301,8 +307,9 @@ namespace GPTDesktop
             var layout = new TableLayoutPanel();
             layout.Dock = DockStyle.Fill;
             layout.ColumnCount = 1;
-            layout.RowCount = 2;
+            layout.RowCount = 3;
             layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 44));
             layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 112));
             page.Controls.Add(layout);
 
@@ -322,9 +329,29 @@ namespace GPTDesktop
             historyCard.Controls.Add(chatHistory);
             layout.Controls.Add(historyCard, 0, 0);
 
+            var feedbackBar = new Panel();
+            feedbackBar.Dock = DockStyle.Fill;
+            feedbackBar.BackColor = Bg;
+            feedbackBar.Padding = new Padding(2, 4, 2, 2);
+            chatCandyButton = MakeButton("🍬 Конфетка — всё верно", Green, delegate { SaveChatCandyFeedback(); });
+            chatCandyButton.Location = new Point(2, 4);
+            chatCandyButton.Size = new Size(238, 34);
+            chatCandyButton.Visible = false;
+            chatCandyButton.Enabled = false;
+            feedbackBar.Controls.Add(chatCandyButton);
+            chatFeedbackStatus = MakeLabel("После ответа нажми «Конфетка», если всё верно.", 8.5F, FontStyle.Regular, TextMuted);
+            chatFeedbackStatus.Location = new Point(252, 13);
+            chatFeedbackStatus.AutoSize = true;
+            feedbackBar.Controls.Add(chatFeedbackStatus);
+            feedbackBar.Resize += delegate
+            {
+                chatFeedbackStatus.Left = Math.Min(252, Math.Max(2, feedbackBar.ClientSize.Width - chatFeedbackStatus.Width - 4));
+            };
+            layout.Controls.Add(feedbackBar, 0, 1);
+
             var composer = MakeCard();
             composer.Dock = DockStyle.Fill;
-            composer.Margin = new Padding(0, 12, 0, 0);
+            composer.Margin = new Padding(0, 8, 0, 0);
             composer.Padding = new Padding(12, 10, 12, 10);
             var row = new TableLayoutPanel();
             row.Dock = DockStyle.Fill;
@@ -350,7 +377,7 @@ namespace GPTDesktop
             var send = MakeButton("Отправить", Accent, delegate { SendChat(); });
             send.Dock = DockStyle.Fill;
             row.Controls.Add(send, 1, 0);
-            layout.Controls.Add(composer, 0, 1);
+            layout.Controls.Add(composer, 0, 2);
             return page;
         }
 
@@ -1665,10 +1692,26 @@ namespace GPTDesktop
                 AppendConsole("Чат временно недоступен: дождись завершения или останови обучение.", Red);
                 return;
             }
+            if (chatRequestPending)
+            {
+                AppendConsole("Дождись завершения текущего ответа перед отправкой следующего вопроса.", Red);
+                return;
+            }
             string oneLine = Regex.Replace(message, @"\s*\r?\n\s*", " ").Trim();
             chatInput.Clear();
             AppendChat("Вы", message, Accent);
-            SendEngineCommand("чат " + oneLine);
+            pendingChatPrompt = message;
+            lastChatPrompt = "";
+            lastChatAnswer = "";
+            chatCandyButton.Visible = false;
+            chatCandyButton.Enabled = false;
+            chatFeedbackStatus.Text = "Ожидаю завершения ответа модели...";
+            chatRequestPending = true;
+            if (!SendEngineCommand("чат " + oneLine))
+            {
+                chatRequestPending = false;
+                chatFeedbackStatus.Text = "Команда не отправлена. Проверь состояние движка.";
+            }
             chatInput.Focus();
         }
 
@@ -1941,7 +1984,18 @@ namespace GPTDesktop
                 {
                     capturingAssistant = false;
                     string answer = pendingAssistant.ToString().TrimEnd('\r', '\n');
-                    if (answer.Length > 0) AppendChat("Vertyshka_AI", answer, Green);
+                    chatRequestPending = false;
+                    if (answer.Length > 0)
+                    {
+                        AppendChat("Vertyshka_AI", answer, Green);
+                        lastChatPrompt = pendingChatPrompt;
+                        lastChatAnswer = answer;
+                        chatCandyButton.Text = "🍬 Конфетка — всё верно";
+                        chatCandyButton.Enabled = true;
+                        chatCandyButton.Visible = true;
+                        chatFeedbackStatus.Text = "Подтверди конфеткой, если ответ точный и полезный.";
+                    }
+                    pendingChatPrompt = "";
                     return true;
                 }
                 pendingAssistant.AppendLine(line);
@@ -2130,6 +2184,64 @@ namespace GPTDesktop
                 "QUALITY_REVIEW_SAVED: step " + savedStep.ToString(CultureInfo.InvariantCulture)
                 + ", rating=" + rating + (addedToSft ? ", SFT example added" : ""),
                 Green);
+        }
+
+        private void SaveChatCandyFeedback()
+        {
+            if (chatCandyButton == null || !chatCandyButton.Enabled ||
+                String.IsNullOrWhiteSpace(lastChatPrompt) || String.IsNullOrWhiteSpace(lastChatAnswer))
+                return;
+
+            string profile = model100m ? "FULL_100M" : (fullMode ? "FULL_50M" : "POCKET_50M");
+            string createdUtc = DateTime.UtcNow.ToString("o", CultureInfo.InvariantCulture);
+            string feedbackPath = Path.Combine(baseDir, "quality_feedback.jsonl");
+            string feedbackRecord = "{"
+                + "\"schema\":\"vertyshka-chat-feedback-v1\","
+                + "\"created_utc\":\"" + EscapeQualityJson(createdUtc) + "\","
+                + "\"model\":\"" + EscapeQualityJson(profile) + "\","
+                + "\"global_step\":" + lastGlobalStep.ToString(CultureInfo.InvariantCulture) + ","
+                + "\"rating\":\"correct\","
+                + "\"prompt\":\"" + EscapeQualityJson(lastChatPrompt) + "\","
+                + "\"answer\":\"" + EscapeQualityJson(lastChatAnswer) + "\","
+                + "\"correction\":\"\""
+                + "}";
+
+            try
+            {
+                AppendQualityJsonLine(feedbackPath, feedbackRecord);
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(
+                    "Не удалось сохранить конфетку. Ответ не был помечен как проверенный.\r\n" + ex.Message,
+                    "Оценка ответа",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Error);
+                return;
+            }
+
+            bool addedToSft = false;
+            try
+            {
+                string sftPath = Path.Combine(baseDir, "quality_feedback_sft.jsonl");
+                string sftRecord = "{\"messages\":["
+                    + "{\"role\":\"user\",\"content\":\"" + EscapeQualityJson(lastChatPrompt) + "\"},"
+                    + "{\"role\":\"assistant\",\"content\":\"" + EscapeQualityJson(lastChatAnswer) + "\"}"
+                    + "]}";
+                AppendQualityJsonLine(sftPath, sftRecord);
+                addedToSft = true;
+            }
+            catch (Exception ex)
+            {
+                AppendConsole("Конфетка сохранена, но SFT-пример не добавлен: " + ex.Message, Red);
+            }
+
+            chatCandyButton.Enabled = false;
+            chatCandyButton.Text = "🍬 Конфетка принята";
+            chatFeedbackStatus.Text = addedToSft
+                ? "Сохранено в quality_feedback.jsonl и добавлено в SFT."
+                : "Оценка сохранена в quality_feedback.jsonl.";
+            AppendConsole("CHAT_CANDY_SAVED: rating=correct" + (addedToSft ? ", SFT example added" : ""), Green);
         }
 
         private void AppendChat(string speaker, string message, Color color)

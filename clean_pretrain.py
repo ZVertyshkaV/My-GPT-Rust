@@ -5,11 +5,13 @@ Install:
   python -m pip install "datasets>=3,<5" datasketch tqdm
 
 Examples:
-  python clean_pretrain.py --domains rus rust agent math eng --output-dir ./data
-  python clean_pretrain.py --domains rus --output-dir ./data --tokenizer-dir ./data --replace
+  python clean_pretrain.py --domains rus rust agent math eng --output-dir ./data --tokenizer-dir ./tokenizer --require-tokenizer
+  python clean_pretrain.py --domains rus math --output-dir ./data --tokenizer-dir ./tokenizer --append
   python clean_pretrain.py --domains agent math eng --output-dir ./data --no-bpe-filter
 
-Existing corpus files are never overwritten unless --replace is explicitly passed.
+Existing corpus files are never overwritten unless --append or --replace is explicitly passed.
+The builder keeps UTF-8 text for the current Rust trainer and optionally emits .u32
+MorphBPE token shards plus per-document token offsets in the manifest.
 """
 from __future__ import annotations
 
@@ -20,6 +22,8 @@ import json
 import multiprocessing as mp
 import os
 import re
+import shutil
+import struct
 import sys
 import time
 import unicodedata
@@ -38,6 +42,10 @@ DATASETS: dict[str, list[dict[str, Any]]] = {
         {"id": "deepvk/cultura_ru_edu", "config": None, "split": "train",
          "license": "Apache-2.0", "adapter": "text",
          "description": "Russian educational/web stream, quality-filtered before output."},
+        {"id": "wikimedia/wikipedia", "config": "20231101.ru", "split": "train",
+         "revision": "ec52a81a5f1fcd86daee3b05d6f39d2d6d849288",
+         "license": "CC-BY-SA-3.0 + GFDL", "adapter": "wikipedia",
+         "description": "Russian Wikipedia; pinned Wikimedia snapshot. Preserve attribution and share-alike terms."},
     ],
     "rust": [
         {"id": "Fortytwo-Network/Strandset-Rust-v1", "config": None, "split": "train",
@@ -48,9 +56,10 @@ DATASETS: dict[str, list[dict[str, Any]]] = {
          "description": "Rust instruction, code and explanation samples."},
     ],
     "agent": [
-        {"id": "tuandunghcmut/toolbench-v1", "config": None, "split": "train",
-         "license": "Apache-2.0", "adapter": "toolbench",
-         "description": "Tool-use conversations; private analysis fields are not imported."},
+        {"id": "OpenAssistant/oasst1", "config": None, "split": "train",
+         "revision": "fdf72ae0827c1cda404aff25b6603abec9e3399b",
+         "license": "Apache-2.0", "adapter": "oasst_message",
+         "description": "OpenAssistant human-rated multilingual messages; reviewed, non-deleted Russian/English prompts and answers only."},
     ],
     "math": [
         {"id": "AI-MO/NuminaMath-CoT", "config": None, "split": "train",
@@ -192,6 +201,20 @@ def render_row(domain: str, adapter: str, row: dict[str, Any]) -> str:
         return "\n\n".join(parts)
     if adapter == "toolbench":
         return render_conversation(row)
+    if adapter == "oasst_message":
+        language = str(row.get("lang") or "").split("_")[0].lower()
+        role = str(row.get("role") or "").lower()
+        if language not in {"ru", "en"} or role not in {"prompter", "assistant"}:
+            return ""
+        if bool(row.get("deleted")) or row.get("review_result") is not True:
+            return ""
+        if int(row.get("review_count") or 0) < 1:
+            return ""
+        body = normalize_text(str(row.get("text") or ""), preserve_indent=False)
+        if not body:
+            return ""
+        normalized_role = "user" if role == "prompter" else "assistant"
+        return f"### {normalized_role}\n{body}"
     if adapter == "math_pair":
         question = str(row.get("problem") or row.get("question") or row.get("prompt") or "").strip()
         answer = str(row.get("solution") or row.get("response") or row.get("answer") or "").strip()
@@ -506,6 +529,13 @@ class MorphBPEv6:
             ids = merged
         return tuple(ids)
 
+    def encode(self, text: str) -> list[int]:
+        """Encode text as exact MorphBPE v6 token IDs."""
+        ids: list[int] = []
+        for word in self.split_words(text):
+            ids.extend(self.encode_word(word))
+        return ids
+
     def count(self, text: str) -> int:
         return sum(len(self.encode_word(word)) for word in self.split_words(text))
 
@@ -529,6 +559,8 @@ def load_stream(source: dict[str, Any], seed: int, shuffle_buffer: int):
     except ImportError as exc:
         raise RuntimeError("Установи datasets: pip install 'datasets>=3,<5'") from exc
     kwargs = {"split": source["split"], "streaming": True}
+    if source.get("revision"):
+        kwargs["revision"] = source["revision"]
     dataset = (
         load_dataset(source["id"], source["config"], **kwargs)
         if source.get("config") else load_dataset(source["id"], **kwargs)
@@ -538,23 +570,63 @@ def load_stream(source: dict[str, Any], seed: int, shuffle_buffer: int):
     return dataset
 
 
+def load_existing_doc_hashes(output_dir: Path, exclude_domains: set[str] | None = None) -> set[bytes]:
+    """Load exact document hashes from previous manifests for cross-run deduplication."""
+    excluded = exclude_domains or set()
+    seen: set[bytes] = set()
+    for manifest in sorted(output_dir.glob("*_corpus.manifest.jsonl")):
+        domain = manifest.name.split("_corpus.manifest.jsonl", 1)[0]
+        if domain in excluded:
+            continue
+        with manifest.open("r", encoding="utf-8") as stream:
+            for line in stream:
+                try:
+                    record = json.loads(line)
+                    digest = bytes.fromhex(str(record.get("blake2b", "")))
+                    if len(digest) == 20:
+                        seen.add(digest)
+                except (json.JSONDecodeError, ValueError, TypeError):
+                    continue
+    return seen
+
+
 def run_domain(domain: str, args: argparse.Namespace, tokenizer: MorphBPEv6 | None,
-               minhash_cls: Any, lsh_cls: Any) -> dict[str, Any]:
+               minhash_cls: Any, lsh_cls: Any, seen_docs: set[bytes],
+               seen_paragraphs: set[bytes], lsh: Any) -> dict[str, Any]:
     output = args.output_dir / f"{domain}_corpus.txt"
     manifest = args.output_dir / f"{domain}_corpus.manifest.jsonl"
-    if not args.replace and (output.exists() or manifest.exists()):
-        raise FileExistsError(f"{output} существует. Используй --replace или другой --output-dir.")
+    token_output = args.output_dir / f"{domain}_corpus.u32"
+    outputs_exist = output.exists() or manifest.exists() or token_output.exists()
+    if outputs_exist and not (args.replace or args.append):
+        raise FileExistsError(f"{output} существует. Используй --append для дозагрузки или --replace для пересборки.")
+
     limit = int(args.max_mib_per_domain * 1024 * 1024)
     temporary = output.with_name(output.name + ".tmp")
     manifest_tmp = manifest.with_name(manifest.name + ".tmp")
-    temporary.unlink(missing_ok=True)
-    manifest_tmp.unlink(missing_ok=True)
+    token_tmp = token_output.with_name(token_output.name + ".tmp")
+    for path in (temporary, manifest_tmp, token_tmp):
+        path.unlink(missing_ok=True)
+
+    write_binary = tokenizer is not None and not args.no_binary_shards
+    if args.append and output.exists() and write_binary and not token_output.exists():
+        write_binary = False
+    if args.append and output.exists() and write_binary and token_output.stat().st_size % 4:
+        raise RuntimeError(f"Existing token shard has invalid u32 length: {token_output}")
+
+    append_mode = args.append and output.exists()
+    if append_mode:
+        shutil.copyfile(output, temporary)
+        if manifest.exists():
+            shutil.copyfile(manifest, manifest_tmp)
+        else:
+            manifest_tmp.touch()
+        if write_binary and token_output.exists():
+            shutil.copyfile(token_output, token_tmp)
+    token_offset = token_tmp.stat().st_size // 4 if write_binary and token_tmp.exists() else 0
 
     stats: collections.Counter[str] = collections.Counter()
-    seen_docs: set[bytes] = set()
-    seen_paragraphs: set[bytes] = set()
-    lsh = lsh_cls(threshold=args.fuzzy_threshold, num_perm=64) if not args.no_fuzzy else None
-    bytes_written = accepted = fuzzy_id = 0
+    bytes_written = accepted = tokens_written = 0
+    fuzzy_id = len(seen_docs)
     sources = DATASETS[domain]
     pool = None
 
@@ -562,134 +634,159 @@ def run_domain(domain: str, args: argparse.Namespace, tokenizer: MorphBPEv6 | No
         if args.workers > 0:
             ctx = mp.get_context("spawn" if os.name == "nt" else "fork")
             pool = ctx.Pool(args.workers)
-        with temporary.open("w", encoding="utf-8", newline="\n") as out, \
-             manifest_tmp.open("w", encoding="utf-8", newline="\n") as meta_out:
-            for source_number, source in enumerate(sources):
-                if source["license"] not in ALLOWED_LICENSES:
-                    raise RuntimeError("License not in allowlist: " + source["id"])
-                if bytes_written >= limit or accepted >= args.max_docs:
-                    break
-                remaining = limit - bytes_written
-                remaining_sources = len(sources) - source_number
-                # Rebalance unused quota from earlier sources across the sources still ahead.
-                per_source_limit = min(
-                    remaining,
-                    (remaining + remaining_sources - 1) // max(1, remaining_sources),
-                )
-                source_bytes = 0
-                iterator = iter(load_stream(source, args.seed + source_number, args.shuffle_buffer))
-                stats[f"{domain}.sources_started"] += 1
-                progress = optional_progress(
-                    range(args.max_docs - accepted), desc=f"{domain}: {source['id']}", unit="rows", leave=False
-                )
-                try:
-                    for _ in progress:
-                        try:
-                            row = next(iterator)
-                        except StopIteration:
-                            break
-                        stats[f"{domain}.rows_seen"] += 1
-                        if not isinstance(row, dict):
-                            stats[f"{domain}.bad_row"] += 1
-                            continue
-                        raw = render_row(domain, source["adapter"], row)
-                        if not raw:
-                            stats[f"{domain}.empty_adapter"] += 1
-                            continue
-                        candidate = (raw, domain, args.min_chars, args.max_chars)
-                        if pool is None:
-                            cleaned, reason = clean_worker(candidate)
-                        else:
-                            cleaned, reason = pool.map(clean_worker, [candidate])[0]
-                        if reason:
-                            stats[f"{domain}.reject.{reason}"] += 1
-                            continue
-
-                        paragraphs, local_hashes = [], set()
-                        for paragraph in re.split(r"\n\s*\n", cleaned):
-                            if not paragraph.strip():
+        out_mode = "a" if append_mode else "w"
+        meta_mode = "a" if append_mode else "w"
+        with temporary.open(out_mode, encoding="utf-8", newline="\n") as out, \
+             manifest_tmp.open(meta_mode, encoding="utf-8", newline="\n") as meta_out:
+            token_context = token_tmp.open("ab") if write_binary else None
+            try:
+                for source_number, source in enumerate(sources):
+                    if source["license"] not in ALLOWED_LICENSES:
+                        raise RuntimeError("License not in allowlist: " + source["id"])
+                    if bytes_written >= limit or accepted >= args.max_docs:
+                        break
+                    remaining = limit - bytes_written
+                    remaining_sources = len(sources) - source_number
+                    per_source_limit = min(
+                        remaining,
+                        (remaining + remaining_sources - 1) // max(1, remaining_sources),
+                    )
+                    source_bytes = 0
+                    iterator = iter(load_stream(source, args.seed + source_number, args.shuffle_buffer))
+                    stats[f"{domain}.sources_started"] += 1
+                    progress = optional_progress(
+                        range(args.max_docs - accepted), desc=f"{domain}: {source['id']}", unit="rows", leave=False
+                    )
+                    try:
+                        for _ in progress:
+                            try:
+                                row = next(iterator)
+                            except StopIteration:
+                                break
+                            stats[f"{domain}.rows_seen"] += 1
+                            if not isinstance(row, dict):
+                                stats[f"{domain}.bad_row"] += 1
                                 continue
-                            digest = hashlib.blake2b(paragraph.encode("utf-8"), digest_size=16).digest()
-                            if digest in local_hashes or (len(paragraph) >= 100 and digest in seen_paragraphs):
-                                stats[f"{domain}.duplicate_paragraphs"] += 1
+                            raw = render_row(domain, source["adapter"], row)
+                            if not raw:
+                                stats[f"{domain}.empty_adapter"] += 1
                                 continue
-                            local_hashes.add(digest)
-                            paragraphs.append(paragraph)
-                        cleaned = "\n\n".join(paragraphs).strip()
-                        if len(cleaned) < args.min_chars:
-                            stats[f"{domain}.reject.empty_after_paragraph_dedupe"] += 1
-                            continue
-                        doc_hash = hashlib.blake2b(cleaned.encode("utf-8"), digest_size=20).digest()
-                        if doc_hash in seen_docs:
-                            stats[f"{domain}.duplicate_exact_documents"] += 1
-                            continue
-
-                        if tokenizer is not None and domain in {"rus", "rust"}:
-                            token_count = tokenizer.count(cleaned)
-                            ratio = len(cleaned.encode("utf-8")) / max(1, token_count)
-                            floor = args.min_rus_bytes_per_token if domain == "rus" else args.min_code_bytes_per_token
-                            if ratio < floor:
-                                stats[f"{domain}.reject.low_bytes_per_token"] += 1
+                            minimum = min(args.min_chars, 60) if domain == "agent" else args.min_chars
+                            candidate = (raw, domain, minimum, args.max_chars)
+                            if pool is None:
+                                cleaned, reason = clean_worker(candidate)
+                            else:
+                                cleaned, reason = pool.map(clean_worker, [candidate])[0]
+                            if reason:
+                                stats[f"{domain}.reject.{reason}"] += 1
                                 continue
-                            stats[f"{domain}.bpe_checked"] += 1
 
-                        if lsh is not None:
-                            mh = make_minhash(cleaned, minhash_cls)
-                            if lsh.query(mh):
-                                stats[f"{domain}.duplicate_fuzzy_documents"] += 1
+                            paragraphs, local_hashes = [], set()
+                            for paragraph in re.split(r"\n\s*\n", cleaned):
+                                if not paragraph.strip():
+                                    continue
+                                digest = hashlib.blake2b(paragraph.encode("utf-8"), digest_size=16).digest()
+                                if digest in local_hashes or (len(paragraph) >= 100 and digest in seen_paragraphs):
+                                    stats[f"{domain}.duplicate_paragraphs"] += 1
+                                    continue
+                                local_hashes.add(digest)
+                                paragraphs.append(paragraph)
+                            cleaned = "\n\n".join(paragraphs).strip()
+                            if len(cleaned) < minimum:
+                                stats[f"{domain}.reject.empty_after_paragraph_dedupe"] += 1
                                 continue
-                            lsh.insert(str(fuzzy_id), mh)
-                            fuzzy_id += 1
+                            doc_hash = hashlib.blake2b(cleaned.encode("utf-8"), digest_size=20).digest()
+                            if doc_hash in seen_docs:
+                                stats[f"{domain}.duplicate_exact_documents"] += 1
+                                continue
 
-                        payload = cleaned + "\n\n"
-                        size = len(payload.encode("utf-8"))
-                        if size > limit - bytes_written or source_bytes + size > per_source_limit:
-                            stats[f"{domain}.byte_limit_reached"] += 1
-                            break
+                            payload = cleaned + "\n\n"
+                            token_ids = tokenizer.encode(payload) if write_binary and tokenizer is not None else None
+                            token_count = len(token_ids) if token_ids is not None else (
+                                tokenizer.count(cleaned) if tokenizer is not None else 0
+                            )
+                            if tokenizer is not None and domain in {"rus", "rust"}:
+                                ratio = len(cleaned.encode("utf-8")) / max(1, token_count)
+                                floor = args.min_rus_bytes_per_token if domain == "rus" else args.min_code_bytes_per_token
+                                if ratio < floor:
+                                    stats[f"{domain}.reject.low_bytes_per_token"] += 1
+                                    continue
+                                stats[f"{domain}.bpe_checked"] += 1
 
-                        out.write(payload)
-                        row_meta = {
-                            "domain": domain,
-                            "source_dataset": source["id"],
-                            "license": source["license"],
-                            "source_description": source["description"],
-                            "adapter": source["adapter"],
-                            "row_id": str(row.get("id") or row.get("url") or ""),
-                            "title": str(row.get("title") or ""),
-                            "url": str(row.get("url") or ""),
-                            "blake2b": doc_hash.hex(),
-                        }
-                        meta_out.write(json.dumps(row_meta, ensure_ascii=False) + "\n")
-                        seen_docs.add(doc_hash)
-                        for digest in local_hashes:
-                            seen_paragraphs.add(digest)
-                        bytes_written += size
-                        source_bytes += size
-                        accepted += 1
-                        stats[f"{domain}.accepted"] += 1
-                        if accepted >= args.max_docs or bytes_written >= limit:
-                            break
-                finally:
-                    close = getattr(progress, "close", None)
-                    if callable(close):
-                        close()
-                stats[f"{domain}.source_bytes"] += source_bytes
+                            if lsh is not None:
+                                mh = make_minhash(cleaned, minhash_cls)
+                                if lsh.query(mh):
+                                    stats[f"{domain}.duplicate_fuzzy_documents"] += 1
+                                    continue
+                                lsh.insert(str(fuzzy_id), mh)
+                                fuzzy_id += 1
+
+                            size = len(payload.encode("utf-8"))
+                            if size > limit - bytes_written or source_bytes + size > per_source_limit:
+                                stats[f"{domain}.byte_limit_reached"] += 1
+                                break
+
+                            out.write(payload)
+                            row_meta = {
+                                "domain": domain,
+                                "source_dataset": source["id"],
+                                "source_revision": source.get("revision", "unresolved"),
+                                "license": source["license"],
+                                "source_description": source["description"],
+                                "adapter": source["adapter"],
+                                "row_id": str(row.get("message_id") or row.get("id") or row.get("url") or ""),
+                                "title": str(row.get("title") or ""),
+                                "url": str(row.get("url") or ""),
+                                "language": str(row.get("lang") or ""),
+                                "blake2b": doc_hash.hex(),
+                                "tokenizer": "MorphBPE-v6" if token_ids is not None else None,
+                                "token_offset": token_offset if token_ids is not None else None,
+                                "token_count": token_count if token_ids is not None else None,
+                            }
+                            meta_out.write(json.dumps(row_meta, ensure_ascii=False) + "\n")
+                            if token_context is not None and token_ids:
+                                token_context.write(struct.pack("<" + "I" * len(token_ids), *token_ids))
+                                token_offset += len(token_ids)
+                                tokens_written += len(token_ids)
+                            seen_docs.add(doc_hash)
+                            for digest in local_hashes:
+                                seen_paragraphs.add(digest)
+                            bytes_written += size
+                            source_bytes += size
+                            accepted += 1
+                            stats[f"{domain}.accepted"] += 1
+                            if accepted >= args.max_docs or bytes_written >= limit:
+                                break
+                    finally:
+                        close = getattr(progress, "close", None)
+                        if callable(close):
+                            close()
+                    stats[f"{domain}.source_bytes"] += source_bytes
+            finally:
+                if token_context is not None:
+                    token_context.flush()
+                    os.fsync(token_context.fileno())
+                    token_context.close()
             out.flush()
             os.fsync(out.fileno())
             meta_out.flush()
             os.fsync(meta_out.fileno())
 
-        if accepted == 0:
-            raise RuntimeError(f"No documents survived filters for domain {domain}.")
+        if accepted == 0 and not append_mode:
+            raise RuntimeError(f"No new documents survived filters for domain {domain}.")
         os.replace(temporary, output)
         os.replace(manifest_tmp, manifest)
+        if write_binary and token_tmp.exists():
+            os.replace(token_tmp, token_output)
+        elif args.replace or (append_mode and not write_binary):
+            token_output.unlink(missing_ok=True)
     except Exception:
         if pool is not None:
             pool.terminate()
             pool.join()
             pool = None
-        temporary.unlink(missing_ok=True)
-        manifest_tmp.unlink(missing_ok=True)
+        for path in (temporary, manifest_tmp, token_tmp):
+            path.unlink(missing_ok=True)
         raise
     finally:
         if pool is not None:
@@ -698,12 +795,16 @@ def run_domain(domain: str, args: argparse.Namespace, tokenizer: MorphBPEv6 | No
 
     report = {
         "domain": domain, "output": str(output), "manifest": str(manifest),
-        "documents": accepted, "bytes": bytes_written,
-        "MiB": round(bytes_written / (1024*1024), 2),
+        "token_shard": str(token_output) if token_output.exists() else None,
+        "token_shard_dtype": "uint32 little-endian" if token_output.exists() else None,
+        "new_documents": accepted, "new_bytes": bytes_written,
+        "new_tokens": tokens_written, "MiB_added": round(bytes_written / (1024*1024), 2),
         "stats": dict(stats), "sources": sources,
         "license_allowlist": sorted(ALLOWED_LICENSES),
-        "tokenizer_filter": "MorphBPE v6 exact reference count" if tokenizer else "disabled",
+        "tokenizer_filter": "MorphBPE v6 exact count" if tokenizer else "disabled",
+        "binary_shards": "MorphBPE v6 uint32 little-endian" if token_output.exists() else "not emitted",
         "fuzzy_dedup": "off" if args.no_fuzzy else f"MinHash LSH Jaccard {args.fuzzy_threshold}",
+        "mode": "replace" if args.replace else ("append" if args.append else "new"),
     }
     stats_tmp = args.output_dir / f"{domain}_corpus.stats.json.tmp"
     stats_path = args.output_dir / f"{domain}_corpus.stats.json"
@@ -718,9 +819,11 @@ def print_report(reports: list[dict[str, Any]]) -> None:
     print("-"*88)
     for report in reports:
         print(
-            f"{report['domain']:<10} {report['documents']:>10} {report['MiB']:>10.2f} "
+            f"{report['domain']:<10} {report['new_documents']:>10} {report['MiB_added']:>10.2f} "
             f"{('on' if report['fuzzy_dedup'] != 'off' else 'off'):>10}"
         )
+        if report.get("token_shard"):
+            print("  tokens:", report["new_tokens"], "new; shard:", report["token_shard"])
         stats = report["stats"]
         rejected = {
             k.split(".reject.",1)[1]: v for k,v in stats.items() if ".reject." in k
@@ -754,7 +857,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--no-fuzzy", action="store_true")
     parser.add_argument("--no-bpe-filter", action="store_true")
     parser.add_argument("--require-tokenizer", action="store_true")
-    parser.add_argument("--replace", action="store_true")
+    parser.add_argument("--no-binary-shards", action="store_true",
+                        help="Do not emit optional MorphBPE uint32 little-endian token shards.")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--append", action="store_true",
+                      help="Append new unique documents; prior manifests are loaded for exact cross-run deduplication.")
+    mode.add_argument("--replace", action="store_true",
+                      help="Rebuild selected domain outputs from scratch.")
     args = parser.parse_args()
     if args.max_mib_per_domain <= 0 or args.max_docs <= 0:
         parser.error("--max-mib-per-domain and --max-docs must be > 0")
@@ -787,13 +896,22 @@ def main() -> int:
             raise RuntimeError("Install datasketch: pip install datasketch") from exc
         minhash_cls, lsh_cls = MinHash, MinHashLSH
 
+    exclude = set(args.domains) if args.replace else set()
+    seen_docs = load_existing_doc_hashes(args.output_dir, exclude_domains=exclude)
+    seen_paragraphs: set[bytes] = set()
+    lsh = lsh_cls(threshold=args.fuzzy_threshold, num_perm=64) if lsh_cls is not None else None
+
     reports = []
     for domain in args.domains:
-        print(f"\n[{domain}] stream → normalize → quality → exact/fuzzy dedup → write")
-        reports.append(run_domain(domain, args, tokenizer, minhash_cls, lsh_cls))
+        print(f"\n[{domain}] stream → normalize → quality → cross-corpus dedup → MorphBPE → write")
+        reports.append(run_domain(
+            domain, args, tokenizer, minhash_cls, lsh_cls,
+            seen_docs, seen_paragraphs, lsh
+        ))
     aggregate = {
         "created_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-        "seed": args.seed, "reports": reports,
+        "seed": args.seed, "mode": "replace" if args.replace else ("append" if args.append else "new"),
+        "existing_exact_documents_loaded": len(seen_docs), "reports": reports,
     }
     stats_path = args.output_dir / "pretrain_dataset_stats.json"
     temporary = stats_path.with_suffix(".json.tmp")

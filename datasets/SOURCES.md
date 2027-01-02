@@ -60,8 +60,14 @@ python .\\prepare_data.py --only rust
 | Источник | Ссылка | Рекомендуемое применение |
 |---|---|---|
 | FineWeb2, конфигурация `rus_Cyrl` | [Hugging Face](https://huggingface.co/datasets/HuggingFaceFW/fineweb-2) | Большая выборка современного web-текста. Выбирать ограниченные shards, не скачивать весь корпус |
-| Russian Wikipedia | [Hugging Face](https://huggingface.co/datasets/atBuba/ruwiki-dataset) | Энциклопедические тексты; удалять шаблоны, списки и служебную разметку |
+| Wikimedia Wikipedia 2023-11-01, ru | [Hugging Face](https://huggingface.co/datasets/wikimedia/wikipedia) | Используется в `clean_pretrain.py` с закреплённой версией; энциклопедические тексты по истории, науке, географии и другим темам; обязательны атрибуция и CC BY-SA/GFDL условия |
 | RusLit | [GitHub](https://github.com/d0rj/RusLit) | Литературное дополнение; проверять права на каждое произведение и метаданные |
+
+### Agent/dialogue raw pretraining
+
+| Источник | Ссылка | Рекомендуемое применение |
+|---|---|---|
+| OpenAssistant OASST1 | [Hugging Face](https://huggingface.co/datasets/OpenAssistant/oasst1) | Проверенные русские и английские сообщения пользователя/ассистента; pinned revision, удалённые и отрицательно оценённые сообщения исключаются. Это raw-text дополнение, не готовый thread-aware SFT |
 
 ### Rust raw pretraining
 
