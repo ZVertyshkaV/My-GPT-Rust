@@ -142,7 +142,7 @@
 
 ## 5. Отдельный профиль для NVIDIA T4
 
-<badge>Приоритет: максимальная производительность при контексте 2048</badge>
+**Профиль T4 — приоритет: максимальная производительность при контексте 2048.**
 
 T4 имеет 16 GB GDDR6, до 320 GB/s bandwidth и 320 Turing Tensor Cores. Он поддерживает FP16 multiply с FP32 accumulation; NVIDIA указывает до 65 FP16 TFLOPS. Это подходящий вариант для полного GPU-resident FULL 100M.
 
@@ -158,7 +158,7 @@ T4 имеет 16 GB GDDR6, до 320 GB/s bandwidth и 320 Turing Tensor Cores. �
 
 ## 6. Отдельный профиль для GTX 1650 4 GB
 
-<badge color="warning">Ограничение: 4 GB VRAM и отсутствие Tensor Cores</badge>
+**Профиль GTX 1650 — ограничения: 4 GB VRAM и отсутствие Tensor Cores.**
 
 GTX 1650 — не уменьшенная T4. Обычные GTX 1650 G5/G6 имеют 4 GB памяти и пропускную способность соответственно 128/192 GB/s. У GTX 16-й серии нет Tensor Cores; текущая проверка `supports_tensor_cores()` уже правильно исключает GTX 1650 и оставляет FP32 SGEMM.
 
