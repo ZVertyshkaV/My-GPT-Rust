@@ -296,6 +296,10 @@ def rust_delimiters_balanced(text: str) -> bool:
             end = text.find('"', i+2)
             i = n if end < 0 else end+1
             continue
+        if ch == "'" and i + 2 < n and (text[i + 2] == "'" or text[i + 1] == "\\\\"):
+            state = "char"
+            i += 1
+            continue
         if ch == '"':
             state = "string"
             i += 1
