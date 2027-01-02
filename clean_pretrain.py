@@ -292,10 +292,20 @@ def rust_delimiters_balanced(text: str) -> bool:
             state, depth = "block", 1
             i += 2
             continue
-        if ch == "r" and nxt == '"':
-            end = text.find('"', i+2)
-            i = n if end < 0 else end+1
-            continue
+        # Rust raw strings: r#"..."#, r##"..."## and byte variants br#"..."#.
+        # Braces and quotes inside the body are literal and must not affect delimiter depth.
+        if ch == "r" or (ch == "b" and nxt == "r"):
+            hash_start = i + (2 if ch == "b" else 1)
+            quote = hash_start
+            while quote < n and text[quote] == "#":
+                quote += 1
+            if quote < n and text[quote] == '"':
+                closing = '"' + text[hash_start:quote]
+                end = text.find(closing, quote + 1)
+                if end < 0:
+                    return False
+                i = end + len(closing)
+                continue
         if ch == "'" and i + 2 < n and text[i + 2] == "'":
             state = "char"
             i += 1
