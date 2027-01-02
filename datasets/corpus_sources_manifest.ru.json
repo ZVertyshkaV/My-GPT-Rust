@@ -74,10 +74,10 @@
       "id": "openassistant_oasst1",
       "name": "OpenAssistant OASST1",
       "url": "https://huggingface.co/datasets/OpenAssistant/oasst1",
-      "status": "approved_subject_to_version_and_privacy_review",
-      "license_policy": "Dataset card identifies Apache-2.0. Pin dataset revision and retain license file; filter personal data and review language/quality labels.",
-      "attribution": "OpenAssistant OASST1, pinned revision, license and dataset citation.",
-      "notes": "Multilingual corpus includes Russian. Split by conversation tree so related messages do not leak across train and validation."
+      "status": "approved_pinned_revision_with_review_and_privacy_filters",
+      "license_policy": "Dataset card identifies Apache-2.0. Ingest only pinned revision fdf72ae0827c1cda404aff25b6603abec9e3399b; retain license and record IDs; omit deleted rows, unreviewed/negative rows, non-Russian/non-English languages, and user_id fields.",
+      "attribution": "OpenAssistant OASST1, revision fdf72ae0827c1cda404aff25b6603abec9e3399b, Apache-2.0, message_id and dataset citation.",
+      "notes": "Raw agent/dialogue text only. The row-level stream does not reconstruct full conversation trees; do not treat this shard as threaded SFT. Conversation-tree split is required for future SFT conversion."
     },
     {
       "id": "swe_bench",
@@ -222,6 +222,15 @@
       "license_policy": "Subtitle texts may be copyrighted translations/transcriptions. Verify the specific release, source terms, and legal basis before use; public download alone is not blanket reuse permission.",
       "attribution": "Corpus version, language pair, source ID, copyright/terms assessment and retrieval date.",
       "notes": "Potential conversational style source, but not automatically cleared."
+    },
+    {
+      "id": "wikimedia_wikipedia_ru",
+      "name": "Wikimedia Wikipedia 2023-11-01 Russian",
+      "url": "https://huggingface.co/datasets/wikimedia/wikipedia",
+      "status": "approved_with_attribution_share_alike",
+      "license_policy": "The dataset card lists CC-BY-SA-3.0 and GFDL. Preserve article title and URL, include attribution and satisfy share-alike terms; some pages may carry additional licenses or public-domain status, so respect source notices.",
+      "attribution": "Wikimedia Wikipedia 2023-11-01.ru; pinned dataset revision ec52a81a5f1fcd86daee3b05d6f39d2d6d849288; article title/URL; CC-BY-SA-3.0/GFDL; retrieval date.",
+      "notes": "Bounded streaming ingestion only. Do not mirror the full multi-gigabyte split. Kept in the Russian raw-pretraining shard with source-level provenance."
     }
   ],
   "ingest_requirements": [

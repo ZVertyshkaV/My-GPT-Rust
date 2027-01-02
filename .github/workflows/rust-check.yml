@@ -45,7 +45,7 @@ jobs:
       - name: Compile native CUDA kernels (no GPU required)
         run: |
           docker run --rm -v "$PWD:/src" -w /src nvidia/cuda:12.4.1-devel-ubuntu22.04 \
-            bash -lc 'nvcc -O3 -std=c++14 -Xcompiler -fPIC -shared cuda_kernels.cu -o /tmp/libvert_cuda_kernels.so && nm -D --defined-only /tmp/libvert_cuda_kernels.so | grep -E "vk_(causal_softmax|attention_softmax_backward|rmsnorm|rmsnorm_back|rope|cross_entropy|swiglu_forward|swiglu_backward|local_attention_forward|local_attention_backward|adam_update_device|embedding_lookup_device|add_scaled_device|embedding_backward_device|optimizer_ops_self_test|cross_entropy_device)$"'
+            bash -lc 'nvcc -O3 -std=c++14 -Xcompiler -fPIC -shared cuda_kernels.cu -o /tmp/libvert_cuda_kernels.so && nm -D --defined-only /tmp/libvert_cuda_kernels.so | grep -E "vk_(causal_softmax|attention_softmax_backward|rmsnorm|rmsnorm_back|rmsnorm_back_device|rope|cross_entropy|swiglu_forward|swiglu_backward|swiglu_backward_packed_device|local_attention_forward|local_attention_backward|local_attention_forward_device|local_attention_backward_device|adam_update_device|embedding_lookup_device|add_scaled_device|embedding_backward_device|optimizer_ops_self_test|cross_entropy_device)$"'
       - name: Run unit tests for POCKET, FULL 50M and FULL 100M
         run: |
           rustc -O --edition 2021 --test gpt_v3_cuda.rs -o gpt_tests_pocket

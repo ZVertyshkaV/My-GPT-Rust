@@ -290,6 +290,26 @@ __global__ void swiglu_backward_kernel(const float* dact, const float* gate,
         ? dact[i] * u * sig * (1.0f + x * (1.0f - sig)) : 0.0f;
 }
 
+// Device-resident FFN backward: row-major [dGate | dUp], ready for one GEMM.
+__global__ void swiglu_backward_packed_kernel(const float* dact, const float* gate,
+    const float* up, float* packed, int rows, int width, float clamp_value) {
+    size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    size_t n = (size_t)rows * width;
+    if (i >= n) return;
+    int row = (int)(i / width);
+    int col = (int)(i % width);
+    float raw = gate[i];
+    float x = fminf(clamp_value, fmaxf(-clamp_value, raw));
+    float u = fminf(clamp_value, fmaxf(-clamp_value, up[i]));
+    float sig = 1.0f / (1.0f + expf(-x));
+    float d_up = (fabsf(up[i]) < clamp_value) ? dact[i] * x * sig : 0.0f;
+    float d_gate = (fabsf(raw) < clamp_value)
+        ? dact[i] * u * sig * (1.0f + x * (1.0f - sig)) : 0.0f;
+    size_t base = (size_t)row * (2 * width);
+    packed[base + col] = d_gate;
+    packed[base + width + col] = d_up;
+}
+
 __global__ void local_attention_forward_kernel(const float* q, const float* k,
     const float* v, float* att, float* ao, int t, int heads, int kv_heads,
     int dim, int block, int window, float scale) {
@@ -756,6 +776,45 @@ extern "C" VERTYSHKA_EXPORT int vk_local_attention_backward(const float* q,const
     return finish();
 }
 
+// Device-pointer local-attention variants. Q/K/V and the attention map remain
+// in caller-owned buffers; only outputs selected by the Rust caller cross PCIe.
+extern "C" VERTYSHKA_EXPORT int vk_local_attention_forward_device(
+    const float* q, const float* k, const float* v, float* att, float* ao,
+    int t, int heads, int kv_heads, int dim, int block, int window,
+    float scale, void* stream_ptr) {
+    if (!q || !k || !v || !att || !ao || !stream_ptr ||
+        t <= 0 || heads <= 0 || kv_heads <= 0 || heads % kv_heads ||
+        dim <= 0 || window <= 0 || window > 32 || t > block)
+        return (int)cudaErrorInvalidValue;
+    cudaStream_t caller_stream = reinterpret_cast<cudaStream_t>(stream_ptr);
+    local_attention_forward_kernel<<<heads * t, THREADS, 0, caller_stream>>>(
+        q, k, v, att, ao, t, heads, kv_heads, dim, block, window, scale);
+    return (int)cudaGetLastError();
+}
+
+extern "C" VERTYSHKA_EXPORT int vk_local_attention_backward_device(
+    const float* q, const float* k, const float* v, const float* att,
+    const float* dout, float* ds, float* dq, float* dk, float* dv,
+    int t, int heads, int kv_heads, int dim, int block, int window,
+    float scale, void* stream_ptr) {
+    if (!q || !k || !v || !att || !dout || !ds || !dq || !dk || !dv || !stream_ptr ||
+        t <= 0 || heads <= 0 || kv_heads <= 0 || heads % kv_heads ||
+        dim <= 0 || window <= 0 || window > 32 || t > block)
+        return (int)cudaErrorInvalidValue;
+    cudaStream_t caller_stream = reinterpret_cast<cudaStream_t>(stream_ptr);
+    size_t attention_items = (size_t)heads * block * window;
+    cudaError_t e = cudaMemsetAsync(ds, 0, attention_items * sizeof(float), caller_stream);
+    if (e != cudaSuccess) return (int)e;
+    local_attention_ds_dq_kernel<<<heads * t, THREADS, 0, caller_stream>>>(
+        k, v, att, dout, ds, dq, t, heads, kv_heads, dim, block, window, scale);
+    e = cudaGetLastError();
+    if (e != cudaSuccess) return (int)e;
+    size_t kv_total = (size_t)t * kv_heads * dim;
+    local_attention_dkv_kernel<<<(unsigned)((kv_total + 255) / 256), 256, 0, caller_stream>>>(
+        q, dout, att, ds, dk, dv, t, heads, kv_heads, dim, block, window);
+    return (int)cudaGetLastError();
+}
+
 // Device-pointer variants used by the cuBLAS attention pipeline. All launches are
 // queued on the caller's stream; no host staging or synchronization is performed.
 extern "C" VERTYSHKA_EXPORT int vk_causal_softmax_device(
@@ -811,7 +870,38 @@ extern "C" VERTYSHKA_EXPORT int vk_swiglu_forward_device(
     return (int)cudaGetLastError();
 }
 
-extern "C" VERTYSHKA_EXPORT int vk_cuda_kernels_version() { return 1; }
+extern "C" VERTYSHKA_EXPORT int vk_swiglu_backward_packed_device(
+    const float* dact, const float* gate, const float* up, float* packed,
+    int rows, int width, float clamp_value, void* stream_ptr) {
+    if (!dact || !gate || !up || !packed || rows <= 0 || width <= 0 || !stream_ptr)
+        return (int)cudaErrorInvalidValue;
+    cudaStream_t caller_stream = reinterpret_cast<cudaStream_t>(stream_ptr);
+    size_t n = (size_t)rows * width;
+    swiglu_backward_packed_kernel<<<(unsigned)((n + 255) / 256), 256, 0, caller_stream>>>(
+        dact, gate, up, packed, rows, width, clamp_value);
+    return (int)cudaGetLastError();
+}
+
+// Device-only RMSNorm backward. Caller owns buffers; dx and dGamma are reset here.
+extern "C" VERTYSHKA_EXPORT int vk_rmsnorm_back_device(
+    const float* gamma, const float* hat, const float* rstd, const float* dy,
+    float* dx, float* grad_out, int rows, int dim, void* stream_ptr) {
+    if (!gamma || !hat || !rstd || !dy || !dx || !grad_out ||
+        rows <= 0 || dim <= 0 || !stream_ptr)
+        return (int)cudaErrorInvalidValue;
+    cudaStream_t caller_stream = reinterpret_cast<cudaStream_t>(stream_ptr);
+    cudaError_t e = cudaMemsetAsync(dx, 0, (size_t)rows * dim * sizeof(float), caller_stream);
+    if (e != cudaSuccess) return (int)e;
+    e = cudaMemsetAsync(grad_out, 0, (size_t)dim * sizeof(float), caller_stream);
+    if (e != cudaSuccess) return (int)e;
+    rmsnorm_dx_kernel<<<rows, THREADS, 0, caller_stream>>>(gamma, hat, rstd, dy, dx, rows, dim);
+    e = cudaGetLastError();
+    if (e != cudaSuccess) return (int)e;
+    rmsnorm_dgamma_kernel<<<(dim + 127) / 128, 128, 0, caller_stream>>>(hat, dy, grad_out, rows, dim);
+    return (int)cudaGetLastError();
+}
+
+extern "C" VERTYSHKA_EXPORT int vk_cuda_kernels_version() { return 2; }
 
 
 

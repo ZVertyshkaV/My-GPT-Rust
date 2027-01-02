@@ -53,15 +53,44 @@ python .\\prepare_data.py --only rust
 
 **Ограничение:** текущий `prepare_data.py` не скачивает FineWeb2, Wikipedia dumps, The Stack Rust Clean или перечисленные ниже SFT-наборы. Не следует считать, что эти датасеты уже присутствуют в `rus_corpus.txt`, `rust_corpus.txt` или `sft.jsonl`.
 
-## 3. Рекомендуемые дополнительные источники
+## 3. Data Engine: безопасное расширение корпусов
+
+Сборщик реализован в `clean_pretrain.py`. Он сохраняет совместимые с текущим Rust-тренером UTF-8 файлы `{domain}_corpus.txt`, provenance-манифесты и, если доступны точные `tokens_v6.txt` + `vocab_v6.txt`, companion MorphBPE-шарды `.u32` (uint32 little-endian) при первичной сборке или `--replace`. При `--append` к legacy `.txt` без соответствующего полного `.u32` бинарный экспорт намеренно не создаётся частично: такой файл нельзя выдавать за шард всего корпуса. **Текущий Rust trainer пока читает текстовые корпуса; `.u32` — отдельный токенизированный экспорт, не вход тренера.**
+
+Установка:
+```bash
+python -m pip install "datasets>=3,<5" datasketch tqdm
+```
+
+Кнопка `🍬 Конфетка` в настольном чате пишет одобренную пару в `quality_feedback_sft.jsonl`. Сборщик SFT читает её как отдельную категорию `agent` через `--feedback-path`; ToolBench больше не загружается автоматически. Примеры попадают в train/validation split только при следующем запуске сборщика, с общими проверками контекста и дедупликации. Оценка не запускает обучение автоматически и не считается внешней проверкой фактов.
+
+Первичная сборка в отдельную папку:
+```bash
+python clean_pretrain.py --domains rus rust agent math eng --output-dir ./data_engine --tokenizer-dir /path/to/morphbpe-v6 --require-tokenizer --max-mib-per-domain 64
+```
+
+Дозагрузка в имеющиеся корпуса (предварительно сделай резервную копию папки данных):
+```bash
+python clean_pretrain.py --domains rus rust agent math eng --output-dir ./data --tokenizer-dir /path/to/morphbpe-v6 --require-tokenizer --append --max-mib-per-domain 64
+```
+
+`--append` сохраняет старые тексты и манифесты. Он загружает точные document hashes из существующих manifest-файлов и потоково сканирует старые legacy-корпуса для поиска совпадающих абзацев. Если legacy-корпус не имеет manifest, его исходная лицензия/происхождение остаются неизвестными; новые источники не присваивают ему фиктивную лицензию. `--replace` пересобирает только выбранные домены. FineWeb2/Common Crawl/DCLM/The Stack нельзя скачивать целиком без отдельной проверки прав и происхождения.
+
+## 4. Рекомендуемые дополнительные источники
 
 ### Русский raw pretraining
 
 | Источник | Ссылка | Рекомендуемое применение |
 |---|---|---|
 | FineWeb2, конфигурация `rus_Cyrl` | [Hugging Face](https://huggingface.co/datasets/HuggingFaceFW/fineweb-2) | Большая выборка современного web-текста. Выбирать ограниченные shards, не скачивать весь корпус |
-| Russian Wikipedia | [Hugging Face](https://huggingface.co/datasets/atBuba/ruwiki-dataset) | Энциклопедические тексты; удалять шаблоны, списки и служебную разметку |
+| Wikimedia Wikipedia 2023-11-01, ru | [Hugging Face](https://huggingface.co/datasets/wikimedia/wikipedia) | Используется в `clean_pretrain.py` с закреплённой версией; энциклопедические тексты по истории, науке, географии и другим темам; обязательны атрибуция и CC BY-SA/GFDL условия |
 | RusLit | [GitHub](https://github.com/d0rj/RusLit) | Литературное дополнение; проверять права на каждое произведение и метаданные |
+
+### Agent/dialogue raw pretraining
+
+| Источник | Ссылка | Рекомендуемое применение |
+|---|---|---|
+| OpenAssistant OASST1 | [Hugging Face](https://huggingface.co/datasets/OpenAssistant/oasst1) | Проверенные русские и английские сообщения пользователя/ассистента; pinned revision, удалённые и отрицательно оценённые сообщения исключаются. Это raw-text дополнение, не готовый thread-aware SFT |
 
 ### Rust raw pretraining
 
