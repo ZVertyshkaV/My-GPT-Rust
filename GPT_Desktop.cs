@@ -1984,18 +1984,30 @@ namespace GPTDesktop
                 {
                     capturingAssistant = false;
                     string answer = pendingAssistant.ToString().TrimEnd('\r', '\n');
-                    chatRequestPending = false;
-                    if (answer.Length > 0)
+                    string prompt = pendingChatPrompt;
+                    try
                     {
-                        AppendChat("Vertyshka_AI", answer, Green);
-                        lastChatPrompt = pendingChatPrompt;
-                        lastChatAnswer = answer;
-                        chatCandyButton.Text = "🍬 Конфетка — всё верно";
-                        chatCandyButton.Enabled = true;
-                        chatCandyButton.Visible = true;
-                        chatFeedbackStatus.Text = "Подтверди конфеткой, если ответ точный и полезный.";
+                        if (!IsDisposed && IsHandleCreated)
+                        {
+                            BeginInvoke((MethodInvoker)delegate
+                            {
+                                chatRequestPending = false;
+                                if (answer.Length > 0 && !closing)
+                                {
+                                    AppendChat("Vertyshka_AI", answer, Green);
+                                    lastChatPrompt = prompt;
+                                    lastChatAnswer = answer;
+                                    chatCandyButton.Text = "🍬 Конфетка — всё верно";
+                                    chatCandyButton.Enabled = true;
+                                    chatCandyButton.Visible = true;
+                                    chatFeedbackStatus.Text = "Подтверди конфеткой, если ответ точный и полезный.";
+                                }
+                                pendingChatPrompt = "";
+                            });
+                        }
                     }
-                    pendingChatPrompt = "";
+                    catch (InvalidOperationException) { }
+                    catch (ObjectDisposedException) { }
                     return true;
                 }
                 pendingAssistant.AppendLine(line);

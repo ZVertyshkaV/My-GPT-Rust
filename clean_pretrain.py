@@ -590,6 +590,41 @@ def load_existing_doc_hashes(output_dir: Path, exclude_domains: set[str] | None 
     return seen
 
 
+def load_existing_paragraph_hashes(output_dir: Path, exclude_domains: set[str] | None = None) -> set[bytes]:
+    """Stream legacy text corpora and seed paragraph hashes for incremental deduplication."""
+    excluded = exclude_domains or set()
+    seen: set[bytes] = set()
+    for corpus in sorted(output_dir.glob("*_corpus.txt")):
+        domain = corpus.name.split("_corpus.txt", 1)[0]
+        if domain in excluded:
+            continue
+        preserve_indent = domain == "rust"
+        parts: list[str] = []
+        chars = 0
+
+        def flush_paragraph() -> None:
+            nonlocal parts, chars
+            if not parts:
+                return
+            value = normalize_text("".join(parts), preserve_indent=preserve_indent)
+            if 100 <= len(value) <= 60000:
+                seen.add(hashlib.blake2b(value.encode("utf-8"), digest_size=16).digest())
+            parts = []
+            chars = 0
+
+        with corpus.open("r", encoding="utf-8", errors="replace") as stream:
+            for line in stream:
+                if line.strip():
+                    parts.append(line)
+                    chars += len(line)
+                    if chars > 60000:
+                        flush_paragraph()
+                else:
+                    flush_paragraph()
+        flush_paragraph()
+    return seen
+
+
 def run_domain(domain: str, args: argparse.Namespace, tokenizer: MorphBPEv6 | None,
                minhash_cls: Any, lsh_cls: Any, seen_docs: set[bytes],
                seen_paragraphs: set[bytes], lsh: Any) -> dict[str, Any]:
@@ -608,9 +643,7 @@ def run_domain(domain: str, args: argparse.Namespace, tokenizer: MorphBPEv6 | No
         path.unlink(missing_ok=True)
 
     write_binary = tokenizer is not None and not args.no_binary_shards
-    if args.append and output.exists() and write_binary and not token_output.exists():
-        write_binary = False
-    if args.append and output.exists() and write_binary and token_output.stat().st_size % 4:
+    if args.append and output.exists() and write_binary and token_output.exists() and token_output.stat().st_size % 4:
         raise RuntimeError(f"Existing token shard has invalid u32 length: {token_output}")
 
     append_mode = args.append and output.exists()
@@ -776,9 +809,11 @@ def run_domain(domain: str, args: argparse.Namespace, tokenizer: MorphBPEv6 | No
             raise RuntimeError(f"No new documents survived filters for domain {domain}.")
         os.replace(temporary, output)
         os.replace(manifest_tmp, manifest)
-        if write_binary and token_tmp.exists():
+        if write_binary and token_tmp.exists() and token_tmp.stat().st_size > 0:
             os.replace(token_tmp, token_output)
-        elif args.replace or (append_mode and not write_binary):
+        elif write_binary and token_tmp.exists():
+            token_tmp.unlink(missing_ok=True)
+        elif args.replace:
             token_output.unlink(missing_ok=True)
     except Exception:
         if pool is not None:
@@ -898,7 +933,7 @@ def main() -> int:
 
     exclude = set(args.domains) if args.replace else set()
     seen_docs = load_existing_doc_hashes(args.output_dir, exclude_domains=exclude)
-    seen_paragraphs: set[bytes] = set()
+    seen_paragraphs = load_existing_paragraph_hashes(args.output_dir, exclude_domains=exclude)
     lsh = lsh_cls(threshold=args.fuzzy_threshold, num_perm=64) if lsh_cls is not None else None
 
     reports = []

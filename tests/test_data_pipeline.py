@@ -1,6 +1,6 @@
 import unittest
 
-from clean_pretrain import (MorphBPEv6, load_existing_doc_hashes, normalize_text,
+from clean_pretrain import (MorphBPEv6, load_existing_doc_hashes, load_existing_paragraph_hashes, normalize_text,
                             quality_reason, render_row, rust_delimiters_balanced)
 from build_sft import adapt, normalize_messages, trim_context
 
@@ -40,6 +40,23 @@ class DataPipelineTests(unittest.TestCase):
                 load_existing_doc_hashes(Path(temp), exclude_domains={"rus"}),
                 set(),
             )
+
+    def test_legacy_corpus_paragraph_hashes_are_loaded_streamingly(self):
+        import hashlib
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as temp:
+            corpus = Path(temp) / "rus_corpus.txt"
+            first_text = "Здесь достаточно длинный русский абзац для проверки точной дедупликации."
+            corpus.write_text(
+                first_text + "\n\n"
+                "Второй достаточно длинный абзац содержит другие слова и формулировки для проверки.\n",
+                encoding="utf-8",
+            )
+            hashes = load_existing_paragraph_hashes(Path(temp))
+            first = hashlib.blake2b(first_text.encode("utf-8"), digest_size=16).digest()
+            self.assertIn(first, hashes)
 
     def test_oasst_adapter_filters_deleted_unreviewed_and_other_languages(self):
         base = {
