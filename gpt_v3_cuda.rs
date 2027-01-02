@@ -4907,7 +4907,7 @@ fn load_data(rust_file: Option<&str>) -> Option<Data> {
     let mut train_domains = Vec::with_capacity(sources.len() + 2);
     let mut train_weights = Vec::with_capacity(sources.len() + 2);
     let domain_weights = configured_pretraining_domain_weights();
-    println!("Pretraining corpus weights RUST/RUS/AGENT/MATH/ENG={:?} (sum=100)", domain_weights);
+    println!("Pretraining corpus weights RUST/RUS/AGENT/MATH/ENG={:?} (sum={})", domain_weights, domain_weights.iter().sum::<usize>());
     let mut val: Vec<(String, Vec<u16>)> = Vec::new();
     for (source_index, (label, path)) in sources.iter().enumerate() {
         let bytes = fs::metadata(path).map(|meta| meta.len()).unwrap_or(0);
