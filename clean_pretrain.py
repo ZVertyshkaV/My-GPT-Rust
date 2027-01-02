@@ -234,7 +234,7 @@ def normalize_text(text: str, preserve_indent: bool) -> str:
             line = re.sub(r"[ \t]+", " ", line).strip()
         if not line.strip():
             blank_run += 1
-            if blank_run <= 2:
+            if blank_run <= 1:
                 lines.append("")
         else:
             blank_run = 0
