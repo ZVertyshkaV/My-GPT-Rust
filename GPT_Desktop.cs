@@ -2007,7 +2007,6 @@ namespace GPTDesktop
                         }
                     }
                     catch (InvalidOperationException) { }
-                    catch (ObjectDisposedException) { }
                     return true;
                 }
                 pendingAssistant.AppendLine(line);
