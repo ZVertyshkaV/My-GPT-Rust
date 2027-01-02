@@ -251,6 +251,42 @@ def repeated_ngram_ratio(text: str, n: int = 5) -> float:
     return repeated / max(1, len(words)-n+1)
 
 
+def rust_char_literal_end(text: str, start: int) -> int | None:
+    """Return the index after a Rust char literal, without mistaking lifetimes for chars."""
+    if start >= len(text) or text[start] != "'":
+        return None
+    i = start + 1
+    if i >= len(text) or text[i] in "\\r\\n'":
+        return None
+    if text[i] == "\\\\":
+        i += 1
+        if i >= len(text):
+            return None
+        escape = text[i]
+        if escape == "u":
+            if i + 1 >= len(text) or text[i + 1] != "{":
+                return None
+            end = text.find("}", i + 2)
+            if end < 0:
+                return None
+            digits = text[i + 2:end].replace("_", "")
+            if not (1 <= len(digits) <= 6) or any(ch not in "0123456789abcdefABCDEF" for ch in digits):
+                return None
+            i = end + 1
+        elif escape == "x":
+            digits = text[i + 1:i + 3]
+            if len(digits) != 2 or any(ch not in "0123456789abcdefABCDEF" for ch in digits):
+                return None
+            i += 3
+        elif escape in {"\\\\", "'", '"', "n", "r", "t", "0"}:
+            i += 1
+        else:
+            return None
+    else:
+        i += 1
+    return i + 1 if i < len(text) and text[i] == "'" else None
+
+
 def rust_delimiters_balanced(text: str) -> bool:
     stack: list[str] = []
     pairs = {")": "(", "]": "[", "}": "{"}
@@ -306,10 +342,11 @@ def rust_delimiters_balanced(text: str) -> bool:
                     return False
                 i = end + len(closing)
                 continue
-        if ch == "'" and i + 2 < n and text[i + 2] == "'":
-            state = "char"
-            i += 1
-            continue
+        if ch == "'":
+            char_end = rust_char_literal_end(text, i)
+            if char_end is not None:
+                i = char_end
+                continue
         if ch == '"':
             state = "string"
             i += 1
