@@ -5703,7 +5703,7 @@ fn t_top_k_selection() -> bool {
 }
 
 fn t_recent_token_counts() -> bool {
-    let mut sequence = vec![7, 9, 7, 12, 4, 9];
+    let mut sequence = vec![1, 7, 9, 7, 12, 9];
     let mut counts = recent_token_counts(&sequence, 4);
     if counts[7] != 1 || counts[9] != 2 || counts[12] != 1 || counts[4] != 0 {
         return false;
