@@ -26,6 +26,8 @@ The GTX 1650 and non-Tensor-Core GPUs remain on the existing path.
 - Global attention no longer downloads causal probabilities after forward or uploads them for backward. It caches grouped Q/K/V and recomputes probabilities on GPU during backward.
 - Global/local backward reuse device-resident Q/K/V rather than uploading them a second time.
 
+At T=2048 in FP32, the removed transfers are **estimated** at roughly 2.38 GiB per micro-batch versus the legacy path: about 2 GiB for global causal probabilities (forward D2H + backward H2D), about 96 MiB for repeated global Q/K/V uploads in backward, and about 288 MiB for repeated local Q/K/V plus local-map transfers. This is a shape-based byte calculation, not a measured T4 result.
+
 The model architecture, tokenizer, checkpoint format, corpus sampling, AdamW and FP32 parameter/state storage are unchanged.
 
 ## Still not fully device-resident

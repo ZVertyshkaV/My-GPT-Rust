@@ -3921,6 +3921,7 @@ fn attention_forward(q: &[f32], k: &[f32], v: &[f32], att: &mut [f32], ao: &mut 
                 if !gpu::execution_failed() { gpu::record_required_cuda_fallback("cached global attention forward"); }
             } else { gpu::record_required_cuda_fallback("global attention forward"); }
         }
+        if cached_attention && !gpu_done && gpu::execution_failed() { return; }
         if gpu_done {
             if !cached_attention {
                 let width = attention_width(layer);
@@ -4080,6 +4081,7 @@ fn attention_backward(q: &[f32], k: &[f32], v: &[f32], att: &[f32], dout: &[f32]
                 if !gpu::execution_failed() { gpu::record_required_cuda_fallback("cached global attention backward"); }
             } else { gpu::record_required_cuda_fallback("global attention backward"); }
         }
+        if cached_attention && !gpu_done && gpu::execution_failed() { return; }
         if gpu_done {
             for pair in 0..pair_heads {
                 let h = kv * pair_heads + pair;
