@@ -3970,6 +3970,19 @@ fn atomic_replace_path(tmp: &str, destination: &str) -> io::Result<()> {
     }
 }
 
+fn select_top_k(items: &mut Vec<(f32, usize)>, requested: usize) {
+    if items.is_empty() { return; }
+    let keep = requested.max(1).min(items.len());
+    let ordering = |a: &(f32, usize), b: &(f32, usize)| {
+        b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1))
+    };
+    if keep < items.len() {
+        items.select_nth_unstable_by(keep, ordering);
+        items.truncate(keep);
+    }
+    items.sort_unstable_by(ordering);
+}
+
 impl Model {
     /// Warm-start 100M FULL from a compatible v6 FULL checkpoint.
     /// Old dimensions are copied into upper-left tensor blocks; new dimensions
@@ -4491,8 +4504,7 @@ impl Model {
                     (adjusted, id)
                 }));
             if top.is_empty() { break; }
-            top.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
-            top.truncate(top_k.max(1).min(top.len()));
+            select_top_k(&mut top, top_k);
             let mx = top[0].0;
             let probs: Vec<f32> = top.iter().map(|x| ((x.0 - mx) / temp.max(0.05)).exp()).collect();
             let denom: f32 = probs.iter().sum();
@@ -5648,6 +5660,21 @@ fn t_generation_tokens() -> bool {
         && tok.decode(&[BYTE_BASE + 255]).is_empty()
         && (MERGE_BASE..VOCAB).all(|id| tok.is_generatable(id) == !tok.pieces[id].contains(&0xff))
 }
+
+fn t_top_k_selection() -> bool {
+    let mut items = vec![(1.0, 3), (7.0, 9), (3.0, 1), (7.0, 2), (5.0, 4), (2.0, 0)];
+    select_top_k(&mut items, 3);
+    if items != vec![(7.0, 2), (7.0, 9), (5.0, 4)] { return false; }
+
+    let mut all = vec![(0.0, 5), (1.0, 2)];
+    select_top_k(&mut all, 10);
+    if all != vec![(1.0, 2), (0.0, 5)] { return false; }
+
+    let mut one = vec![(4.0, 7), (9.0, 1), (3.0, 2)];
+    select_top_k(&mut one, 1);
+    one == vec![(9.0, 1)]
+}
+
 fn t_pre_tokenizer() -> bool {
     let long_spaces = " ".repeat(257);
     let long_tabs = "\t".repeat(90);
@@ -6246,8 +6273,9 @@ fn t_tokenizer_domain_stats() -> bool {
 }
 
 fn self_test() -> bool {
-    let tests: [(&str, fn() -> bool); 27] = [
-        ("tokenizer", t_tokenizer), ("generation tokens", t_generation_tokens), ("pre-tokenizer bounds", t_pre_tokenizer),
+    let tests: [(&str, fn() -> bool); 28] = [
+        ("tokenizer", t_tokenizer), ("generation tokens", t_generation_tokens),
+        ("top-k selection", t_top_k_selection), ("pre-tokenizer bounds", t_pre_tokenizer),
         ("parameter count", t_parameter_count), ("50M->100M padding copy", t_padded_matrix_copy), ("morph", t_morph),
         ("rmsnorm", t_rmsnorm), ("rope", t_rope), ("softmax", t_softmax),
         ("adam", t_adam), ("parallel Adam (large vector)", t_adam_parallel), ("assistant loss mask", t_masked_loss), ("SFT JSONL parser", t_sft_json_parser),
@@ -6279,6 +6307,7 @@ mod tests {
     use super::*;
     #[test] fn tokenizer() { assert!(t_tokenizer()); }
     #[test] fn generation_tokens() { assert!(t_generation_tokens()); }
+    #[test] fn top_k_selection() { assert!(t_top_k_selection()); }
     #[test] fn pre_tokenizer_bounds() { assert!(t_pre_tokenizer()); }
     #[test] fn parameter_count() { assert!(t_parameter_count()); }
     #[test] fn padded_matrix_copy_for_checkpoint_migration() { assert!(t_padded_matrix_copy()); }
