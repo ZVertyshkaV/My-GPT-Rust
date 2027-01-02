@@ -69,6 +69,8 @@ fn checkpoint_every() -> usize {
         .and_then(|value| value.parse::<usize>().ok())
         .filter(|value| (25..=5000).contains(value))
         .unwrap_or(CHECKPOINT_EVERY)
+}
+
 fn parse_pretraining_domain_weights(raw: Option<&str>) -> [usize; 5] {
     let Some(raw) = raw else { return PRETRAIN_DOMAIN_WEIGHTS; };
     let parsed = raw
@@ -88,7 +90,7 @@ fn configured_pretraining_domain_weights() -> [usize; 5] {
     parse_pretraining_domain_weights(raw.as_deref())
 }
 
-} // бережный fine-tuning поверх уже обученных весов
+// бережный fine-tuning поверх уже обученных весов
 const SFT_WARMUP: f32 = 50.0;
 const BETA1: f32 = 0.9;
 const BETA2: f32 = 0.999;
