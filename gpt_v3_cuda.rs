@@ -3987,6 +3987,23 @@ fn select_top_k(items: &mut Vec<(f32, usize)>, requested: usize) {
     items.sort_unstable_by(ordering);
 }
 
+fn recent_token_counts(tokens: &[usize], window: usize) -> Vec<u16> {
+    let mut counts = vec![0u16; VOCAB];
+    for &id in tokens.iter().rev().take(window) {
+        if id < counts.len() { counts[id] = counts[id].saturating_add(1); }
+    }
+    counts
+}
+
+fn update_recent_token_counts(counts: &mut [u16], sequence_after_append: &[usize],
+    added: usize, window: usize) {
+    if added < counts.len() { counts[added] = counts[added].saturating_add(1); }
+    if sequence_after_append.len() > window {
+        let evicted = sequence_after_append[sequence_after_append.len() - window - 1];
+        if evicted < counts.len() && counts[evicted] > 0 { counts[evicted] -= 1; }
+    }
+}
+
 impl Model {
     /// Warm-start 100M FULL from a compatible v6 FULL checkpoint.
     /// Old dimensions are copied into upper-left tensor blocks; new dimensions
@@ -4498,16 +4515,14 @@ impl Model {
         let mut logits = prefill_kv(&self.p, &context, &mut cache);
         let rope = rope_table(CTX);
         let mut top: Vec<(f32, usize)> = Vec::with_capacity(VOCAB);
+        let mut recent_counts = recent_token_counts(&seq, BLOCK);
 
         for _ in 0..max_new {
             top.clear();
-            let recent_start = seq.len().saturating_sub(BLOCK);
-            let mut seen = std::collections::HashSet::new();
-            seen.extend(seq[recent_start..].iter().copied());
             top.extend(logits.iter().enumerate()
                 .filter(|(id, _)| bpe().is_generatable(*id))
                 .map(|(id, &logit)| {
-                    let adjusted = if seen.contains(&id) {
+                    let adjusted = if recent_counts.get(id).copied().unwrap_or(0) > 0 {
                         if logit >= 0.0 { logit / 1.05 } else { logit * 1.05 }
                     } else { logit };
                     (adjusted, id)
@@ -4515,11 +4530,13 @@ impl Model {
             if top.is_empty() { break; }
             select_top_k(&mut top, top_k);
             let mx = top[0].0;
-            let probs: Vec<f32> = top.iter().map(|x| ((x.0 - mx) / temp.max(0.05)).exp()).collect();
-            let denom: f32 = probs.iter().sum();
+            let mut denom = 0.0f32;
+            for (score, _) in top.iter_mut() {
+                *score = ((*score - mx) / temp.max(0.05)).exp();
+                denom += *score;
+            }
             if !(denom > 0.0) { break; }
-            for (x, pr) in top.iter_mut().zip(probs) { x.0 = pr; }
-            let mut r = self.rng.uniform() * top.iter().map(|x| x.0).sum::<f32>();
+            let mut r = self.rng.uniform() * denom;
             let mut pick = top[0].1;
             for &(pr, v) in &top {
                 if r < pr { pick = v; break; }
@@ -4527,6 +4544,7 @@ impl Model {
             }
             if pick == 3 { break; }
             seq.push(pick);
+            update_recent_token_counts(&mut recent_counts, &seq, pick, BLOCK);
 
             if context.len() < BLOCK {
                 logits = forward_token(&self.p, pick, context.len(), &mut cache, &rope);
@@ -5684,6 +5702,20 @@ fn t_top_k_selection() -> bool {
     one == vec![(9.0, 1)]
 }
 
+fn t_recent_token_counts() -> bool {
+    let mut sequence = vec![7, 9, 7, 12, 4, 9];
+    let mut counts = recent_token_counts(&sequence, 4);
+    if counts[7] != 1 || counts[9] != 2 || counts[12] != 1 || counts[4] != 0 {
+        return false;
+    }
+    for added in [4usize, 7, 7, 12, 3, 4] {
+        sequence.push(added);
+        update_recent_token_counts(&mut counts, &sequence, added, 4);
+        if counts != recent_token_counts(&sequence, 4) { return false; }
+    }
+    true
+}
+
 fn t_pretraining_warmup() -> bool {
     pretraining_warmup_scale(0) == 0.0
         && (pretraining_warmup_scale(1) - 0.002).abs() < 1e-7
@@ -6289,9 +6321,10 @@ fn t_tokenizer_domain_stats() -> bool {
 }
 
 fn self_test() -> bool {
-    let tests: [(&str, fn() -> bool); 29] = [
+    let tests: [(&str, fn() -> bool); 30] = [
         ("tokenizer", t_tokenizer), ("generation tokens", t_generation_tokens),
-        ("top-k selection", t_top_k_selection), ("pretraining LR warmup", t_pretraining_warmup),
+        ("top-k selection", t_top_k_selection), ("recent token count", t_recent_token_counts),
+        ("pretraining LR warmup", t_pretraining_warmup),
         ("pre-tokenizer bounds", t_pre_tokenizer),
         ("parameter count", t_parameter_count), ("50M->100M padding copy", t_padded_matrix_copy), ("morph", t_morph),
         ("rmsnorm", t_rmsnorm), ("rope", t_rope), ("softmax", t_softmax),
@@ -6325,6 +6358,7 @@ mod tests {
     #[test] fn tokenizer() { assert!(t_tokenizer()); }
     #[test] fn generation_tokens() { assert!(t_generation_tokens()); }
     #[test] fn top_k_selection() { assert!(t_top_k_selection()); }
+    #[test] fn recent_token_counts() { assert!(t_recent_token_counts()); }
     #[test] fn pretraining_lr_warmup() { assert!(t_pretraining_warmup()); }
     #[test] fn pre_tokenizer_bounds() { assert!(t_pre_tokenizer()); }
     #[test] fn parameter_count() { assert!(t_parameter_count()); }
