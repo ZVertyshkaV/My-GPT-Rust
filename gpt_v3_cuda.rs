@@ -6581,7 +6581,7 @@ fn t_attention() -> bool {
     let mut att = zeros(N_HEAD * BLOCK * width);
     let mut ao = zeros(t * D);
     let mut attention_scratch = AttentionScratch::default();
-    attention_forward(&q, &k, &v, &mut att, &mut ao, t, layer, scale, &mut attention_scratch);
+    attention_forward(&q, &k, &v, &mut att, &mut ao, t, layer, 0, scale, &mut attention_scratch);
 
     // Independent CPU reference for forward attention.
     let mut ref_att = zeros(N_HEAD * BLOCK * width);
@@ -6631,7 +6631,7 @@ fn t_attention() -> bool {
     let mut dq = zeros(t * D);
     let mut dk = zeros(t * KV);
     let mut dv = zeros(t * KV);
-    attention_backward(&q, &k, &v, &att, &dout, &mut dq, &mut dk, &mut dv, t, layer, scale, &mut attention_scratch);
+    attention_backward(&q, &k, &v, &att, &dout, &mut dq, &mut dk, &mut dv, t, layer, 0, scale, &mut attention_scratch);
 
     // Independent CPU reference for attention gradients.
     let mut ref_dq = zeros(t * D);
@@ -7249,7 +7249,7 @@ mod tests {
         let mut att = zeros(N_HEAD * t * attention_width(layer));
         let mut ao = zeros(t * D);
         let mut attention_scratch = AttentionScratch::default();
-        attention_forward(&q, &k, &v, &mut att, &mut ao, t, layer, scale, &mut attention_scratch);
+        attention_forward(&q, &k, &v, &mut att, &mut ao, t, layer, 0, scale, &mut attention_scratch);
 
         // Independent CPU reference for GPU QK^T and P*V results.
         let width = attention_width(layer);
@@ -7285,7 +7285,7 @@ mod tests {
         let mut dq = zeros(t * D);
         let mut dk = zeros(t * KV);
         let mut dv = zeros(t * KV);
-        attention_backward(&q, &k, &v, &att, &dout, &mut dq, &mut dk, &mut dv, t, layer, scale, &mut attention_scratch);
+        attention_backward(&q, &k, &v, &att, &dout, &mut dq, &mut dk, &mut dv, t, layer, 0, scale, &mut attention_scratch);
 
         let mut ref_dq = zeros(t * D);
         let mut ref_dk = zeros(t * KV);
