@@ -52,8 +52,24 @@ const KNOWLEDGE_DOMAIN_WEIGHT: usize = 4;
 const EARLY_STOP_PATIENCE: usize = 20; // проверки раз в 200 шагов
 const EARLY_STOP_MIN_DELTA: f32 = 0.001;
 const CHECKPOINT_EVERY: usize = 25; // periodic checkpoint for long Colab sessions
-const LR: f32 = 0.0003; // ниже LR для длинных последовательностей и micro-batch=1
-const SFT_LR: f32 = 0.00005; // бережный fine-tuning поверх уже обученных весов
+const LR: f32 = 0.0003; // default start LR for pretraining
+const SFT_LR: f32 = 0.00005;
+
+fn training_lr() -> f32 {
+    std::env::var("VERTYSHKA_LR")
+        .ok()
+        .and_then(|value| value.parse::<f32>().ok())
+        .filter(|value| value.is_finite() && *value >= 0.00001 && *value <= 0.0005)
+        .unwrap_or(LR)
+}
+
+fn checkpoint_every() -> usize {
+    std::env::var("VERTYSHKA_CHECKPOINT_EVERY")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|value| (25..=5000).contains(value))
+        .unwrap_or(CHECKPOINT_EVERY)
+} // бережный fine-tuning поверх уже обученных весов
 const SFT_WARMUP: f32 = 50.0;
 const BETA1: f32 = 0.9;
 const BETA2: f32 = 0.999;
@@ -4285,7 +4301,7 @@ impl Model {
             } else {
                 let progress = (next_t as f32 / PLAN_STEPS).min(1.0);
                 let cosine = 0.1 + 0.45 * (1.0 + (std::f32::consts::PI * progress).cos());
-                LR * (self.t as f32 / WARMUP).min(1.0) * cosine
+                training_lr() * (self.t as f32 / WARMUP).min(1.0) * cosine
             };
             let optimizer_started = Instant::now();
             let (grad_norm, gpu_adam) = match gpu::adam_with_decay(
@@ -4340,7 +4356,7 @@ impl Model {
                     eprintln!("DOMAIN_WINDOWS global_step={} {}", self.t, domains);
                 }
             }
-            if step % CHECKPOINT_EVERY == 0 {
+            if step % checkpoint_every() == 0 {
                 if !self.save_report() { return false; }
                 eprintln!("checkpoint: {} (global step {})", BRAIN, self.t);
             }
@@ -7516,7 +7532,7 @@ fn main() {
         N_LAYER, LOOP, D, F, N_HEAD, N_KV, VOCAB, CTX);
     println!("Важно: LOOP повторно использует те же веса и не умножает число параметров.");
     println!("Контекст 2048; FULL хранит локальные attention-строки компактно (32 позиции).");
-    println!("Обучение: micro-batch={} × accumulation={} окон, effective={} токенов/optimizer step; LR={}, warmup={}, cosine-план={} шагов; CPU optimizer threads={}", BATCH, ACCUM_STEPS, BATCH * ACCUM_STEPS * BLOCK, LR, WARMUP, PLAN_STEPS, optimizer_threads(TOTAL));
+    println!("Обучение: micro-batch={} × accumulation={} окон, effective={} токенов/optimizer step; LR={}, warmup={}, cosine-план={} шагов; CPU optimizer threads={}", BATCH, ACCUM_STEPS, BATCH * ACCUM_STEPS * BLOCK, training_lr(), WARMUP, PLAN_STEPS, optimizer_threads(TOTAL));
     println!("Early stopping: patience={} validation-проверок, min_delta={}; sampler weights Rust/RU/Agent/Math/EN={:?}; tiny corpora and memory use weight 1",
         EARLY_STOP_PATIENCE, EARLY_STOP_MIN_DELTA, PRETRAIN_DOMAIN_WEIGHTS);
     println!("BPE: словарь {} (спец 6 + байты 256 + merges {})", VOCAB, bpe().merges.len());
