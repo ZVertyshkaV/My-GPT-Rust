@@ -18,7 +18,7 @@ jobs:
         run: |
           python -m py_compile clean_pretrain.py build_sft.py tests/test_data_pipeline.py
           python -m unittest tests.test_data_pipeline -v
-      - name: Validate single-cell native Colab training notebook
+      - name: Validate single-cell native Colab notebook and Rust integration
         run: |
           python - <<'PY'
           import ast
@@ -55,12 +55,21 @@ jobs:
               "checkpoint_sync_worker",
               "archive_every_ui",
               "restore_backup_btn",
+              "raw_logs",
+              "log_tabs.set_title(0, \\"Системные события\\")",
+              "log_tabs.set_title(1, \\"Сырой лог Rust/CUDA\\")",
+              "download_full_log",
+              "corpus_weight_sliders",
+              "VERTYSHKA_CORPUS_WEIGHTS",
+              "archive_checkpoints_for_fresh_start",
+              "previous_step = max(previous_step, local_previous_step)",
           )
           for token in required:
-              assert token in source, f"Notebook is missing required pipeline component: {token}"
-          assert "train_torch.py" not in source, "Colab must use native Rust/CUDA training, not legacy PyTorch."
-          assert "--tokenize " not in source, "Rust CLI does not implement the obsolete --tokenize flag."
-          sequence = source[source.index("def run_pipeline"):source.index("\ndef launch")]
+              assert token in source, f"Notebook is missing required component: {token}"
+          assert "auto_scroll_ui" not in source, "Do not expose an inert auto-scroll widget."
+          assert "train_torch.py" not in source, "Colab must use native Rust/CUDA training."
+          assert "--tokenize " not in source, "Rust CLI does not implement obsolete --tokenize."
+          sequence = source[source.index("def run_pipeline"):source.index("\\ndef launch")]
           order = (
               sequence.index("build_cuda_and_rust("),
               sequence.index("prepare_tokenizer_and_checkpoint("),
@@ -68,5 +77,16 @@ jobs:
               sequence.index("train_native("),
           )
           assert order == tuple(sorted(order)), f"Invalid START pipeline order: {order}"
-          print("Vertyshka_AI_Colab.ipynb: one code cell, syntax, pretraining/SFT and checkpoint flow OK")
+
+          rust = Path("gpt_v3_cuda.rs").read_text(encoding="utf-8")
+          for token in (
+              "fn parse_pretraining_domain_weights",
+              "configured_pretraining_domain_weights()",
+              "domain_weights[source_index]",
+              'value == "--sft-val"',
+              "fn load_sft_data_mode",
+          ):
+              assert token in rust, f"Rust integration missing: {token}"
+          print("Notebook: single cell, AST, local checkpoint, SFT, sampler weights and logs OK")
+          print("Rust integration: external SFT validation and sampler weight config OK")
           PY
