@@ -25,7 +25,7 @@ class DataPipelineTests(unittest.TestCase):
         self.assertFalse(rust_delimiters_balanced("fn main() { let x = 1;"))
 
     def test_rust_delimiter_scanner_ignores_hash_delimited_raw_strings(self):
-        source = r\'''fn main() {
+        source = r'''fn main() {
     let json = r#"{"brace": "}"}"#;
     let bytes = br##"raw bytes with } ] {"##;
 }'''
