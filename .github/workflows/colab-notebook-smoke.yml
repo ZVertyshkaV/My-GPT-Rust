@@ -40,6 +40,11 @@ jobs:
               "VERTYSHKA_REQUIRE_CUDA_KERNELS",
               "VERTYSHKA_DISABLE_EARLY_STOP",
               "STOP_REQUESTED",
+              "training_{stamp}.log",
+              "2 · Просмотр логов",
+              "update_training_progress",
+              "VERTYSHKA_LR",
+              "VERTYSHKA_CHECKPOINT_EVERY",
           )
           for token in required:
               assert token in source, f"Notebook is missing required pipeline component: {token}"
