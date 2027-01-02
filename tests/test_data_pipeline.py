@@ -24,6 +24,14 @@ class DataPipelineTests(unittest.TestCase):
         self.assertTrue(rust_delimiters_balanced(source))
         self.assertFalse(rust_delimiters_balanced("fn main() { let x = 1;"))
 
+    def test_rust_delimiter_scanner_ignores_hash_delimited_raw_strings(self):
+        source = r\'''fn main() {
+    let json = r#"{"brace": "}"}"#;
+    let bytes = br##"raw bytes with } ] {"##;
+}'''
+        self.assertTrue(rust_delimiters_balanced(source))
+        self.assertFalse(rust_delimiters_balanced('fn main() { let broken = r###"missing terminator }'))
+
     def test_rust_quality_filter_accepts_small_valid_example(self):
         source = (
             "pub fn add(left: i32, right: i32) -> i32 {\n"
