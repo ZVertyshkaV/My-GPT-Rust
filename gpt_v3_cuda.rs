@@ -5137,7 +5137,7 @@ fn append_encoded(dst: &mut Vec<u16>, mask: &mut Vec<u8>, text: &str, supervised
 
 /// OpenAI-style JSONL: {"messages":[{"role":"user","content":"..."},{"role":"assistant","content":"..."}]}
 /// Токены ролей и user/system/developer остаются в контексте, но не входят в loss.
-fn load_sft_data(path: &str) -> Option<Data> {
+fn load_sft_data_mode(path: &str, validation_only: bool, split_internal: bool) -> Option<Data> {
     match fs::metadata(path) {
         Ok(meta) if meta.is_file() && meta.len() <= MAX_SOURCE_BYTES => {}
         Ok(meta) if meta.len() > MAX_SOURCE_BYTES => {
@@ -5199,8 +5199,8 @@ fn load_sft_data(path: &str) -> Option<Data> {
         }
         accepted += 1;
 
-        // Every fifth valid dialogue is held out. At least the first dialogue stays in train.
-        if accepted % 5 == 0 {
+        // Legacy mode keeps every fifth dialogue for validation. A separate val file disables this split.
+        if validation_only || (split_internal && accepted % 5 == 0) {
             val_tokens.extend_from_slice(&dialog_tokens);
             val_mask.extend_from_slice(&dialog_mask);
             val_dialogs += 1;
@@ -5216,18 +5216,25 @@ fn load_sft_data(path: &str) -> Option<Data> {
         }
     }
 
-    if train_tokens.len() < 2 || train_mask.iter().all(|&m| m == 0) {
+    if validation_only {
+        if val_tokens.len() < 2 || val_mask.iter().all(|&m| m == 0) {
+            eprintln!("SFT: validation JSONL не содержит assistant targets: {}", path);
+            return None;
+        }
+    } else if train_tokens.len() < 2 || train_mask.iter().all(|&m| m == 0) {
         eprintln!("SFT: нет обучающих диалогов с assistant content в {}", path);
         return None;
     }
 
-    // Небольшой train/validation fragment повторяется только до минимального окна.
-    let base_train_tokens = train_tokens.clone();
-    let base_train_mask = train_mask.clone();
-    while train_tokens.len() <= BLOCK + 1 {
-        train_tokens.extend_from_slice(&base_train_tokens);
-        train_mask.extend_from_slice(&base_train_mask);
-        if train_tokens.len() > MAX_TRAIN_TOKENS { break; }
+    // A small train fragment is repeated only to fill the minimum training window.
+    if !validation_only {
+        let base_train_tokens = train_tokens.clone();
+        let base_train_mask = train_mask.clone();
+        while train_tokens.len() <= BLOCK + 1 {
+            train_tokens.extend_from_slice(&base_train_tokens);
+            train_mask.extend_from_slice(&base_train_mask);
+            if train_tokens.len() > MAX_TRAIN_TOKENS { break; }
+        }
     }
 
     let mut val = Vec::new();
@@ -5264,6 +5271,10 @@ fn load_sft_data(path: &str) -> Option<Data> {
         val_masks,
         sft: true,
     })
+}
+
+fn load_sft_data(path: &str) -> Option<Data> {
+    load_sft_data_mode(path, false, true)
 }
 
 fn remember(text: &str) {
@@ -7646,13 +7657,31 @@ fn main() {
             "COLAB_SFT_START: global {} -> target {} ({} SFT steps), dataset {}",
             model.t, sft_target, steps, path
         );
-        let data = match load_sft_data(path) {
-            Some(data) => data,
-            None => {
-                eprintln!("COLAB_SFT_FAILED: JSONL dataset не удалось загрузить.");
-                std::process::exit(2);
-            }
+        let external_val_path = args.iter()
+            .position(|value| value == "--sft-val")
+            .and_then(|position| args.get(position + 1))
+            .filter(|value| !value.starts_with("--"))
+            .map(String::as_str);
+        let mut data = match external_val_path {
+            Some(_) => load_sft_data_mode(path, false, false),
+            None => load_sft_data(path),
         };
+        let Some(mut data) = data.take() else {
+            eprintln!("COLAB_SFT_FAILED: train JSONL dataset не удалось загрузить.");
+            std::process::exit(2);
+        };
+        if let Some(val_path) = external_val_path {
+            let Some(validation) = load_sft_data_mode(val_path, true, false) else {
+                eprintln!("COLAB_SFT_FAILED: external validation JSONL не удалось загрузить.");
+                std::process::exit(2);
+            };
+            data.val = validation.val;
+            data.val_masks = validation.val_masks;
+            println!(
+                "COLAB_SFT_EXTERNAL_VAL: {} validation sequence(s) loaded from {}; internal 20% holdout disabled.",
+                data.val.len(), val_path
+            );
+        }
         if args.iter().any(|a| a == "--sft-resume") {
             println!("SFT_RESUME: продолжаю текущую SFT-сессию; исходная резервная копия не дублируется.");
         } else {
