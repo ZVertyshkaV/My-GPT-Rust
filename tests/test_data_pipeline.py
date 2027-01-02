@@ -48,7 +48,7 @@ class DataPipelineTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as temp:
             corpus = Path(temp) / "rus_corpus.txt"
-            first_text = "Здесь достаточно длинный русский абзац для проверки точной дедупликации."
+            first_text = ("Здесь достаточно длинный русский абзац для проверки точной дедупликации, " * 2).strip()
             corpus.write_text(
                 first_text + "\n\n"
                 "Второй достаточно длинный абзац содержит другие слова и формулировки для проверки.\n",
